@@ -12,7 +12,6 @@ import numpy
 import pytest
 from alembic.script import ScriptDirectory
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from tiled.adapters.array import ArrayAdapter
@@ -90,38 +89,86 @@ def test_catalog_migrations_round_trip(sqlite_or_postgres_uri, tmpdir):
         assert list(client) == ["x"]
 
 
-def test_catalog_upgrade_refuses_invalid_key_pattern_index(postgres_uri):
-    "An index left invalid by a failed concurrent build is refused, not accepted."
+KEY_PATTERN_INDEX = "ix_nodes_parent_key_pattern"
+KEY_PATTERN_INDEX_COLUMNS = "(parent, key varchar_pattern_ops)"
+
+
+def _execute(uri, *statements):
+    "Run SQL outside a transaction (as CONCURRENTLY needs); return the last row."
+
+    async def run():
+        engine = create_async_engine(uri, isolation_level="AUTOCOMMIT")
+        try:
+            async with engine.connect() as connection:
+                for statement in statements:
+                    result = await connection.execute(text(statement))
+                return result.first() if result.returns_rows else None
+        finally:
+            await engine.dispose()
+
+    return asyncio.run(run())
+
+
+def _key_pattern_index(uri):
+    "Return (oid, is valid, definition) of the index, or None if it does not exist."
+    return _execute(
+        uri,
+        "SELECT indexrelid, indisvalid, pg_get_indexdef(indexrelid) FROM pg_index "
+        f"WHERE indexrelid = to_regclass('{KEY_PATTERN_INDEX}')",
+    )
+
+
+BUILD_KEY_PATTERN_INDEX = (
+    f"CREATE INDEX CONCURRENTLY {KEY_PATTERN_INDEX} "
+    f"ON nodes {KEY_PATTERN_INDEX_COLUMNS}"
+)
+
+
+@pytest.mark.parametrize(
+    "existing_index, kept",
+    [
+        # The index built beforehand, as the changelog describes.
+        ([BUILD_KEY_PATTERN_INDEX], True),
+        # The same, left invalid as an interrupted CREATE INDEX CONCURRENTLY
+        # leaves it.
+        (
+            [
+                BUILD_KEY_PATTERN_INDEX,
+                "UPDATE pg_index SET indisvalid = false "
+                f"WHERE indexrelid = to_regclass('{KEY_PATTERN_INDEX}')",
+            ],
+            False,
+        ),
+        # A valid index under the same name, without the operator class.
+        ([f"CREATE INDEX {KEY_PATTERN_INDEX} ON nodes (parent, key)"], False),
+    ],
+    ids=["built_beforehand", "invalid", "different_definition"],
+)
+def test_catalog_upgrade_repairs_key_pattern_index(postgres_uri, existing_index, kept):
+    """
+    The upgrade keeps an index built beforehand and replaces any other index
+    found under its name, so that rerunning it after an interrupted build or
+    a wrong manual build leaves a valid index.
+    """
     uri = ensure_specified_sql_driver(postgres_uri)
     alembic = catalog_alembic.ALEMBIC_INI_TEMPLATE_PATH, catalog_alembic.ALEMBIC_DIR
     initialize_catalog_database(uri)
     downgrade(*alembic, uri, "bfbcd5d137d0")
+    assert _key_pattern_index(uri) is None
 
-    async def fail_concurrent_build():
-        engine = create_async_engine(uri, isolation_level="AUTOCOMMIT")
-        try:
-            async with engine.connect() as connection:
-                # With a second container, this unique index cannot be built.
-                await connection.execute(
-                    text(
-                        "INSERT INTO nodes (parent, key, structure_family, metadata, specs) "
-                        "VALUES (0, 'x', 'container', '{}', '[]')"
-                    )
-                )
-                with pytest.raises(IntegrityError):
-                    await connection.execute(
-                        text(
-                            "CREATE UNIQUE INDEX CONCURRENTLY ix_nodes_parent_key_pattern "
-                            "ON nodes (structure_family)"
-                        )
-                    )
-        finally:
-            await engine.dispose()
+    _execute(uri, *existing_index)
+    oid_before, _, _ = _key_pattern_index(uri)
 
-    asyncio.run(fail_concurrent_build())
-    with pytest.raises(RuntimeError, match="not valid"):
-        upgrade(*alembic, uri, "8f2400f6ac20")
-    assert current_revision(uri, CATALOG_REVISIONS) == "bfbcd5d137d0"
+    upgrade(*alembic, uri, "8f2400f6ac20")
+    assert current_revision(uri, CATALOG_REVISIONS) == "8f2400f6ac20"
+    oid_after, valid, definition = _key_pattern_index(uri)
+    assert valid
+    assert definition.endswith(KEY_PATTERN_INDEX_COLUMNS)
+    assert (oid_after == oid_before) == kept
+
+    # The downgrade removes the index, whichever way it was built.
+    downgrade(*alembic, uri, "bfbcd5d137d0")
+    assert _key_pattern_index(uri) is None
 
 
 def test_authn_migrations_round_trip(sqlite_or_postgres_uri, enter_username_password):
