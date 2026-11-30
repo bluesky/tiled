@@ -1,4 +1,5 @@
 import contextlib
+import dataclasses
 import os
 
 import numpy
@@ -32,11 +33,22 @@ class DeclaredOnlyArrayAdapter(ArrayAdapter):
     read_block = read
 
 
+class FloatShapeArrayAdapter(ArrayAdapter):
+    "An array whose structure gives its shape as whole-number floats."
+
+    def structure(self):
+        structure = super().structure()
+        return dataclasses.replace(
+            structure, shape=tuple(float(dim) for dim in structure.shape)
+        )
+
+
 tree = MapAdapter(
     {
         "tiny_array": ArrayAdapter.from_array(tiny_array),
         "small_array": ArrayAdapter.from_array(small_array),
         "declared_array": DeclaredOnlyArrayAdapter.from_array(small_array),
+        "float_shape_array": FloatShapeArrayAdapter.from_array(tiny_array),
         "tiny_df": DataFrameAdapter.from_pandas(tiny_df, npartitions=1),
         "small_df": DataFrameAdapter.from_pandas(small_df, npartitions=2),
     }
@@ -84,6 +96,17 @@ def test_array(client, tmpdir):
             client["declared_array"].read()
         with fail_with_status_code(HTTP_400_BAD_REQUEST):
             client["declared_array"].read_block((0,))
+
+
+def test_array_slice_with_float_shape(client):
+    """
+    Slice an array whose adapter reports its shape as floats.
+
+    The size check works out the shape of the slice, which needs integers.
+    """
+    with low_size_limit():
+        result = client["float_shape_array"][1:3]
+    numpy.testing.assert_array_equal(result, tiny_array[1:3])
 
 
 def test_dataframe(client, tmpdir):
