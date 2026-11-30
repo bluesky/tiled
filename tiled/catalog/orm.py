@@ -811,7 +811,9 @@ class DataSource(Timestamped, Base):
     # it to access and arrange the data in the file correctly.
     parameters: Mapped[Any | None] = mapped_column(JSONVariant, nullable=True)
     # These are additional properties describing the data source (e.g. array chunks).
-    properties: Mapped[Any | None] = mapped_column(JSONVariant, nullable=True)
+    properties: Mapped[Any] = mapped_column(
+        JSONVariant, nullable=False, server_default="{}"
+    )
     # This relates to the mutability of the data.
     management: Mapped[Management] = mapped_column(Enum(Management))
     structure_family: Mapped[StructureFamily] = mapped_column(Enum(StructureFamily))
@@ -942,10 +944,13 @@ class Webhook(Timestamped, Base):
 
     node: Mapped["Node"] = relationship(
         backref="webhooks",
-        # Use noload: wh.node is never accessed in dispatch or router code.
-        # selectin would trigger a superfluous SELECT IN query for every Webhook
-        # batch loaded, e.g. during dispatch.
-        lazy="noload",
+        # wh.node is never accessed in dispatch or router code. selectin would
+        # trigger a superfluous SELECT IN query for every Webhook batch loaded,
+        # e.g. during dispatch. raise_on_sql emits no query and fails loudly if
+        # code starts reading wh.node without loading it explicitly. (It
+        # replaces "noload", deprecated in SQLAlchemy 2.1, which silently
+        # returned None.)
+        lazy="raise_on_sql",
     )
 
     deliveries: Mapped[list["WebhookDelivery"]] = relationship(
