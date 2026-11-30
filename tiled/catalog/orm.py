@@ -1,4 +1,5 @@
-from typing import List
+from datetime import datetime
+from typing import Any
 
 from sqlalchemy import (
     JSON,
@@ -39,8 +40,10 @@ class Timestamped:
     forensics.
     """
 
-    time_created = Column(DateTime(timezone=False), server_default=func.now())
-    time_updated = Column(
+    time_created: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=False), server_default=func.now()
+    )
+    time_updated: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=False), onupdate=func.now(), server_default=func.now()
     )
 
@@ -65,18 +68,18 @@ class Node(Timestamped, Base):
     __mapper_args__ = {"eager_defaults": True}
 
     # This id is internal, never exposed to the client.
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    parent = Column(
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    parent: Mapped[int | None] = mapped_column(
         Integer,
         ForeignKey("nodes.id", name="fk_nodes_parent", ondelete="CASCADE"),
         nullable=True,
         index=True,  # An index to support parent lookups
     )
 
-    key = Column(Unicode(1023), nullable=False)
-    structure_family = Column(Enum(StructureFamily), nullable=False)
-    metadata_ = Column("metadata", JSONVariant, nullable=False)
-    specs = Column(JSONVariant, nullable=False)
+    key: Mapped[str] = mapped_column(Unicode(1023))
+    structure_family: Mapped[StructureFamily] = mapped_column(Enum(StructureFamily))
+    metadata_: Mapped[dict[str, Any]] = mapped_column("metadata", JSONVariant)
+    specs: Mapped[Any] = mapped_column(JSONVariant)
 
     data_sources = relationship(
         "DataSource",
@@ -95,7 +98,7 @@ class Node(Timestamped, Base):
     # inserts/deletes rows in node_access_tags_association (never in access_tags itself).
     # passive_deletes defers cleanup of association rows to the DB-level
     # ON DELETE CASCADE when a node is deleted.
-    access_tags: Mapped[List["AccessTag"]] = relationship(
+    access_tags: Mapped[list["AccessTag"]] = relationship(
         secondary="node_access_tags_association",
         lazy="selectin",
         passive_deletes=True,
@@ -131,13 +134,13 @@ class NodesClosure(Base):
 
     __tablename__ = "nodes_closure"
 
-    ancestor = Column(
+    ancestor: Mapped[int] = mapped_column(
         Integer, ForeignKey("nodes.id", ondelete="CASCADE"), primary_key=True
     )
-    descendant = Column(
+    descendant: Mapped[int] = mapped_column(
         Integer, ForeignKey("nodes.id", ondelete="CASCADE"), primary_key=True
     )
-    depth = Column(Integer, nullable=False)
+    depth: Mapped[int] = mapped_column(Integer)
 
     # Define separate indices on ancestor and descendant for efficient lookups
     __table_args__ = (
@@ -153,7 +156,7 @@ class AccessTag(Timestamped, Base):
     AccessTags are the unit of access control: nodes carry a set of tags, and
     principals are granted access by being associated with one or more tags.
     The allowed operations for a principal on a node are determined by the
-    scopes bound to their AccessTagPrincipalScopeAssociation rows.
+    scopes bound to their AccessGrant rows.
 
     A tag with is_public=True grants read access to unauthenticated requests.
 
@@ -163,18 +166,18 @@ class AccessTag(Timestamped, Base):
 
     __tablename__ = "access_tags"
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    name = Column(Unicode(255), nullable=False, unique=True)
-    is_public = Column(
-        Boolean, nullable=False, default=False, server_default=text("false")
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(Unicode(255), unique=True)
+    is_public: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false")
     )
 
-    principal_scopes: Mapped[List["AccessTagPrincipalScopeAssociation"]] = relationship(
+    grants: Mapped[list["AccessGrant"]] = relationship(
         back_populates="tag",
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
-    owners: Mapped[List["AccessTagOwnerAssociation"]] = relationship(
+    owners: Mapped[list["AccessTagOwnerAssociation"]] = relationship(
         back_populates="tag",
         cascade="all, delete-orphan",
         passive_deletes=True,
@@ -201,27 +204,25 @@ class NodeAccessTagAssociation(Base):
 
     __tablename__ = "node_access_tags_association"
 
-    node_id = Column(
+    node_id: Mapped[int] = mapped_column(
         Integer,
         ForeignKey(
             "nodes.id", name="fk_node_access_tags_association_node", ondelete="CASCADE"
         ),
-        nullable=False,
     )
-    tag_id = Column(
+    tag_id: Mapped[int] = mapped_column(
         Integer,
         ForeignKey(
             "access_tags.id",
             name="fk_node_access_tags_association_tag",
             ondelete="CASCADE",
         ),
-        nullable=False,
     )
     # Denormalized from Node.parent so access-tag queries can restrict the
     # association scan to one container. Database triggers maintain this for
     # relationship-generated inserts and any future node moves. The root
     # node's association legitimately has a NULL parent_id.
-    parent_id = Column(Integer, nullable=True)
+    parent_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     __table_args__ = (
         PrimaryKeyConstraint(
@@ -327,6 +328,20 @@ EXECUTE FUNCTION node_access_tags_sync_parent_after_node_update()"""
         )
 
 
+@event.listens_for(NodeAccessTagAssociation.__table__, "after_create")
+def create_node_access_tag_statistics(target, connection, **kw):
+    if connection.engine.dialect.name == "postgresql":
+        connection.execute(
+            text(
+                """
+CREATE STATISTICS IF NOT EXISTS node_access_tags_association_parent_id_tag_id_node_id_stats
+(dependencies, ndistinct, mcv)
+ON parent_id, tag_id
+FROM node_access_tags_association"""
+            )
+        )
+
+
 class AccessTagsPrincipal(Timestamped, Base):
     """
     A principal (human user or service account) that can be granted access
@@ -334,28 +349,28 @@ class AccessTagsPrincipal(Timestamped, Base):
 
     The name is the canonical identifier used in authentication tokens and group
     memberships.  Scopes granted to this principal for a given tag are stored in
-    AccessTagPrincipalScopeAssociation rows; ownership of a tag is stored in AccessTagOwnerAssociation
+    AccessGrant rows; ownership of a tag is stored in AccessTagOwnerAssociation
     rows.
     """
 
     __tablename__ = "access_tags_principals"
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    name = Column(Unicode(255), nullable=False, unique=True)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(Unicode(255), unique=True)
 
-    tag_scopes: Mapped[List["AccessTagPrincipalScopeAssociation"]] = relationship(
+    grants: Mapped[list["AccessGrant"]] = relationship(
         back_populates="principal",
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
-    owned_tags: Mapped[List["AccessTagOwnerAssociation"]] = relationship(
+    owned_tags: Mapped[list["AccessTagOwnerAssociation"]] = relationship(
         back_populates="principal",
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
 
 
-class AccessTagPrincipalScopeAssociation(Base):
+class AccessGrant(Base):
     """
     Junction (association table) between AccessTag and AccessTagsPrincipal,
     with one row per granted scope: a Principal is granted a scope on all
@@ -369,27 +384,25 @@ class AccessTagPrincipalScopeAssociation(Base):
           nodes be filtered for that principal?
     """
 
-    __tablename__ = "access_tag_principal_scopes_association"
+    __tablename__ = "access_grants"
 
-    tag_id = Column(
+    tag_id: Mapped[int] = mapped_column(
         Integer,
         ForeignKey(
             "access_tags.id",
-            name="fk_access_tag_principal_scopes_association_access_tag",
+            name="fk_access_grants_access_tag",
             ondelete="CASCADE",
         ),
-        nullable=False,
     )
-    principal_id = Column(
+    principal_id: Mapped[int] = mapped_column(
         Integer,
         ForeignKey(
             "access_tags_principals.id",
-            name="fk_access_tag_principal_scopes_association_principal",
+            name="fk_access_grants_principal",
             ondelete="CASCADE",
         ),
-        nullable=False,
     )
-    scope = Column(
+    scope: Mapped[ScopeName] = mapped_column(
         Enum(
             ScopeName,
             name="scope_name",
@@ -400,11 +413,10 @@ class AccessTagPrincipalScopeAssociation(Base):
             create_constraint=True,
             values_callable=lambda enum: [member.value for member in enum],
         ),
-        nullable=False,
     )
 
-    tag: Mapped["AccessTag"] = relationship(back_populates="principal_scopes")
-    principal: Mapped["AccessTagsPrincipal"] = relationship(back_populates="tag_scopes")
+    tag: Mapped["AccessTag"] = relationship(back_populates="grants")
+    principal: Mapped["AccessTagsPrincipal"] = relationship(back_populates="grants")
 
     __table_args__ = (
         # Serves '(tag, principal) -> scopes' probes, e.g. checking scopes on a
@@ -413,12 +425,12 @@ class AccessTagPrincipalScopeAssociation(Base):
             "tag_id",
             "principal_id",
             "scope",
-            name="access_tag_principal_scopes_association_pkey",
+            name="access_grants_pkey",
         ),
         # Covering index serving '(principal, scope) -> tags' lookups, used to
         # filter nodes visible to a principal.
         Index(
-            "ix_access_tag_principal_scopes_association_principal_scope",
+            "ix_access_grants_principal_scope",
             "principal_id",
             "scope",
             "tag_id",
@@ -434,23 +446,21 @@ class AccessTagOwnerAssociation(Base):
 
     __tablename__ = "access_tag_owners_association"
 
-    tag_id = Column(
+    tag_id: Mapped[int] = mapped_column(
         Integer,
         ForeignKey(
             "access_tags.id",
             name="fk_access_tag_owners_association_access_tag",
             ondelete="CASCADE",
         ),
-        nullable=False,
     )
-    principal_id = Column(
+    principal_id: Mapped[int] = mapped_column(
         Integer,
         ForeignKey(
             "access_tags_principals.id",
             name="fk_access_tag_owners_association_principal",
             ondelete="CASCADE",
         ),
-        nullable=False,
     )
 
     tag: Mapped["AccessTag"] = relationship(back_populates="owners")
@@ -486,14 +496,12 @@ class DataSourceAssetAssociation(Base):
 
     data_source_id: Mapped[int] = mapped_column(
         ForeignKey("data_sources.id", ondelete="CASCADE"),
-        nullable=False,
     )
     asset_id: Mapped[int] = mapped_column(
         ForeignKey("assets.id", ondelete="CASCADE"),
-        nullable=False,
     )
-    parameter = Column(Unicode(255), nullable=True)
-    num = Column(Integer, nullable=True)
+    parameter: Mapped[str | None] = mapped_column(Unicode(255), nullable=True)
+    num: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     data_source: Mapped["DataSource"] = relationship(
         back_populates="asset_associations"
@@ -792,21 +800,23 @@ class DataSource(Timestamped, Base):
     __mapper_args__ = {"eager_defaults": True}
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    node_id = Column(
-        Integer, ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False, index=True
+    node_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("nodes.id", ondelete="CASCADE"), index=True
     )
-    structure_id = Column(
+    structure_id: Mapped[str | None] = mapped_column(
         Unicode(32), ForeignKey("structures.id", ondelete="CASCADE"), nullable=True
     )
-    mimetype = Column(Unicode(255), nullable=False)  # max length given by RFC 4288
+    mimetype: Mapped[str] = mapped_column(Unicode(255))  # max length given by RFC 4288
     # These are additional parameters passed to the Adapter to guide
     # it to access and arrange the data in the file correctly.
-    parameters = Column(JSONVariant, nullable=True)
+    parameters: Mapped[Any | None] = mapped_column(JSONVariant, nullable=True)
     # These are additional properties describing the data source (e.g. array chunks).
-    properties = Column(JSONVariant, nullable=True)
+    properties: Mapped[Any] = mapped_column(
+        JSONVariant, nullable=False, server_default="{}"
+    )
     # This relates to the mutability of the data.
-    management = Column(Enum(Management), nullable=False)
-    structure_family = Column(Enum(StructureFamily), nullable=False)
+    management: Mapped[Management] = mapped_column(Enum(Management))
+    structure_family: Mapped[StructureFamily] = mapped_column(Enum(StructureFamily))
 
     # many-to-one relationship to Structure
     structure: Mapped["Structure"] = relationship(
@@ -816,7 +826,7 @@ class DataSource(Timestamped, Base):
     )
 
     # many-to-many relationship to Asset, bypassing the `Association` class
-    assets: Mapped[List["Asset"]] = relationship(
+    assets: Mapped[list["Asset"]] = relationship(
         secondary="data_source_asset_association",
         back_populates="data_sources",
         cascade="all, delete",
@@ -824,7 +834,7 @@ class DataSource(Timestamped, Base):
         viewonly=True,
     )
     # association between Asset -> Association -> DataSource
-    asset_associations: Mapped[List["DataSourceAssetAssociation"]] = relationship(
+    asset_associations: Mapped[list["DataSourceAssetAssociation"]] = relationship(
         back_populates="data_source",
         lazy="raise",
         order_by=[DataSourceAssetAssociation.parameter, DataSourceAssetAssociation.num],
@@ -847,8 +857,8 @@ class Structure(Base):
 
     __tablename__ = "structures"
 
-    id: str = Column(Unicode(32), primary_key=True, unique=True)
-    structure = Column(JSONVariant, nullable=False)
+    id: Mapped[str] = mapped_column(Unicode(32), primary_key=True, unique=True)
+    structure: Mapped[Any] = mapped_column(JSONVariant)
 
 
 class Asset(Timestamped, Base):
@@ -861,20 +871,20 @@ class Asset(Timestamped, Base):
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
 
-    data_uri = Column(Unicode(1023), index=True, unique=True)
-    is_directory = Column(Boolean, nullable=False)
-    hash_type = Column(Unicode(63), nullable=True)
-    hash_content = Column(Unicode(1023), nullable=True)
-    size = Column(BigInteger, nullable=True)
+    data_uri: Mapped[str | None] = mapped_column(Unicode(1023), index=True, unique=True)
+    is_directory: Mapped[bool] = mapped_column(Boolean)
+    hash_type: Mapped[str | None] = mapped_column(Unicode(63), nullable=True)
+    hash_content: Mapped[str | None] = mapped_column(Unicode(1023), nullable=True)
+    size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     # # many-to-many relationship to Asset, bypassing the `Association` class
-    data_sources: Mapped[List["DataSource"]] = relationship(
+    data_sources: Mapped[list["DataSource"]] = relationship(
         secondary="data_source_asset_association",
         back_populates="assets",
         viewonly=True,
     )
     # association between DataSource -> Association -> Asset
-    data_source_associations: Mapped[List["DataSourceAssetAssociation"]] = relationship(
+    data_source_associations: Mapped[list["DataSourceAssetAssociation"]] = relationship(
         back_populates="asset",
     )
 
@@ -888,15 +898,15 @@ class Revision(Timestamped, Base):
     __mapper_args__ = {"eager_defaults": True}
 
     # This id is internal, never exposed to the client.
-    id = Column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
 
-    node_id = Column(
-        Integer, ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False
+    node_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("nodes.id", ondelete="CASCADE")
     )
-    revision_number = Column(Integer, nullable=False)
+    revision_number: Mapped[int] = mapped_column(Integer)
 
-    metadata_ = Column("metadata", JSONVariant, nullable=False)
-    specs = Column(JSONVariant, nullable=False)
+    metadata_: Mapped[dict[str, Any]] = mapped_column("metadata", JSONVariant)
+    specs: Mapped[Any] = mapped_column(JSONVariant)
 
     __table_args__ = (
         UniqueConstraint(
@@ -916,30 +926,34 @@ class Webhook(Timestamped, Base):
     __tablename__ = "webhooks"
     __mapper_args__ = {"eager_defaults": True}
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    node_id = Column(
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    node_id: Mapped[int] = mapped_column(
         Integer,
         ForeignKey("nodes.id", ondelete="CASCADE"),
-        nullable=False,
         index=True,
     )
-    url = Column(Unicode(2048), nullable=False)
+    url: Mapped[str] = mapped_column(Unicode(2048))
     # HMAC-SHA256 secret; NULL means no signature header is sent.
-    secret = Column(Unicode(512), nullable=True)
+    secret: Mapped[str | None] = mapped_column(Unicode(512), nullable=True)
     # JSON list of event type strings, e.g. ["container-child-created"].
     # NULL / empty list means all events.
-    events = Column(JSONVariant, nullable=True)
-    active = Column(Boolean, nullable=False, default=True, server_default=text("true"))
+    events: Mapped[Any | None] = mapped_column(JSONVariant, nullable=True)
+    active: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true")
+    )
 
     node: Mapped["Node"] = relationship(
         backref="webhooks",
-        # Use noload: wh.node is never accessed in dispatch or router code.
-        # selectin would trigger a superfluous SELECT IN query for every Webhook
-        # batch loaded, e.g. during dispatch.
-        lazy="noload",
+        # wh.node is never accessed in dispatch or router code. selectin would
+        # trigger a superfluous SELECT IN query for every Webhook batch loaded,
+        # e.g. during dispatch. raise_on_sql emits no query and fails loudly if
+        # code starts reading wh.node without loading it explicitly. (It
+        # replaces "noload", deprecated in SQLAlchemy 2.1, which silently
+        # returned None.)
+        lazy="raise_on_sql",
     )
 
-    deliveries: Mapped[List["WebhookDelivery"]] = relationship(
+    deliveries: Mapped[list["WebhookDelivery"]] = relationship(
         back_populates="webhook",
         cascade="all, delete-orphan",
         passive_deletes=True,
@@ -957,11 +971,10 @@ class WebhookDelivery(Timestamped, Base):
     __tablename__ = "webhook_deliveries"
     __mapper_args__ = {"eager_defaults": True}
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    webhook_id = Column(
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    webhook_id: Mapped[int] = mapped_column(
         Integer,
         ForeignKey("webhooks.id", ondelete="CASCADE"),
-        nullable=False,
         index=True,
     )
     # Stable identifier for the logical event sent in the webhook payload.
@@ -970,21 +983,23 @@ class WebhookDelivery(Timestamped, Base):
     # may receive the same payload twice with the same event_id.  Retries
     # within a single _deliver() call update this row in-place and share this
     # event_id rather than creating a new delivery row.
-    event_id = Column(Unicode(128), nullable=False, index=True)
+    event_id: Mapped[str] = mapped_column(Unicode(128), index=True)
     # Denormalised event info so history is queryable without joining to a
     # separate events table.
-    event_type = Column(Unicode(128), nullable=False)
+    event_type: Mapped[str] = mapped_column(Unicode(128))
     # Full JSON payload that was (or would be) POSTed.
-    payload = Column(JSONVariant, nullable=False)
+    payload: Mapped[Any] = mapped_column(JSONVariant)
     # HTTP status code of the last attempt, NULL while pending.
-    status_code = Column(Integer, nullable=True)
+    status_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Total number of attempts made so far.
-    attempts = Column(Integer, nullable=False, default=0, server_default=text("0"))
-    delivered_at = Column(DateTime(timezone=False), nullable=True)
-    # "pending" | "success" | "failed"
-    outcome = Column(
-        Unicode(16), nullable=False, default="pending", server_default=text("'pending'")
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
+    delivered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=False), nullable=True
     )
-    error_detail = Column(Unicode(4096), nullable=True)
+    # "pending" | "success" | "failed"
+    outcome: Mapped[str] = mapped_column(
+        Unicode(16), default="pending", server_default=text("'pending'")
+    )
+    error_detail: Mapped[str | None] = mapped_column(Unicode(4096), nullable=True)
 
     webhook: Mapped["Webhook"] = relationship(back_populates="deliveries")

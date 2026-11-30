@@ -1,15 +1,15 @@
 import collections.abc
 import dataclasses
 import inspect
-import itertools
 import operator
 import re
 import sys
 import uuid
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from hashlib import md5
-from typing import Any, Literal, Optional
+from typing import Any, Literal
+from urllib.parse import quote
 
 import anyio
 import dateutil.tz
@@ -120,7 +120,7 @@ async def len_or_approx(tree, exact=False, threshold=5000):
 
 
 def pagination_links(base_url, route, path_parts, page, next_cursor, length_hint):
-    path_str = "/".join(path_parts)
+    path_str = "/".join(quote(part, safe="") for part in path_parts)
     if page.cursor is not None:
         offset_or_cursor = f"page[cursor]={page.cursor}&"
     elif page.offset:  # Neither None nor 0
@@ -133,18 +133,69 @@ def pagination_links(base_url, route, path_parts, page, next_cursor, length_hint
         "next": None,
     }
     if next_cursor is not None:
-        links[
-            "next"
-        ] = f"{base_url}{route}/{path_str}?page[cursor]={next_cursor}&page[limit]={page.limit}"
+        links["next"] = (
+            f"{base_url}{route}/{path_str}?page[cursor]={next_cursor}&page[limit]={page.limit}"
+        )
     elif (
         (page.cursor is None)
         and (page.offset is not None)
         and (page.offset + page.limit < length_hint)
     ):
-        links[
-            "next"
-        ] = f"{base_url}{route}/{path_str}?page[offset]={page.offset + page.limit}&page[limit]={page.limit}"
+        links["next"] = (
+            f"{base_url}{route}/{path_str}?page[offset]={page.offset + page.limit}&page[limit]={page.limit}"
+        )
     return links
+
+
+def _check_filter_parameters(query_name, query_class, parameters_dict_of_lists):
+    """Check that a query type's filter parameters form complete queries.
+
+    A query type given N times in one request is sent as N values for each of
+    its fields, e.g. filter[eq][condition][key] and filter[eq][condition][value]
+    each repeated N times, and the server pairs the values up by position.
+    If the fields were given different numbers of times, there is no way to
+    know which values belong together, so reject the request instead of
+    guessing, which would silently apply the wrong queries or drop some.
+
+    Return N.
+    """
+    counts = {
+        field_name: len(values)
+        for field_name, values in parameters_dict_of_lists.items()
+    }
+    if len(set(counts.values())) > 1:
+        given = ", ".join(
+            f"{field_name!r} {count} time(s)"
+            for field_name, count in sorted(counts.items())
+        )
+        raise HTTPException(
+            status_code=HTTP_400_BAD_REQUEST,
+            detail=(
+                f"The filter parameters of the {query_name!r} query were given "
+                f"different numbers of times ({given}). When a query is given "
+                "more than once, give every one of its parameters once for each "
+                "query, in the same order."
+            ),
+        )
+    signature = inspect.signature(query_class.decode)
+    required = {
+        name
+        for name, parameter in signature.parameters.items()
+        if parameter.default is inspect.Parameter.empty
+        and parameter.kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    missing = sorted(required - set(counts))
+    if missing:
+        raise HTTPException(
+            status_code=HTTP_400_BAD_REQUEST,
+            detail=(
+                f"The {query_name!r} query is missing the required filter "
+                f"parameter(s) {', '.join(map(repr, missing))}."
+            ),
+        )
+    (count,) = set(counts.values())
+    return count
 
 
 async def apply_search(tree, filters, query_registry):
@@ -161,15 +212,15 @@ async def apply_search(tree, filters, query_registry):
     # Apply the queries and obtain a narrowed tree.
     key_lookups = []
     for query_name, parameters_dict_of_lists in queries.items():
-        for i in itertools.count(0):
-            try:
-                parameters = {
-                    field_name: parameters_list[i]
-                    for field_name, parameters_list in parameters_dict_of_lists.items()
-                }
-            except IndexError:
-                break
-            query_class = query_registry.name_to_query_type[query_name]
+        query_class = query_registry.name_to_query_type[query_name]
+        count = _check_filter_parameters(
+            query_name, query_class, parameters_dict_of_lists
+        )
+        for i in range(count):
+            parameters = {
+                field_name: parameters_list[i]
+                for field_name, parameters_list in parameters_dict_of_lists.items()
+            }
             try:
                 query = query_class.decode(**parameters)
                 # Special case: Do key-lookups at the end after all other filtering.
@@ -221,13 +272,20 @@ async def construct_entries_response(
     omit_links,
     include_data_sources,
     filters,
-    sorting: Optional[list[tuple[str, Literal[1, -1]]]],
+    sorting: list[tuple[str, Literal[1, -1]]] | None,
     base_url,
     media_type,
     max_depth,
     exact_count_limit,
+    deep: bool = False,
 ):
-    "Construct a response for the `/search` endpoint"
+    """Construct a response for the `/search` (or `/search-deep`) endpoint.
+
+    When `deep` is True, `tree` is expected to be in "deep mode"
+    (see `CatalogNodeAdapter.search_deep` / `MapAdapter.search_deep`):
+    keys yielded by `tree` are "/"-joined paths relative to `tree`, not bare
+    child keys, since matches at different depths may share a local key.
+    """
 
     path_parts = [segment for segment in path.split("/") if segment]
     tree = await apply_search(tree, filters, query_registry)
@@ -236,13 +294,19 @@ async def construct_entries_response(
         if not hasattr(tree, "sort"):
             raise HTTPException(
                 status_code=HTTP_400_BAD_REQUEST,
-                detail="This Tree does not support sorting.",
+                detail="This container does not support sorting.",
             )
         tree = tree.sort(sorting)
 
     count = await len_or_approx(
         tree, exact=(schemas.EntryFields.count in fields), threshold=exact_count_limit
     )
+
+    if page.cursor is not None and not hasattr(tree, "keys_page"):
+        raise HTTPException(
+            status_code=HTTP_400_BAD_REQUEST,
+            detail="This container does not support cursor pagination.",
+        )
 
     next_cursor = None
     if fields == [schemas.EntryFields.none]:
@@ -259,7 +323,7 @@ async def construct_entries_response(
                     # Non-default sort: use offset pagination
                     keys = await tree.keys_range(page.offset, page.limit)
         else:
-            keys = tree.keys()[page.offset : page.offset + page.limit]  # noqa: E203
+            keys = tree.keys()[page.offset : page.offset + page.limit]
         items = [(key, None) for key in keys]
     elif fields == [schemas.EntryFields.count]:
         # Only count is requested, so we do not need to pull any items.
@@ -278,19 +342,25 @@ async def construct_entries_response(
                     # Non-default sort: use offset pagination
                     items = await tree.items_range(page.offset, page.limit)
         else:
-            items = tree.items()[page.offset : page.offset + page.limit]  # noqa: E203
+            items = tree.items()[page.offset : page.offset + page.limit]
 
     # Construct pagination links
     links = pagination_links(base_url, route, path_parts, page, next_cursor, count)
 
     # This value will not leak out. It just used to seed comparisons.
-    metadata_stale_at = datetime.now(timezone.utc) + timedelta(days=1_000_000)
+    metadata_stale_at = datetime.now(UTC) + timedelta(days=1_000_000)
     must_revalidate = getattr(tree, "must_revalidate", True)
     data = []
     for key, entry in items:
+        # In deep mode, `key` is a "/"-joined path relative to `tree`
+        # (e.g. "nested/images/sample_042"), not a single child key, since
+        # matches at different depths may share a local key. Split it so
+        # that links are built from the correct (server-absolute) path.
+        relative_segments = key.split("/") if deep else [key]
+        entry_path_parts = path_parts + relative_segments
         resource = await construct_resource(
             base_url,
-            path_parts + [key],
+            entry_path_parts,
             entry,
             fields,
             select_metadata,
@@ -477,7 +547,7 @@ async def construct_resource(
     exact_count_limit,
     depth=0,
 ):
-    path_str = "/".join(path_parts)
+    path_str = "/".join(quote(part, safe="") for part in path_parts)
     id_ = path_parts[-1] if path_parts else ""
     attributes = {"ancestors": path_parts[:-1]}
     if include_data_sources and hasattr(entry, "data_sources"):
@@ -770,7 +840,7 @@ def get_websocket_envelope_formatter(
         async def stream_msgpack(
             websocket: WebSocket,
             metadata: dict,
-            payload_bytes: Optional[bytes],
+            payload_bytes: bytes | None,
         ):
             if payload_bytes is not None:
                 metadata["payload"] = payload_bytes
@@ -784,7 +854,7 @@ def get_websocket_envelope_formatter(
         async def stream_json(
             websocket: WebSocket,
             metadata: dict,
-            payload_bytes: Optional[bytes],
+            payload_bytes: bytes | None,
         ):
             if payload_bytes is not None:
                 media_type = metadata.get("mimetype") or metadata.get(

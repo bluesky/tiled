@@ -16,8 +16,9 @@ import sys
 import threading
 import warnings
 from collections import namedtuple
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, Callable, Generic, Iterator, Optional, Tuple, TypeVar, Union
+from typing import Any, Generic, TypeVar
 from urllib.parse import urlparse, urlunparse
 
 import anyio
@@ -92,7 +93,7 @@ class ListView(collections.abc.Sequence[V], Generic[V]):
         list_ = self._internal_list
         # pformat only works on literal list, so convert if we have
         # some other list-like
-        if not type(list_) is list:
+        if type(list_) is not list:
             list_ = list(self._internal_list)
         p.text(pformat(list_))
 
@@ -138,7 +139,7 @@ class DictView(collections.abc.Mapping[K, V], Generic[K, V]):
         d = self._internal_dict
         # pformat only works on literal dict, so convert if we have
         # some other dict-like
-        if not type(d) is dict:
+        if type(d) is not dict:
             d = dict(self._internal_dict)
         p.text(pformat(d))
 
@@ -172,7 +173,7 @@ class OneShotCachedMap(collections.abc.Mapping[K, V], Generic[K, V]):
     __slots__ = ("__mapping", "__lock")
 
     def __init__(self, *args, **kwargs: Callable[[], V]):
-        dictionary: dict[K, Union[Callable[[], V], V]] = dict(*args, **kwargs)
+        dictionary: dict[K, Callable[[], V] | V] = dict(*args, **kwargs)
         wrap = _OneShotCachedMapWrapper
         # TODO should be recursive lock?
         self.__lock = threading.Lock()
@@ -222,12 +223,10 @@ class OneShotCachedMap(collections.abc.Mapping[K, V], Generic[K, V]):
         # make sure checking 'in' does not trigger evaluation
         return k in self.__mapping
 
-    def __getstate__(self) -> collections.abc.Mapping[K, Union[Callable[[], V], V]]:
+    def __getstate__(self) -> collections.abc.Mapping[K, Callable[[], V] | V]:
         return self.__mapping
 
-    def __setstate__(
-        self, mapping: collections.abc.Mapping[K, Union[Callable[[], V], V]]
-    ):
+    def __setstate__(self, mapping: collections.abc.Mapping[K, Callable[[], V] | V]):
         self.__mapping = mapping
         self.__lock = threading.Lock()
 
@@ -319,11 +318,11 @@ class CachingMap(collections.abc.Mapping[K, V], Generic[K, V]):
 
     def __getstate__(
         self,
-    ) -> Tuple[collections.abc.Mapping[K, Callable[[], V]], dict[K, V]]:
+    ) -> tuple[collections.abc.Mapping[K, Callable[[], V]], dict[K, V]]:
         return self.__mapping, self.__cache
 
     def __setstate__(
-        self, state: Tuple[collections.abc.Mapping[K, Callable[[], V]], dict[K, V]]
+        self, state: tuple[collections.abc.Mapping[K, Callable[[], V]], dict[K, V]]
     ):
         mapping, cache = state
         self.__mapping = mapping
@@ -568,7 +567,7 @@ def expand_environment_variables(config: T) -> T:
 
 
 @contextlib.contextmanager
-def prepend_to_sys_path(*paths: Union[str, Path]) -> Iterator[None]:
+def prepend_to_sys_path(*paths: str | Path) -> Iterator[None]:
     "Temporarily prepend items to sys.path."
 
     for item in reversed(paths):
@@ -637,8 +636,8 @@ class UnsupportedQueryType(TypeError):
     pass
 
 
-class Conflicts(Exception):
-    "Prompts the server to send 409 Conflicts with message"
+class Conflicts(ValueError):
+    """Prompts the server to send 409 Conflicts with message"""
 
     pass
 
@@ -651,6 +650,71 @@ class BrokenLink(Exception):
 
 class UnsafeIdentifier(ValueError):
     pass
+
+
+class UnsafePath(ValueError):
+    "A path built from untrusted input would leave the directory it must stay in."
+
+    pass
+
+
+def contained_path(root: str | Path, untrusted: str | Path) -> Path:
+    """
+    Join an untrusted relative path onto a trusted root directory.
+
+    Return the joined path with `..` components and symbolic links resolved.
+    Raise UnsafePath unless that path is the root itself or inside it.
+
+    An absolute `untrusted` path replaces the root when joined, so it is
+    rejected by the same check unless it happens to point inside the root.
+    """
+    if "\x00" in str(untrusted):
+        # Not every platform refuses a null byte when a path is resolved.
+        raise UnsafePath(f"The path {str(untrusted)!r} cannot be resolved.")
+    try:
+        resolved_root = Path(root).resolve()
+        candidate = (resolved_root / untrusted).resolve()
+    except (OSError, RuntimeError, ValueError) as err:
+        # For example a loop of symbolic links.
+        raise UnsafePath(f"The path {str(untrusted)!r} cannot be resolved.") from err
+    if not candidate.is_relative_to(resolved_root):
+        raise UnsafePath(
+            f"The path {str(untrusted)!r} is outside of the directory it is "
+            "relative to."
+        )
+    return candidate
+
+
+def is_safe_path_segment(segment: str) -> bool:
+    """
+    Tell whether a string can be used as one segment of a path.
+
+    A segment that is empty, is `.` or `..`, or contains a path separator
+    or a null byte would address something other than a direct child.
+    """
+    # "/" separates segments in URLs on every platform.
+    forbidden = {"/", "\x00", os.sep, os.altsep} - {None}
+    return (
+        isinstance(segment, str)
+        and segment not in ("", ".", "..")
+        and not any(character in segment for character in forbidden)
+    )
+
+
+def is_safe_key(key: str) -> bool:
+    """
+    Tell whether a string can be the key of a node.
+
+    A key is one segment of a URL path, so it cannot be empty, `.` or `..`,
+    or contain `/` or a null byte. Any other character is allowed: where a
+    key becomes a directory name, it is URL-quoted first.
+    """
+    return (
+        isinstance(key, str)
+        and key not in ("", ".", "..")
+        and "/" not in key
+        and "\x00" not in key
+    )
 
 
 # Arrow obtained an official MIME type 2021-06-23.
@@ -768,7 +832,7 @@ def is_coroutine_callable(call: Callable[..., Any]) -> bool:
         return inspect.iscoroutinefunction(call)
     if inspect.isclass(call):
         return False
-    dunder_call = getattr(call, "__call__", None)  # noqa: B004
+    dunder_call = getattr(call, "__call__", None)
     return inspect.iscoroutinefunction(dunder_call)
 
 
@@ -832,7 +896,7 @@ def ensure_uri(uri_or_path) -> str:
     return str(uri_str)
 
 
-def sanitize_uri(uri: str) -> tuple[str, Optional[str], Optional[str]]:
+def sanitize_uri(uri: str) -> tuple[str, str | None, str | None]:
     "Remove the username and password from uri if they are present."
     parsed_uri = urlparse(uri)
     netloc = parsed_uri.netloc

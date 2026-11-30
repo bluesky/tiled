@@ -41,9 +41,12 @@ def deserialize_arrow(buffer):
     return pyarrow.ipc.open_file(buffer).read_pandas()
 
 
-# There seems to be no official Parquet MIME type.
-# https://issues.apache.org/jira/browse/PARQUET-1889
-@default_serialization_registry.register(StructureFamily.table, "application/x-parquet")
+# application/vnd.apache.parquet is the registered media type, and what the
+# system mime database of some platforms gives for the .parquet extension.
+PARQUET_MIME_TYPES = ["application/x-parquet", "application/vnd.apache.parquet"]
+
+
+@default_serialization_registry.register(StructureFamily.table, PARQUET_MIME_TYPES)
 def serialize_parquet(mimetype, df, metadata, preserve_index=True):
     import pyarrow.parquet
 
@@ -153,18 +156,19 @@ if modules_available("orjson"):
         ),
     )
 
-    # Newline-delimited JSON. For example, this DataFrame:
+    # RFC 7464 JSON text sequence. For example, this DataFrame:
     #
     # >>> pandas.DataFrame({"a": [1,2,3], "b": [4,5,6]})
     #
-    # renders as this multi-line output:
+    # renders as this sequence, where each line starts with the ASCII record
+    # separator (shown here as RS) and ends with a line feed:
     #
-    # {'a': 1, 'b': 4}
-    # {'a': 2, 'b': 5}
-    # {'a': 3, 'b': 6}
+    # RS{'a': 1, 'b': 4}
+    # RS{'a': 2, 'b': 5}
+    # RS{'a': 3, 'b': 6}
     @default_serialization_registry.register(
         StructureFamily.table,
-        "application/json-seq",  # official mimetype for newline-delimited JSON
+        "application/json-seq",
     )
     def json_sequence(mimetype, df, metadata):
         # Build a JSON-safe version of the dataframe once, then emit row-by-row.
@@ -174,14 +178,46 @@ if modules_available("orjson"):
             yield b""
             return
         columns = list(safe)
-        # First row has no leading newline; subsequent rows do.
-        yield orjson.dumps({col: safe[col][0] for col in columns})
-        for i in range(1, n):
-            yield b"\n" + orjson.dumps({col: safe[col][i] for col in columns})
+        for i in range(n):
+            yield (
+                b"\x1e" + orjson.dumps({col: safe[col][i] for col in columns}) + b"\n"
+            )
 
 
 if modules_available("h5py"):
-    from .container import serialize_hdf5
+
+    def serialize_hdf5(mimetype, df, metadata, preserve_index=False):
+        import h5py
+        import numpy
+
+        from ..utils import SerializationError
+
+        buffer = io.BytesIO()
+        with h5py.File(buffer, mode="w") as file:
+            try:
+                file.attrs.update(metadata)
+            except TypeError:
+                raise SerializationError(
+                    "Metadata contains types or structure that does not fit into HDF5."
+                )
+            if preserve_index:
+                df = df.reset_index()
+            for column in df.columns:
+                values = df[column].to_numpy()
+                if values.dtype == object:
+                    try:
+                        file.create_dataset(
+                            str(column),
+                            data=numpy.array([str(v) for v in values], dtype=object),
+                            dtype=h5py.string_dtype(),
+                        )
+                    except (TypeError, ValueError) as err:
+                        raise SerializationError(
+                            f"Column {column!r} cannot be stored in HDF5: {err}"
+                        )
+                else:
+                    file.create_dataset(str(column), data=values)
+        return buffer.getbuffer()
 
     default_serialization_registry.register(
         StructureFamily.table, "application/x-hdf5", serialize_hdf5

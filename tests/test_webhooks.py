@@ -11,12 +11,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import quote as urlquote
 
 import anyio
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 import stamina
 from fastapi import FastAPI, HTTPException
-from httpx import Response
+from httpx2 import Response
 from sqlalchemy import select as sa_select
 
 from tiled.catalog import from_uri, in_memory
@@ -44,6 +44,7 @@ from tiled.server.webhooks import (
     _sign,
     check_url_ssrf_safety,
 )
+from tiled.utils import ensure_uri
 
 from .conftest import TOY_AUTHENTICATION
 from .utils import enter_username_password
@@ -83,7 +84,9 @@ def _capturing_mock() -> list[dict[str, Any]]:
 @pytest.fixture(scope="module")
 def app(tmpdir_module: Any) -> FastAPI:
     tree = in_memory(
-        writable_storage=[f"file://localhost{tmpdir_module / 'data'}"],
+        writable_storage=[ensure_uri(tmpdir_module / "data")],
+        # Streaming cache on, as in production, to catch payload regressions.
+        cache_config={"uri": "memory://", "data_ttl": 60, "seq_ttl": 60},
     )
     return build_app(
         tree,
@@ -441,9 +444,9 @@ class TestWebhookIntegration:
 
         paths = [e["path"] for e in received]
         assert any(node_key in p for p in paths), "expected event for watched sub-tree"
-        assert not any(
-            sibling_key in str(p) for p in paths
-        ), "unexpected event for sibling sub-tree"
+        assert not any(sibling_key in str(p) for p in paths), (
+            "unexpected event for sibling sub-tree"
+        )
 
     @respx.mock
     def test_subnode_webhook_in_list_for_its_path(
@@ -491,6 +494,7 @@ class TestWebhookIntegration:
         event = received[0]
         assert event["type"] == EventType.container_child_metadata_updated
         assert event["key"] == node_key
+        assert event["metadata"] == {"color": "red"}
 
     @respx.mock
     def test_event_filter_excludes_wrong_type(
@@ -529,9 +533,9 @@ class TestWebhookIntegration:
         event = received[0]
         assert event["type"] == EventType.container_child_metadata_updated
         # The payload must reflect the existing metadata, not an empty dict.
-        assert event.get("metadata") == {
-            "color": "blue"
-        }, "Webhook payload should include pre-existing metadata when only specs changed"
+        assert event.get("metadata") == {"color": "blue"}, (
+            "Webhook payload should include pre-existing metadata when only specs changed"
+        )
 
     @respx.mock
     def test_webhook_cascade_deleted_when_node_deleted(
@@ -680,6 +684,13 @@ def test_ssrf_private_ip_rejected(http: httpx.Client) -> None:
         ("https://dev/hook", "172.16.5.5"),
         ("https://local/hook", "192.168.1.1"),
         ("https://meta/hook", "169.254.169.254"),  # cloud metadata
+        ("https://v6/hook", "::1"),  # IPv6 loopback
+        ("https://v6/hook", "::"),  # IPv6 unspecified
+        ("https://v6/hook", "::ffff:127.0.0.1"),  # IPv4-mapped loopback
+        ("https://v6/hook", "::ffff:169.254.169.254"),  # IPv4-mapped metadata
+        ("https://v6/hook", "::a9fe:a9fe"),  # IPv4-compatible metadata
+        ("https://v6/hook", "2002:a9fe:a9fe::1"),  # 6to4 metadata
+        ("https://v6/hook", "2001:0:0:0:0:0:5601:5601"),  # Teredo, metadata
     ],
 )
 def test_ssrf_check_blocks_private_ips(url: str, blocked_ip: str) -> None:
@@ -688,7 +699,8 @@ def test_ssrf_check_blocks_private_ips(url: str, blocked_ip: str) -> None:
     def _fake(host, port, *args, **kwargs):
         parsed_host = url.split("//")[1].split("/")[0]
         if host == parsed_host:
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (blocked_ip, 0))]
+            family = socket.AF_INET6 if ":" in blocked_ip else socket.AF_INET
+            return [(family, socket.SOCK_STREAM, 6, "", (blocked_ip, 0))]
         return original(host, port, *args, **kwargs)
 
     with patch("tiled.server.webhooks.socket.getaddrinfo", side_effect=_fake):
@@ -728,8 +740,9 @@ def test_ssrf_check_passes_exception() -> None:
             return "example.com"
         return "example3.com"
 
-    with patch("tiled.server.webhooks.socket.getaddrinfo", side_effect=_fake), patch(
-        "tiled.server.webhooks.socket.getfqdn", side_effect=_fake2
+    with (
+        patch("tiled.server.webhooks.socket.getaddrinfo", side_effect=_fake),
+        patch("tiled.server.webhooks.socket.getfqdn", side_effect=_fake2),
     ):
         check_url_ssrf_safety(
             "https://example.com/hook", ["93.184.216.0/24"], ["example.com"]
@@ -750,8 +763,9 @@ def test_ssrf_check_blocks_custom_local_network_not_accepted() -> None:
         else:
             return "example3.com"
 
-    with patch("tiled.server.webhooks.socket.getaddrinfo", side_effect=_fake), patch(
-        "tiled.server.webhooks.socket.getfqdn", side_effect=_fake2
+    with (
+        patch("tiled.server.webhooks.socket.getaddrinfo", side_effect=_fake),
+        patch("tiled.server.webhooks.socket.getfqdn", side_effect=_fake2),
     ):
         with pytest.raises(ValueError, match="blocked network 93.184.216.0/24"):
             check_url_ssrf_safety(
@@ -771,8 +785,9 @@ def test_ssrf_check_bad_network() -> None:
         else:
             return "example3.com"
 
-    with patch("tiled.server.webhooks.socket.getaddrinfo", side_effect=_fake), patch(
-        "tiled.server.webhooks.socket.getfqdn", side_effect=_fake2
+    with (
+        patch("tiled.server.webhooks.socket.getaddrinfo", side_effect=_fake),
+        patch("tiled.server.webhooks.socket.getfqdn", side_effect=_fake2),
     ):
         with pytest.raises(
             ValueError,
@@ -797,8 +812,9 @@ def test_ssrf_check_bad_accepted_hostname() -> None:
         else:
             return "example3.com"
 
-    with patch("tiled.server.webhooks.socket.getaddrinfo", side_effect=_fake), patch(
-        "tiled.server.webhooks.socket.getfqdn", side_effect=_fake2
+    with (
+        patch("tiled.server.webhooks.socket.getaddrinfo", side_effect=_fake),
+        patch("tiled.server.webhooks.socket.getfqdn", side_effect=_fake2),
     ):
         with pytest.raises(
             ValueError,
@@ -1075,9 +1091,9 @@ def test_webhooks_disabled_router_not_mounted(tmp_path: Any) -> None:
     with Context.from_app(app_no_webhooks) as ctx:
         http = ctx.http_client
         resp = http.get("/api/v1/webhooks/target/")
-        assert (
-            resp.status_code == 404
-        ), "Webhook router should not be mounted when webhooks: is absent from config"
+        assert resp.status_code == 404, (
+            "Webhook router should not be mounted when webhooks: is absent from config"
+        )
 
 
 # ---------------------------------------------------------------------------

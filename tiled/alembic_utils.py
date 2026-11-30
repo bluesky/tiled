@@ -1,14 +1,19 @@
+import asyncio
+import concurrent.futures
 import contextlib
 import os.path
 import tempfile
-from collections.abc import Generator
+from collections.abc import Awaitable, Callable, Generator, Iterable
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import TypeVar
 
 from alembic import command
 from alembic.config import Config
 from alembic.runtime import migration
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+T = TypeVar("T")
 
 
 def write_alembic_ini(
@@ -123,7 +128,7 @@ class DatabaseUpgradeNeeded(Exception):
 
 async def get_current_revision(
     engine: AsyncEngine, known_revisions: Iterable[str]
-) -> Optional[str]:
+) -> str | None:
     redacted_url = engine.url._replace(password="[redacted]")
     async with engine.connect() as conn:
         context = await conn.run_sync(migration.MigrationContext.configure)
@@ -147,8 +152,17 @@ async def get_current_revision(
 
 
 async def check_database(
-    engine: AsyncEngine, required_revision: str, known_revisions: Iterable[str]
-):
+    engine: AsyncEngine,
+    required_revision: str,
+    known_revisions: Iterable[str],
+    accepted_revisions: Iterable[str] = (),
+) -> str:
+    """
+    Check that the database is at `required_revision`; return its revision.
+
+    A database at one of `accepted_revisions` passes as well (see
+    `revisions_accepted_at_startup`).
+    """
     revision = await get_current_revision(engine, known_revisions)
     redacted_url = engine.url._replace(password="[redacted]")
     if revision is None:
@@ -156,8 +170,122 @@ async def check_database(
             f"The database {redacted_url} has no revision stamp. It may be empty. "
             "It can be initialized with `initialize_database(engine)`."
         )
-    elif revision != required_revision:
+    elif revision != required_revision and revision not in accepted_revisions:
         raise DatabaseUpgradeNeeded(
             f"The database {redacted_url} has revision {revision} and "
             f"needs to be upgraded to revision {required_revision}."
         )
+    return revision
+
+
+def _run_outside_event_loop(func: Callable[[], T]) -> T:
+    """Call `func`, in a worker thread if this thread is running an event loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        in_event_loop = False
+    else:
+        in_event_loop = True
+    if not in_event_loop:
+        return func()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(func).result()
+
+
+def initialize_database_if_needed(
+    database_uri: str,
+    initialize_database: Callable[[AsyncEngine], Awaitable[None]],
+    required_revision: str,
+    known_revisions: Iterable[str],
+    alembic_ini_template_path: str | Path,
+    alembic_dir: str | Path,
+) -> bool:
+    """
+    Create the tables and stamp the head alembic revision, unless already done.
+
+    Returns True if the database was initialized by this call and False if it
+    was already initialized. Raises `DatabaseUpgradeNeeded` or
+    `UnrecognizedDatabase` as `check_database` does.
+
+    This is a blocking call. Alembic drives its own event loop while stamping,
+    so when called from a thread that is itself running an event loop (for
+    example, during an ASGI application startup) the work is done in a worker
+    thread, using connections private to that thread.
+
+    Parameters
+    ----------
+    database_uri : str
+        A SQLAlchemy database URI with an async driver, e.g. `sqlite+aiosqlite:///catalog.db`.
+    initialize_database : async callable
+        Creates the tables, given an `AsyncEngine`.
+    required_revision, known_revisions : str, Iterable[str]
+        The head revision and all known revisions of this database's
+        migrations, as passed to `check_database`.
+    alembic_ini_template_path, alembic_dir : path
+        As passed to `stamp_head`.
+    """
+
+    async def do_setup() -> bool:
+        engine = create_async_engine(database_uri)
+        try:
+            async with _initialization_lock(engine):
+                try:
+                    await check_database(engine, required_revision, known_revisions)
+                except UninitializedDatabase:
+                    await initialize_database(engine)
+                    # env.py calls asyncio.run, which can't nest; use a thread.
+                    await asyncio.to_thread(
+                        stamp_head, alembic_ini_template_path, alembic_dir, database_uri
+                    )
+                    return True
+                return False
+        finally:
+            await engine.dispose()
+
+    return _run_outside_event_loop(lambda: asyncio.run(do_setup()))
+
+
+# A migration script can set this module attribute to False to declare that the
+# server code at its revision runs correctly on a database at the previous
+# revision, so that the migration may be applied after that code is deployed.
+REQUIRED_AT_STARTUP = "required_at_startup"
+
+
+def revisions_accepted_at_startup(
+    alembic_dir: str | Path, required_revision: str
+) -> list[str]:
+    """
+    The database revisions at which a server requiring `required_revision` starts.
+
+    These are `required_revision` itself and, if its migration script declares
+    `required_at_startup = False`, the revision before it. At most one
+    migration may be pending: the declaration is about the code shipped with
+    that migration and says nothing about code that is further ahead.
+    """
+    from alembic.script import ScriptDirectory
+
+    head = ScriptDirectory(str(alembic_dir)).get_revision(required_revision)
+    accepted = [required_revision]
+    if not getattr(head.module, REQUIRED_AT_STARTUP, True):
+        down_revision = head.down_revision
+        if isinstance(down_revision, str):
+            accepted.append(down_revision)
+        elif down_revision is not None:
+            accepted.extend(down_revision)
+    return accepted
+
+
+# Arbitrary. Advisory locks are scoped per database.
+INITIALIZATION_LOCK_KEY = 0x711ED
+
+
+@contextlib.asynccontextmanager
+async def _initialization_lock(engine: AsyncEngine):
+    "Serialize initialization across replicas. PostgreSQL only."
+    if engine.dialect.name != "postgresql":
+        yield
+        return
+
+    async with engine.begin() as conn:
+        await conn.execute(select(func.pg_advisory_xact_lock(INITIALIZATION_LOCK_KEY)))
+        yield

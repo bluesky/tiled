@@ -5,6 +5,7 @@ Revises: 13024b8a6b74
 Create Date: 2025-02-18 14:15:48.967976
 
 """
+
 import sqlalchemy as sa
 from alembic import op
 
@@ -97,7 +98,7 @@ def downgrade():
             op.add_column(
                 table,
                 sa.Column(
-                    f"{column}_naive", sa.DateTime(timezone=False), nullable=False
+                    f"{column}_naive", sa.DateTime(timezone=False), nullable=True
                 ),
             )
 

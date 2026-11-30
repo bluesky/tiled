@@ -3,29 +3,24 @@ from __future__ import annotations
 import copy
 import hashlib
 import logging
+import os
 import re
-from collections.abc import Set
-from contextlib import closing
+from collections.abc import Callable, Iterator, Sequence, Set
+from contextlib import AbstractContextManager, closing, nullcontext
 from typing import (
     TYPE_CHECKING,
     Any,
-    Callable,
-    Iterator,
-    List,
     Literal,
-    Optional,
-    Sequence,
-    Tuple,
     TypedDict,
-    Union,
     cast,
 )
+from urllib.parse import urlparse
 
 from tiled.utils import UnsafeIdentifier
 
 if TYPE_CHECKING:
-    from .ragged import RaggedAdapter
     from .awkward import AwkwardAdapter
+    from .ragged import RaggedAdapter
 
 import adbc_driver_manager
 import numpy
@@ -42,15 +37,27 @@ from ..storage import (
     SQLStorage,
     Storage,
     get_storage,
+    strip_connection_parameters,
+    strip_storage_uri_query_on_write,
 )
 from ..structures.core import Spec, StructureFamily
 from ..structures.data_source import Asset, DataSource
 from ..structures.table import TableStructure
 from ..type_aliases import JSON
 from .array import ArrayAdapter
+from .utils import ColumnMismatchError
+
+try:
+    from opentelemetry import trace as _otel_trace
+
+    _STORAGE_TRACER = _otel_trace.get_tracer("tiled.storage")
+except ImportError:  # OpenTelemetry is an optional dependency.
+    _STORAGE_TRACER = None
 
 DIALECTS = Literal["postgresql", "sqlite", "duckdb"]
 TABLE_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
+# What a table name read back from a catalog must look like.
+STORED_TABLE_NAME_PATTERN = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 COLUMN_NAME_PATTERN = re.compile(r"^[a-zA-Z_].*$")
 FORBIDDEN_CHARACTERS = re.compile(
     r"""
@@ -150,20 +157,27 @@ class SQLAdapter(Adapter[TableStructure]):
         table_name: str,
         dataset_id: int,
         *,
-        order_by_args: Optional[List[_OrderByArgs]] = None,
-        primary_key: Optional[List[str]] = None,
-        metadata: Optional[JSON] = None,
-        specs: Optional[List[Spec]] = None,
+        order_by_args: list[_OrderByArgs] | None = None,
+        primary_key: list[str] | None = None,
+        metadata: JSON | None = None,
+        specs: list[Spec] | None = None,
     ) -> None:
         self.storage: SQLStorage = cast(SQLStorage, get_storage(data_uri))
         self._metadata = metadata or {}
         self._structure = structure
         self.specs = list(specs or [])
+        # Both go into SQL statements as text. The server chooses them for the
+        # data sources it creates, but a catalog may hold other values. A
+        # stored table name may have capitals, so only the characters that a
+        # quoted identifier cannot hold safely are refused.
+        is_safe_identifier(table_name, STORED_TABLE_NAME_PATTERN)
+        if not isinstance(dataset_id, int) or isinstance(dataset_id, bool):
+            raise UnsafeIdentifier(f"The dataset id {dataset_id!r} is not an integer.")
         self.table_name = table_name
         self.dataset_id = dataset_id
 
-        self.order_by_args: List[_OrderByArgs] = order_by_args or []
-        self.primary_key: List[str] = primary_key or []
+        self.order_by_args: list[_OrderByArgs] = order_by_args or []
+        self.primary_key: list[str] = primary_key or []
 
         for arg in self.order_by_args:
             column = arg["column"]
@@ -192,15 +206,6 @@ class SQLAdapter(Adapter[TableStructure]):
                     f"primary_key column '{key}' has type {arrow_type} which is not suitable "
                     f"as a primary key (nested types and floating-point types are not allowed)"
                 )
-            if arg["direction"] not in ("asc", "desc"):
-                raise ValueError(
-                    f"order_by direction must be 'asc' or 'desc', got '{arg['direction']}'"
-                )
-        for key in self.primary_key:
-            if key not in self.structure().columns:
-                raise ValueError(
-                    f"primary_key column '{key}' is not in the structure columns"
-                )
 
         super().__init__(structure, metadata=metadata, specs=specs)
 
@@ -209,7 +214,7 @@ class SQLAdapter(Adapter[TableStructure]):
         return {SQLStorage, EmbeddedSQLStorage, RemoteSQLStorage}
 
     @classmethod
-    def get_table_name(cls, data_source: "DataSource[TableStructure]") -> str:
+    def get_table_name(cls, data_source: DataSource[TableStructure]) -> str:
         "If not defined, generate a default table name based on the Arrow schema and parameters"
 
         suffix = "".join(data_source.parameters.get("primary_key", ""))
@@ -225,7 +230,7 @@ class SQLAdapter(Adapter[TableStructure]):
         cls,
         storage: SQLStorage,
         data_source: DataSource[TableStructure],
-        path_parts: Optional[List[str]] = None,
+        path_parts: list[str] | None = None,
     ) -> DataSource[TableStructure]:
         """Initialize (or update) a data source, including the list of assets, for given uri.
 
@@ -319,10 +324,18 @@ class SQLAdapter(Adapter[TableStructure]):
             data_source.parameters["dataset_id"] = dataset_id
             conn.commit()
 
+        # Store URI *without* credentials. Behind a feature flag, also strip
+        # connection-tuning query parameters. (Reads match on database name
+        # regardless, via get_storage, so Assets written either way remain
+        # resolvable.)
+        data_uri = (
+            strip_connection_parameters(storage.uri)
+            if strip_storage_uri_query_on_write()
+            else storage.uri
+        )
         data_source.assets.append(
             Asset(
-                # Store URI *without* credentials.
-                data_uri=storage.uri,
+                data_uri=data_uri,
                 is_directory=False,
                 parameter="data_uri",
                 num=None,
@@ -336,8 +349,8 @@ class SQLAdapter(Adapter[TableStructure]):
         data_source: DataSource[TableStructure],
         node: Node,
         /,
-        **kwargs: Optional[Any],
-    ) -> "SQLAdapter":
+        **kwargs: Any | None,
+    ) -> SQLAdapter:
         return cls(
             data_source.assets[0].data_uri,
             structure=data_source.structure,
@@ -352,7 +365,7 @@ class SQLAdapter(Adapter[TableStructure]):
     def structure(self) -> TableStructure:
         return self._structure
 
-    def get(self, key: str) -> Union[ArrayAdapter, AwkwardAdapter, RaggedAdapter, None]:
+    def get(self, key: str) -> ArrayAdapter | AwkwardAdapter | RaggedAdapter | None:
         """Get the data for a specific key
 
         Parameters
@@ -369,7 +382,7 @@ class SQLAdapter(Adapter[TableStructure]):
 
     def __getitem__(
         self, key: str
-    ) -> Union[ArrayAdapter, AwkwardAdapter, RaggedAdapter, None]:
+    ) -> ArrayAdapter | AwkwardAdapter | RaggedAdapter | None:
         """Get the data for a specific key.
 
         Parameters
@@ -392,7 +405,7 @@ class SQLAdapter(Adapter[TableStructure]):
             and isinstance(array[0], numpy.ndarray)
         ):
             # accumulate errors until an attempt succeeds
-            errors: List[Exception] = []
+            errors: list[Exception] = []
 
             try:
                 array = numpy.vstack(cast("Sequence[numpy.ndarray]", array))
@@ -440,7 +453,7 @@ class SQLAdapter(Adapter[TableStructure]):
 
     def items(
         self,
-    ) -> Iterator[Tuple[str, Union[ArrayAdapter, AwkwardAdapter, RaggedAdapter]]]:
+    ) -> Iterator[tuple[str, ArrayAdapter | AwkwardAdapter | RaggedAdapter]]:
         """Iterate over the SQLAdapter data.
 
         Returns
@@ -456,12 +469,10 @@ class SQLAdapter(Adapter[TableStructure]):
     def append_partition(
         self,
         partition: int,
-        data: Union[
-            List[pyarrow.record_batch],
-            pyarrow.record_batch,
-            pandas.DataFrame,
-            pyarrow.Table,
-        ],
+        data: list[pyarrow.RecordBatch]
+        | pyarrow.RecordBatch
+        | pandas.DataFrame
+        | pyarrow.Table,
     ) -> None:
         """Write the data as arrow format
 
@@ -469,7 +480,7 @@ class SQLAdapter(Adapter[TableStructure]):
         ----------
         partition : int
             The partition number to which the data will be appended.
-        data : Union[List[pyarrow.record_batch], pyarrow.record_batch, pandas.DataFrame, pyarrow.Table]
+        data : list[pyarrow.RecordBatch] | pyarrow.RecordBatch | pandas.DataFrame | pyarrow.Table
             data to append to the database.
         """
 
@@ -484,8 +495,22 @@ class SQLAdapter(Adapter[TableStructure]):
             else:
                 batches = data
             table = pyarrow.Table.from_batches(batches)
-        # Explicitly cast the table to the structure's schema
-        table = table.cast(self.structure().arrow_schema_decoded)
+        # Put the columns in the order of the structure's schema, and cast.
+        schema = self.structure().arrow_schema_decoded
+        if set(table.column_names) != set(schema.names):
+            raise ColumnMismatchError(
+                f"The columns {table.column_names} do not match the columns of "
+                f"this table, {schema.names}."
+            )
+        try:
+            table = table.select(schema.names).cast(schema)
+        except (pyarrow.ArrowInvalid, pyarrow.ArrowNotImplementedError) as err:
+            # A value cannot be represented in the column's type (a float with
+            # a fraction in an integer column, text that is not a number), or
+            # there is no cast between the types at all (a list into a number).
+            raise ColumnMismatchError(
+                f"The data cannot be cast to the types of this table: {err}"
+            ) from err
         # Prepend columns for internal dataset_id and partition number.
         dataset_id_column = self.dataset_id * numpy.ones(len(table), dtype=numpy.int32)
         partition_id_column = partition * numpy.ones(len(table), dtype=numpy.int16)
@@ -503,11 +528,38 @@ class SQLAdapter(Adapter[TableStructure]):
 
         with closing(self.storage.connect()) as conn:
             with conn.cursor() as cursor:
-                cursor.adbc_ingest(self.table_name, table, mode="append")
+                with self._adbc_ingest_span():
+                    cursor.adbc_ingest(self.table_name, table, mode="append")
             conn.commit()
 
+    def _adbc_ingest_span(self) -> AbstractContextManager[Any]:
+        """OpenTelemetry tracing span for the bulk `adbc_ingest` write.
+
+        `adbc_ingest` bypasses the DBAPI `execute()` path, so the generic
+        dbapi instrumentation does not trace it; emit a span explicitly with the
+        same db attributes as the other storage spans. A no-op if OpenTelemetry
+        is not installed or tracing is not configured.
+        """
+        if _STORAGE_TRACER is None or not os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT"):
+            return nullcontext()
+        attributes = {
+            "db.system": self.storage.dialect,
+            "db.sql.table": self.table_name,
+        }
+        db_name = urlparse(self.storage.uri).path.lstrip("/")
+        if db_name:
+            attributes["db.name"] = db_name
+        return cast(
+            AbstractContextManager[Any],
+            _STORAGE_TRACER.start_as_current_span(
+                "adbc_ingest",
+                kind=_otel_trace.SpanKind.CLIENT,
+                attributes=attributes,
+            ),
+        )
+
     def _read_full_table_or_partition(
-        self, fields: Optional[List[str]] = None, partition: Optional[int] = None
+        self, fields: list[str] | None = None, partition: int | None = None
     ) -> pyarrow.Table:
         """Read the data from the database
 
@@ -527,7 +579,12 @@ class SQLAdapter(Adapter[TableStructure]):
 
         # Make sure that requested columns exist and safe to put in SQL query.
         schema = self.structure().arrow_schema_decoded
-        req_cols = set(schema.names).intersection(fields) if fields else schema.names
+        if fields:
+            if unknown := [field for field in fields if field not in schema.names]:
+                raise KeyError(f"Unknown columns: {unknown}")
+            req_cols = list(fields)
+        else:
+            req_cols = schema.names
 
         query = (
             "SELECT " + ", ".join([f'"{c.lower()}"' for c in req_cols]) + " "
@@ -541,10 +598,16 @@ class SQLAdapter(Adapter[TableStructure]):
         else:
             order_by_partition = [{"column": "_partition_id", "direction": "asc"}]
 
-        if args := self.order_by_args + order_by_partition:
-            query += " ORDER BY " + ", ".join(
-                [f'"{c["column"].lower()}" {c["direction"].upper()}' for c in args]
-            )
+        order_by = [
+            f'"{c["column"].lower()}" {c["direction"].upper()}'
+            for c in self.order_by_args + order_by_partition
+        ]
+        # SQL leaves the order of rows that tie on the keys above undefined.
+        # rowid follows insertion order in DuckDB and SQLite.
+        if self.storage.dialect in ("duckdb", "sqlite"):
+            order_by.append("rowid")
+        if order_by:
+            query += " ORDER BY " + ", ".join(order_by)
 
         with closing(self.storage.connect()) as conn:
             with conn.cursor() as cursor:
@@ -563,7 +626,7 @@ class SQLAdapter(Adapter[TableStructure]):
 
         return data.cast(target_schema)
 
-    def read(self, fields: Optional[List[str]] = None) -> pandas.DataFrame:
+    def read(self, fields: list[str] | None = None) -> pandas.DataFrame:
         """Read the concatenated data from the entire table.
 
         Parameters
@@ -578,7 +641,7 @@ class SQLAdapter(Adapter[TableStructure]):
         return self._read_full_table_or_partition(fields=fields).to_pandas()
 
     def read_partition(
-        self, partition: int, fields: Optional[List[str]] = None
+        self, partition: int, fields: list[str] | None = None
     ) -> pandas.DataFrame:
         """Read a batch of data from a given partition.
 
@@ -640,7 +703,7 @@ ARROW_TO_PG_TYPES: dict[pyarrow.Field, str] = {
 }
 
 
-def arrow_field_to_pg_type(field: Union[pyarrow.Field, pyarrow.DataType]) -> str:
+def arrow_field_to_pg_type(field: pyarrow.Field | pyarrow.DataType) -> str:
     """Get the PostgreSQL type name for a given PyArrow field.
 
     Parameters
@@ -673,8 +736,8 @@ def arrow_field_to_pg_type(field: Union[pyarrow.Field, pyarrow.DataType]) -> str
     """
 
     def _resolve_type(
-        arrow_type: Union[pyarrow.Field, pyarrow.DataType]
-    ) -> Union[pyarrow.Field, pyarrow.DataType, str]:
+        arrow_type: pyarrow.Field | pyarrow.DataType,
+    ) -> pyarrow.Field | pyarrow.DataType | str:
         """Internal helper to resolve type, handling nested cases."""
         # Handle list types
         if pyarrow.types.is_list(arrow_type):
@@ -778,7 +841,7 @@ ARROW_TO_DUCKDB_TYPES = {
 }
 
 
-def arrow_field_to_duckdb_type(field: Union[pyarrow.Field, pyarrow.DataType]) -> str:
+def arrow_field_to_duckdb_type(field: pyarrow.Field | pyarrow.DataType) -> str:
     """Get the DuckDB type name for a given PyArrow field.
 
     Parameters
@@ -811,8 +874,8 @@ def arrow_field_to_duckdb_type(field: Union[pyarrow.Field, pyarrow.DataType]) ->
     """
 
     def _resolve_type(
-        arrow_type: Union[pyarrow.Field, pyarrow.DataType]
-    ) -> Union[pyarrow.Field, pyarrow.DataType, str]:
+        arrow_type: pyarrow.Field | pyarrow.DataType,
+    ) -> pyarrow.Field | pyarrow.DataType | str:
         """Internal helper to resolve type, handling nested cases."""
         # Handle decimal types with custom precision/scale
         if pyarrow.types.is_decimal(arrow_type):
@@ -912,7 +975,7 @@ ARROW_TO_SQLITE_TYPES: dict[pyarrow.Field, str] = {
 }
 
 
-def arrow_field_to_sqlite_type(field: Union[pyarrow.Field, pyarrow.DataType]) -> str:
+def arrow_field_to_sqlite_type(field: pyarrow.Field | pyarrow.DataType) -> str:
     """Get the SQLite type name for a given PyArrow field.
 
     Parameters
@@ -975,7 +1038,7 @@ def arrow_field_to_sqlite_type(field: Union[pyarrow.Field, pyarrow.DataType]) ->
 
 
 DIALECT_TO_TYPE_CONVERTER: dict[
-    DIALECTS, Callable[[Union[pyarrow.Field, pyarrow.DataType]], str]
+    DIALECTS, Callable[[pyarrow.Field | pyarrow.DataType], str]
 ] = {
     "duckdb": arrow_field_to_duckdb_type,
     "sqlite": arrow_field_to_sqlite_type,
@@ -1032,15 +1095,15 @@ def is_safe_identifier(
         )
 
     if not allow_reserved_words and identifier.lower() in RESERVED_WORDS:
-        raise ValueError(
+        raise UnsafeIdentifier(
             f'Reserved SQL keywords are not allowed in identifiers, "{identifier}"'
         )
 
     if pattern.match(identifier) is None:
-        raise ValueError(f'Malformed SQL identifier "{identifier}"')
+        raise UnsafeIdentifier(f'Malformed SQL identifier "{identifier}"')
 
     if match := FORBIDDEN_CHARACTERS.search(identifier):
-        raise ValueError(
+        raise UnsafeIdentifier(
             f'Invalid SQL identifier "{identifier}" '
             f"contains forbidden character(s): {', '.join(match.groups())}"
         )

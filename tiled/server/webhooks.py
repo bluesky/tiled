@@ -24,11 +24,10 @@ import json
 import logging
 import socket
 import uuid
-from datetime import datetime, timedelta, timezone
-from typing import Optional
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urlparse
 
-import httpx
+import httpx2 as httpx
 import stamina
 from sqlalchemy import delete, select
 
@@ -100,13 +99,35 @@ _STANDARD_BLOCKED_NETWORKS: list[ipaddress.IPv4Network | ipaddress.IPv6Network] 
     ipaddress.ip_network("100.64.0.0/10"),  # shared address space (CGNAT)
     ipaddress.ip_network("0.0.0.0/8"),  # "this" network
     ipaddress.ip_network("::1/128"),  # IPv6 loopback
+    ipaddress.ip_network("::/128"),  # IPv6 unspecified
     ipaddress.ip_network("fc00::/7"),  # IPv6 unique local
     ipaddress.ip_network("fe80::/10"),  # IPv6 link-local
 ]
 
 
+def _embedded_ipv4(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | None:
+    """The IPv4 address that an IPv6 address stands for, if any.
+
+    An IPv4-mapped (::ffff:a.b.c.d), IPv4-compatible (::a.b.c.d), 6to4 or
+    Teredo address reaches an IPv4 host, so it is judged as that host too.
+    """
+    if not isinstance(addr, ipaddress.IPv6Address):
+        return None
+    if addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    if addr.sixtofour is not None:
+        return addr.sixtofour
+    if addr.teredo is not None:
+        return addr.teredo[1]
+    if int(addr) >> 32 == 0:  # IPv4-compatible, deprecated but routable
+        return ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+    return None
+
+
 def get_combined_blocked_networks(
-    local_blocked_networks: Optional[list[str]],
+    local_blocked_networks: list[str] | None,
 ) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
     """Return the union of the standard blocked networks and any local overrides."""
     return (
@@ -119,8 +140,8 @@ def get_combined_blocked_networks(
 
 def check_url_ssrf_safety(
     url: str,
-    local_blocked_networks: Optional[list[str]] = None,
-    allow_delivery_hosts: Optional[list[str]] = None,
+    local_blocked_networks: list[str] | None = None,
+    allow_delivery_hosts: list[str] | None = None,
 ) -> None:
     """Raise ``ValueError`` if *url* resolves to a private/loopback/reserved address.
 
@@ -171,13 +192,19 @@ def check_url_ssrf_safety(
         ip_str = sockaddr[0]
         try:
             addr = ipaddress.ip_address(ip_str)
-            host = socket.getfqdn(ip_str)
         except ValueError:
             continue
+        addresses = [addr]
+        if (embedded := _embedded_ipv4(addr)) is not None:
+            addresses.append(embedded)
         for net in ALL_BLOCKED_NETWORKS:
-            if addr in net:
-                # Allow if this address is in allowed hosts
-                if allow_delivery_hosts and host in allow_delivery_hosts:
+            if any(a in net for a in addresses):
+                # Allow if this address is in allowed hosts. The reverse lookup
+                # is a network round-trip, so it is done only when it matters.
+                if (
+                    allow_delivery_hosts
+                    and socket.getfqdn(ip_str) in allow_delivery_hosts
+                ):
                     logger.info(
                         f"{addr} is in a blocked network {net} but is allowed because it is also in allowed hosts"
                     )
@@ -302,7 +329,7 @@ async def _deliver(
             delivery.attempts = last_attempt
             delivery.outcome = outcome
             delivery.error_detail = error_detail
-            delivery.delivered_at = datetime.now(tz=timezone.utc).replace(tzinfo=None)
+            delivery.delivered_at = datetime.now(tz=UTC).replace(tzinfo=None)
             await db.commit()
 
     if outcome == DeliveryOutcome.failed:
@@ -327,7 +354,7 @@ async def _prune_old_deliveries(
     wait = interval
     while True:
         await asyncio.sleep(wait)
-        cutoff = datetime.now(tz=timezone.utc).replace(tzinfo=None) - timedelta(
+        cutoff = datetime.now(tz=UTC).replace(tzinfo=None) - timedelta(
             days=max_age_days
         )
         try:
@@ -447,7 +474,7 @@ class WebhookDispatcher:
             # (webhook, delivery_id, plaintext_secret) for the tasks below.
             deliveries_to_fire = []
             for wh, delivery, event_id in rows_to_insert:
-                plaintext_secret: Optional[str] = None
+                plaintext_secret: str | None = None
                 if wh.secret:
                     plaintext_secret = _decrypt_secret(wh.secret, self.secret_keys)
                 deliveries_to_fire.append((wh, delivery.id, plaintext_secret, event_id))

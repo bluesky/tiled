@@ -1,12 +1,16 @@
 import collections
 import dataclasses
 import inspect
+import math
 import os
+import stat
 import warnings
-from datetime import datetime, timedelta, timezone
+from collections.abc import Callable, Iterable
+from datetime import UTC, datetime, timedelta
 from functools import cache, partial
 from pathlib import Path
-from typing import Callable, List, Literal, Optional, TypeVar, Union
+from typing import Literal, TypeVar
+from urllib.parse import quote
 
 import anyio
 import packaging
@@ -29,11 +33,13 @@ from jsonpatch import apply_patch as apply_json_patch
 from starlette.requests import URL
 from starlette.status import (
     HTTP_400_BAD_REQUEST,
+    HTTP_401_UNAUTHORIZED,
     HTTP_403_FORBIDDEN,
     HTTP_404_NOT_FOUND,
     HTTP_405_METHOD_NOT_ALLOWED,
     HTTP_406_NOT_ACCEPTABLE,
     HTTP_410_GONE,
+    HTTP_415_UNSUPPORTED_MEDIA_TYPE,
     HTTP_422_UNPROCESSABLE_CONTENT,
     HTTP_500_INTERNAL_SERVER_ERROR,
     HTTP_503_SERVICE_UNAVAILABLE,
@@ -49,13 +55,21 @@ from tiled.server.protocols import ExternalAuthenticator, InternalAuthenticator
 from tiled.server.schemas import Principal
 
 from .. import __version__
-from ..access_control.protocols import normalize_access_tags
+from ..access_control.protocols import ApprovedAccessTags, normalize_access_tags
 from ..links import links_for_node
 from ..ndslice import NDBlock, NDSlice
+from ..serialization.awkward import zipped_buffer_names
 from ..stream_messages import ArrayPatch
 from ..structures.core import Spec, StructureFamily
 from ..type_aliases import AccessTags, Scopes
-from ..utils import BrokenLink, ensure_awaitable, patch_mimetypes, path_from_uri
+from ..utils import (
+    BrokenLink,
+    UnsafePath,
+    contained_path,
+    ensure_awaitable,
+    patch_mimetypes,
+    path_from_uri,
+)
 from ..validation_registration import ValidationError, ValidationRegistry
 from . import schemas
 from ._backcompat import (
@@ -188,7 +202,7 @@ def _patch_route_signature(
                     default=Query(
                         None, alias=f"filter[{name}][condition][{field.name}]"
                     ),
-                    annotation=Optional[List[field_type]],
+                    annotation=list[field_type] | None,
                 )
                 parameters.append(injected_parameter)
         route_with_sig.__signature__ = signature.replace(parameters=parameters)
@@ -199,12 +213,62 @@ def _patch_route_signature(
     return inner
 
 
+def body_deserializer(
+    request: Request,
+    structure_family: str,
+    deserialization_registry: SerializationRegistry,
+):
+    """The media type of the request body, and the deserializer for it.
+
+    Parameters of the media type, such as a charset, take no part in the
+    lookup. Respond with 415 if the request names no media type, or one that
+    cannot be deserialized to this structure family.
+    """
+    media_type = request.headers.get("content-type", "").split(";", 1)[0].strip()
+    try:
+        deserializer = deserialization_registry.dispatch(structure_family, media_type)
+    except ValueError:
+        supported = ", ".join(deserialization_registry.media_types(structure_family))
+        raise HTTPException(
+            status_code=HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=(
+                f"The Content-Type {media_type!r} is not supported for "
+                f"{structure_family}. Supported: {supported}"
+            ),
+        )
+    return media_type, deserializer
+
+
+def require_within_bytesize_limit(nbytes: int, settings: Settings) -> None:
+    "Respond with 400 if a response of `nbytes` would exceed the configured limit."
+    if nbytes > settings.response_bytesize_limit:
+        raise HTTPException(
+            status_code=HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Response would exceed {settings.response_bytesize_limit}. "
+                "Use slicing ('?slice=...') to request smaller chunks."
+            ),
+        )
+
+
+def require_expected_buffers(keys: Iterable[str], expected_keys: set[str]) -> None:
+    "Respond with 400 if an uploaded awkward buffer is not one that the form names."
+    if unexpected_keys := sorted(set(keys) - expected_keys):
+        raise HTTPException(
+            status_code=HTTP_400_BAD_REQUEST,
+            detail=(
+                "The request body contains buffers that are not part of "
+                f"this array: {unexpected_keys}"
+            ),
+        )
+
+
 def get_router(
     query_registry: QueryRegistry,
     serialization_registry: SerializationRegistry,
     deserialization_registry: SerializationRegistry,
     validation_registry: ValidationRegistry,
-    authenticators: dict[str, Union[ExternalAuthenticator, InternalAuthenticator]],
+    authenticators: dict[str, ExternalAuthenticator | InternalAuthenticator],
 ) -> APIRouter:
     router = APIRouter()
 
@@ -322,13 +386,13 @@ def get_router(
                     + "/api"
                 },
             ).model_dump(),
-            expires=datetime.now(timezone.utc) + timedelta(seconds=600),
+            expires=datetime.now(UTC) + timedelta(seconds=600),
         )
 
     @router.get(
         "/search/{path:path}",
         response_model=schemas.Response[
-            List[schemas.Resource[schemas.NodeAttributes, dict, dict]],
+            list[schemas.Resource[schemas.NodeAttributes, dict, dict]],
             schemas.PaginationLinks,
             dict,
         ],
@@ -337,17 +401,17 @@ def get_router(
     async def search(
         request: Request,
         path: str,
-        fields: Optional[List[schemas.EntryFields]] = Query(list(schemas.EntryFields)),
-        select_metadata: Optional[str] = Query(None),
+        fields: list[schemas.EntryFields] | None = Query(list(schemas.EntryFields)),
+        select_metadata: str | None = Query(None),
         page: PaginationParams = Depends(),
-        sort: Optional[List[tuple[str, Literal[1, -1]]]] = Depends(sorting_param),
-        max_depth: Optional[int] = Query(None, ge=0, le=DEPTH_LIMIT),
+        sort: list[tuple[str, Literal[1, -1]]] | None = Depends(sorting_param),
+        max_depth: int | None = Query(None, ge=0, le=DEPTH_LIMIT),
         omit_links: bool = Query(False),
         include_data_sources: bool = Query(False),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         settings: Settings = Depends(get_settings),
         _=Security(check_scopes, scopes=["read:metadata"]),
@@ -421,6 +485,136 @@ def get_router(
             )
 
     @router.get(
+        "/search-deep/{path:path}",
+        response_model=schemas.Response[
+            list[schemas.Resource[schemas.NodeAttributes, dict, dict]],
+            schemas.PaginationLinks,
+            dict,
+        ],
+    )
+    @_patch_route_signature(query_registry)
+    async def search_deep(
+        request: Request,
+        path: str,
+        fields: list[schemas.EntryFields] | None = Query(list(schemas.EntryFields)),
+        select_metadata: str | None = Query(None),
+        page: PaginationParams = Depends(),
+        sort: list[tuple[str, Literal[1, -1]]] | None = Depends(sorting_param),
+        max_depth: int | None = Query(
+            None,
+            ge=1,
+            le=64,
+            description="Maximum number of levels below `path` to search.",
+        ),
+        omit_links: bool = Query(False),
+        include_data_sources: bool = Query(False),
+        principal: Principal | None = Depends(get_current_principal),
+        root_tree=Depends(get_root_tree),
+        session_state: dict = Depends(get_session_state),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
+        authn_scopes: Scopes = Depends(get_current_scopes),
+        settings: Settings = Depends(get_settings),
+        _=Security(check_scopes, scopes=["read:metadata"]),
+        **filters,
+    ):
+        """
+        Search all descendants of this node (at any depth), not just direct children.
+
+        See https://github.com/bluesky/tiled/issues/1368
+        """
+        entry = await get_entry(
+            path,
+            ["read:metadata"],
+            principal,
+            authn_access_tags,
+            authn_scopes,
+            root_tree,
+            session_state,
+            request.state.metrics,
+            {StructureFamily.container},
+            getattr(request.app.state, "access_policy", None),
+        )
+        if sort:
+            raise HTTPException(
+                status_code=HTTP_400_BAD_REQUEST,
+                detail="Sorting is not supported for deep search.",
+            )
+        if not hasattr(entry, "search_deep"):
+            raise HTTPException(
+                status_code=HTTP_400_BAD_REQUEST,
+                detail="This Tree does not support deep search.",
+            )
+        try:
+            entry = entry.search_deep(max_depth=max_depth)
+        except (NotImplementedError, ValueError) as err:
+            raise HTTPException(status_code=HTTP_400_BAD_REQUEST, detail=str(err))
+        if hasattr(entry, "map_mounts"):
+            # Mounted catalogs are reached by walking, not by `get_entry`, so
+            # the access policy has not been applied to them yet.
+            entry = await entry.map_mounts(
+                partial(
+                    filter_for_access,
+                    access_policy=getattr(request.app.state, "access_policy", None),
+                    principal=principal,
+                    authn_access_tags=authn_access_tags,
+                    authn_scopes=authn_scopes,
+                    scopes=["read:metadata"],
+                    metrics=request.state.metrics,
+                )
+            )
+        request.state.endpoint = "search"
+        try:
+            (
+                response,
+                metadata_stale_at,
+                must_revalidate,
+            ) = await construct_entries_response(
+                query_registry,
+                entry,
+                "/search-deep",
+                path,
+                page,
+                fields,
+                select_metadata,
+                omit_links,
+                include_data_sources,
+                filters,
+                None,  # Sorting is not yet supported for deep search.
+                get_base_url(request),
+                resolve_media_type(request),
+                max_depth=None,
+                exact_count_limit=settings.exact_count_limit,
+                deep=True,
+            )
+            response_model_dump = _model_dump_backcompat(request, response)
+
+            entries_stale_at = getattr(entry, "entries_stale_at", None)
+            headers = {}
+            if (metadata_stale_at is None) or (entries_stale_at is None):
+                expires = None
+            else:
+                expires = min(metadata_stale_at, entries_stale_at)
+            if must_revalidate:
+                headers["Cache-Control"] = "must-revalidate"
+            return json_or_msgpack(
+                request,
+                response_model_dump,
+                expires=expires,
+                headers=headers,
+            )
+        except BrokenLink as err:
+            raise HTTPException(status_code=HTTP_410_GONE, detail=err.args[0])
+        except NoEntry:
+            raise HTTPException(status_code=HTTP_404_NOT_FOUND, detail="No such entry.")
+        except WrongTypeForRoute as err:
+            raise HTTPException(status_code=HTTP_404_NOT_FOUND, detail=err.args[0])
+        except JMESPathError as err:
+            raise HTTPException(
+                status_code=HTTP_400_BAD_REQUEST,
+                detail=f"Malformed 'select_metadata' parameter raised JMESPathError: {err}",
+            )
+
+    @router.get(
         "/distinct/{path:path}",
         response_model=schemas.GetDistinctResponse,
     )
@@ -430,12 +624,12 @@ def get_router(
         request: Request,
         structure_families: bool = False,
         specs: bool = False,
-        metadata: Optional[List[str]] = Query(default=[]),
+        metadata: list[str] | None = Query(default=[]),
         counts: bool = False,
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["read:metadata"]),
         **filters,
@@ -477,16 +671,16 @@ def get_router(
     async def metadata(
         request: Request,
         path: str,
-        fields: Optional[List[schemas.EntryFields]] = Query(list(schemas.EntryFields)),
-        select_metadata: Optional[str] = Query(None),
-        max_depth: Optional[int] = Query(None, ge=0, le=DEPTH_LIMIT),
+        fields: list[schemas.EntryFields] | None = Query(list(schemas.EntryFields)),
+        select_metadata: str | None = Query(None),
+        max_depth: int | None = Query(None, ge=0, le=DEPTH_LIMIT),
         omit_links: bool = Query(False),
         include_data_sources: bool = Query(False),
         root_path: bool = Query(False),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         settings: Settings = Depends(get_settings),
         _=Security(check_scopes, scopes=["read:metadata"]),
@@ -547,13 +741,13 @@ def get_router(
         block: NDBlock = Depends(parse_block_param),
         slice: NDSlice = Depends(parse_slice_param),
         expected_shape=Depends(expected_shape),
-        format: Optional[str] = None,
-        filename: Optional[str] = None,
+        format: str | None = None,
+        filename: str | None = None,
         settings: Settings = Depends(get_settings),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["read:data"]),
     ):
@@ -619,6 +813,12 @@ def get_router(
                     f"{resulting_shape} that would result from the requested block and slice."
                 ),
             )
+        if entry.structure_family == StructureFamily.array:
+            # The size is known from the structure; check it before reading.
+            itemsize = entry.structure().data_type.to_numpy_dtype().itemsize
+            require_within_bytesize_limit(
+                math.prod(resulting_shape) * itemsize, settings
+            )
 
         if ndim == 0:
             # Handle special case of numpy scalar.
@@ -650,14 +850,7 @@ def get_router(
                     detail=f"The shape expected from the structure {expected_shape} "
                     f"does not match the actual data shape {array.shape}",
                 )
-        if array.nbytes > settings.response_bytesize_limit:
-            raise HTTPException(
-                status_code=HTTP_400_BAD_REQUEST,
-                detail=(
-                    f"Response would exceed {settings.response_bytesize_limit}. "
-                    "Use slicing ('?slice=...') to request smaller chunks."
-                ),
-            )
+        require_within_bytesize_limit(array.nbytes, settings)
         try:
             with record_timing(request.state.metrics, "pack"):
                 return await construct_data_response(
@@ -682,13 +875,13 @@ def get_router(
         request: Request,
         slice: NDSlice = Depends(parse_slice_param),
         expected_shape=Depends(expected_shape),
-        format: Optional[str] = None,
-        filename: Optional[str] = None,
+        format: str | None = None,
+        filename: str | None = None,
         settings: Settings = Depends(get_settings),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["read:data"]),
     ):
@@ -708,6 +901,18 @@ def get_router(
             getattr(request.app.state, "access_policy", None),
         )
         structure_family = entry.structure_family
+        if structure_family == StructureFamily.array:
+            # The size is known from the structure; check it before reading.
+            structure = entry.structure()
+            try:
+                shape = slice.shape_after_slice(structure.shape)
+            except IndexError:
+                raise HTTPException(
+                    status_code=HTTP_400_BAD_REQUEST,
+                    detail=f"Slice {slice} is out of range for shape {structure.shape}",
+                )
+            itemsize = structure.data_type.to_numpy_dtype().itemsize
+            require_within_bytesize_limit(math.prod(shape) * itemsize, settings)
         # Deferred import because this is not a required dependency of the server
         # for some use cases.
         import numpy
@@ -740,14 +945,7 @@ def get_router(
                 detail=f"The shape expected from the structure {expected_shape} "
                 f"does not match the actual data shape {array.shape}",
             )
-        if array.nbytes > settings.response_bytesize_limit:
-            raise HTTPException(
-                status_code=HTTP_400_BAD_REQUEST,
-                detail=(
-                    f"Response would exceed {settings.response_bytesize_limit}. "
-                    "Use slicing ('?slice=...') to request smaller chunks."
-                ),
-            )
+        require_within_bytesize_limit(array.nbytes, settings)
         try:
             with record_timing(request.state.metrics, "pack"):
                 return await construct_data_response(
@@ -768,10 +966,10 @@ def get_router(
     async def close_stream(
         request: Request,
         path: str,
-        principal: Optional[schemas.Principal] = Depends(get_current_principal),
+        principal: schemas.Principal | None = Depends(get_current_principal),
         root_tree: pydantic_settings.BaseSettings = Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["write:data"]),
     ):
@@ -794,20 +992,17 @@ def get_router(
         websocket: WebSocket,
         path: str,
         envelope_format: schemas.EnvelopeFormat = schemas.EnvelopeFormat.json,
-        start: Optional[int] = None,
-        principal: Optional[schemas.Principal] = Depends(
-            get_current_principal_websocket
-        ),
-        authn_access_tags: Optional[AccessTags] = Depends(
+        # 0 and -1 both mean "as far back as available".
+        start: int | None = Query(None, ge=-1),
+        principal: schemas.Principal | None = Depends(get_current_principal_websocket),
+        authn_access_tags: AccessTags | None = Depends(
             get_current_access_tags_websocket
         ),
         authn_scopes: Scopes = Depends(get_current_scopes_websocket),
         settings: Settings = Depends(get_settings),
         db_factory: Callable = Depends(get_database_session_factory),
-        api_key: Optional[str] = Depends(get_api_key_websocket),
-        decoded_access_token: Optional[dict] = Depends(
-            get_decoded_access_token_websocket
-        ),
+        api_key: str | None = Depends(get_api_key_websocket),
+        decoded_access_token: dict | None = Depends(get_decoded_access_token_websocket),
     ):
         root_tree = websocket.app.state.root_tree
         websocket.state.metrics = collections.defaultdict(
@@ -847,9 +1042,18 @@ def get_router(
                 await websocket.close(code=4003, reason="Authentication failed")
                 return
 
+        # Authorization is enforced per route, as for the HTTP routes.
+        required_scopes = ["read:data", "read:metadata"]
+        if not set(required_scopes).issubset(authn_scopes):
+            detail = f"Not enough permissions. Requires scopes {required_scopes}."
+            if needs_first_message_auth:
+                await websocket.close(code=4003, reason=detail)
+                return
+            raise HTTPException(status_code=HTTP_401_UNAUTHORIZED, detail=detail)
+
         entry = await get_entry(
             path,
-            ["read:data", "read:metadata"],
+            required_scopes,
             principal,
             authn_access_tags,
             authn_scopes,
@@ -871,7 +1075,7 @@ def get_router(
         base_websocket_url = URL(get_base_url_websocket(websocket))
         scheme = "https" if base_websocket_url.scheme == "wss" else "http"
         path_parts = [segment for segment in path.split("/") if segment]
-        path_str = "/".join(path_parts)
+        path_str = "/".join(quote(part, safe="") for part in path_parts)
         uri = f"{base_websocket_url.replace(scheme=scheme)}/array/full/{path_str}"
         handler = entry.make_ws_handler(websocket, formatter, uri)
         await handler(start, already_accepted=needs_first_message_auth)
@@ -883,13 +1087,13 @@ def get_router(
         request: Request,
         path: str,
         slice: NDSlice = Depends(parse_slice_param),
-        format: Optional[str] = None,
-        filename: Optional[str] = None,
+        format: str | None = None,
+        filename: str | None = None,
         settings: Settings = Depends(get_settings),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["read:data"]),
     ):
@@ -921,14 +1125,7 @@ def get_router(
                 ),
             ) from err
 
-        if array._impl.nbytes > settings.response_bytesize_limit:
-            raise HTTPException(
-                status_code=HTTP_400_BAD_REQUEST,
-                detail=(
-                    f"Response would exceed {settings.response_bytesize_limit}. "
-                    "Use slicing ('?slice=...') to request smaller chunks."
-                ),
-            )
+        require_within_bytesize_limit(array._impl.nbytes, settings)
         try:
             with record_timing(request.state.metrics, "pack"):
                 return await construct_data_response(
@@ -952,10 +1149,10 @@ def get_router(
         request: Request,
         path: str,
         persist: bool = Query(True, description="Persist data to storage"),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["write:data"]),
     ):
@@ -977,8 +1174,9 @@ def get_router(
                 detail="This node cannot accept array data.",
             )
 
-        media_type = request.headers["content-type"]
-        deserializer = deserialization_registry.dispatch("ragged", media_type)
+        media_type, deserializer = body_deserializer(
+            request, "ragged", deserialization_registry
+        )
 
         body = await request.body()
         await ensure_awaitable(
@@ -993,10 +1191,10 @@ def get_router(
         path: str,
         block: NDBlock = Depends(parse_block_param),
         persist: bool = Query(True, description="Persist data to storage"),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["write:data"]),
     ):
@@ -1018,8 +1216,9 @@ def get_router(
                 detail="This node cannot accept blocks of ragged array data.",
             )
 
-        media_type = request.headers["content-type"]
-        deserializer = deserialization_registry.dispatch("ragged", media_type)
+        media_type, deserializer = body_deserializer(
+            request, "ragged", deserialization_registry
+        )
 
         body = await request.body()
         await ensure_awaitable(
@@ -1038,10 +1237,10 @@ def get_router(
             False, description="Extend the array shape to fit the new data"
         ),
         persist: bool = Query(True, description="Persist data to storage"),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["write:data"]),
     ):
@@ -1073,8 +1272,9 @@ def get_router(
             )
 
         body = await request.body()
-        media_type = request.headers["content-type"]
-        deserializer = deserialization_registry.dispatch("ragged", media_type)
+        media_type, deserializer = body_deserializer(
+            request, "ragged", deserialization_registry
+        )
         structure = await ensure_awaitable(
             entry.patch,
             shape,
@@ -1097,15 +1297,15 @@ def get_router(
         path: str,
         request: Request,
         partition: int,
-        column: Optional[List[str]] = Query(None, min_length=1),
-        field: Optional[List[str]] = Query(None, min_length=1, deprecated=True),
-        format: Optional[str] = None,
-        filename: Optional[str] = None,
+        column: list[str] | None = Query(None, min_length=1),
+        field: list[str] | None = Query(None, min_length=1, deprecated=True),
+        format: str | None = None,
+        filename: str | None = None,
         settings: Settings = Depends(get_settings),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["read:data"]),
     ):
@@ -1162,14 +1362,14 @@ def get_router(
         path: str,
         request: Request,
         partition: int,
-        column: Optional[List[str]] = Body(None, min_length=1),
-        format: Optional[str] = None,
-        filename: Optional[str] = None,
+        column: list[str] | None = Body(None, min_length=1),
+        format: str | None = None,
+        filename: str | None = None,
         settings: Settings = Depends(get_settings),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["read:data"]),
     ):
@@ -1202,9 +1402,9 @@ def get_router(
         request: Request,
         partition: int,
         entry: AnyAdapter,
-        column: Optional[List[str]],
-        format: Optional[str],
-        filename: Optional[str],
+        column: list[str] | None,
+        format: str | None,
+        filename: str | None,
         settings: Settings,
     ):
         """
@@ -1257,14 +1457,14 @@ def get_router(
     async def get_table_full(
         request: Request,
         path: str,
-        column: Optional[List[str]] = Query(None, min_length=1),
-        format: Optional[str] = None,
-        filename: Optional[str] = None,
+        column: list[str] | None = Query(None, min_length=1),
+        format: str | None = None,
+        filename: str | None = None,
         settings: Settings = Depends(get_settings),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["read:data"]),
     ):
@@ -1300,14 +1500,14 @@ def get_router(
     async def post_table_full(
         request: Request,
         path: str,
-        column: Optional[List[str]] = Body(None, min_length=1),
-        format: Optional[str] = None,
-        filename: Optional[str] = None,
+        column: list[str] | None = Body(None, min_length=1),
+        format: str | None = None,
+        filename: str | None = None,
         settings: Settings = Depends(get_settings),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["read:data"]),
     ):
@@ -1338,9 +1538,9 @@ def get_router(
     async def table_full(
         request: Request,
         entry: AnyAdapter,
-        column: Optional[List[str]],
-        format: Optional[str],
-        filename: Optional[str],
+        column: list[str] | None,
+        format: str | None,
+        filename: str | None,
         settings: Settings,
     ):
         """
@@ -1388,12 +1588,12 @@ def get_router(
     async def get_container_full(
         request: Request,
         path: str,
-        principal: Optional[Principal] = Depends(get_current_principal),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        principal: Principal | None = Depends(get_current_principal),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
-        field: Optional[List[str]] = Query(None, min_length=1),
-        format: Optional[str] = None,
-        filename: Optional[str] = None,
+        field: list[str] | None = Query(None, min_length=1),
+        format: str | None = None,
+        filename: str | None = None,
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
         _=Security(check_scopes, scopes=["read:data"]),
@@ -1432,12 +1632,12 @@ def get_router(
     async def post_container_full(
         request: Request,
         path: str,
-        principal: Optional[Principal] = Depends(get_current_principal),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        principal: Principal | None = Depends(get_current_principal),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
-        field: Optional[List[str]] = Body(None, min_length=1),
-        format: Optional[str] = None,
-        filename: Optional[str] = None,
+        field: list[str] | None = Body(None, min_length=1),
+        format: str | None = None,
+        filename: str | None = None,
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
         _=Security(check_scopes, scopes=["read:data"]),
@@ -1471,12 +1671,12 @@ def get_router(
     async def container_full(
         request: Request,
         entry,
-        principal: Optional[Principal],
-        authn_access_tags: Optional[AccessTags],
+        principal: Principal | None,
+        authn_access_tags: AccessTags | None,
         authn_scopes: Scopes,
-        field: Optional[List[str]],
-        format: Optional[str],
-        filename: Optional[str],
+        field: list[str] | None,
+        format: str | None,
+        filename: str | None,
     ):
         """
         Fetch the data for the given container.
@@ -1525,12 +1725,12 @@ def get_router(
     async def node_full(
         request: Request,
         path: str,
-        principal: Optional[Principal] = Depends(get_current_principal),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        principal: Principal | None = Depends(get_current_principal),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
-        field: Optional[List[str]] = Query(None, min_length=1),
-        format: Optional[str] = None,
-        filename: Optional[str] = None,
+        field: list[str] | None = Query(None, min_length=1),
+        format: str | None = None,
+        filename: str | None = None,
         settings: Settings = Depends(get_settings),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
@@ -1608,14 +1808,14 @@ def get_router(
     async def get_awkward_buffers(
         request: Request,
         path: str,
-        form_key: Optional[List[str]] = Query(None, min_length=1),
-        format: Optional[str] = None,
-        filename: Optional[str] = None,
+        form_key: list[str] | None = Query(None, min_length=1),
+        format: str | None = None,
+        filename: str | None = None,
         settings: Settings = Depends(get_settings),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["read:data"]),
     ):
@@ -1658,14 +1858,14 @@ def get_router(
     async def post_awkward_buffers(
         request: Request,
         path: str,
-        body: List[str],
-        format: Optional[str] = None,
-        filename: Optional[str] = None,
+        body: list[str],
+        format: str | None = None,
+        filename: str | None = None,
         settings: Settings = Depends(get_settings),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["read:data"]),
     ):
@@ -1703,9 +1903,9 @@ def get_router(
     async def _awkward_buffers(
         request: Request,
         entry,
-        form_key: Optional[List[str]],
-        format: Optional[str],
-        filename: Optional[str],
+        form_key: list[str] | None,
+        format: str | None,
+        filename: str | None,
         settings: Settings,
     ):
         structure_family = entry.structure_family
@@ -1750,13 +1950,13 @@ def get_router(
     async def awkward_full(
         request: Request,
         path: str,
-        format: Optional[str] = None,
-        filename: Optional[str] = None,
+        format: str | None = None,
+        filename: str | None = None,
         settings: Settings = Depends(get_settings),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["read:data"]),
     ):
@@ -1783,14 +1983,7 @@ def get_router(
         with record_timing(request.state.metrics, "read"):
             array = await ensure_awaitable(entry.read)
 
-        if array.nbytes > settings.response_bytesize_limit:
-            raise HTTPException(
-                status_code=HTTP_400_BAD_REQUEST,
-                detail=(
-                    f"Response would exceed {settings.response_bytesize_limit}. "
-                    "Use slicing ('?slice=...') to request smaller chunks."
-                ),
-            )
+        require_within_bytesize_limit(array.nbytes, settings)
         try:
             components = awkward.to_buffers(array)
             with record_timing(request.state.metrics, "pack"):
@@ -1814,8 +2007,8 @@ def get_router(
         path: str,
         body: schemas.PostMetadataRequest,
         settings: Settings = Depends(get_settings),
-        principal: Optional[Principal] = Depends(get_current_principal),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        principal: Principal | None = Depends(get_current_principal),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
@@ -1836,8 +2029,11 @@ def get_router(
         for data_source in body.data_sources:
             if data_source.assets:
                 raise HTTPException(
-                    "Externally-managed assets cannot be registered "
-                    "using POST /metadata/{path}. Use POST /register/{path} instead."
+                    status_code=HTTP_400_BAD_REQUEST,
+                    detail=(
+                        "Externally-managed assets cannot be registered using "
+                        "POST /metadata/{path}. Use POST /register/{path} instead."
+                    ),
                 )
         if body.data_sources and not getattr(entry, "writable", False):
             raise HTTPException(
@@ -1861,8 +2057,8 @@ def get_router(
         path: str,
         body: schemas.PostMetadataRequest,
         settings: Settings = Depends(get_settings),
-        principal: Optional[Principal] = Depends(get_current_principal),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        principal: Principal | None = Depends(get_current_principal),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
@@ -1897,8 +2093,8 @@ def get_router(
         body: schemas.PostMetadataRequest,
         settings: Settings,
         entry,
-        principal: Optional[Principal],
-        authn_access_tags: Optional[AccessTags],
+        principal: Principal | None,
+        authn_access_tags: AccessTags | None,
         authn_scopes: Scopes,
     ):
         metadata, structure_family, specs, access_tags = (
@@ -1943,6 +2139,7 @@ def get_router(
                 ) = await request.app.state.access_policy.init_node(
                     principal, authn_access_tags, authn_scopes, access_tags=access_tags
                 )
+                access_tags = ApprovedAccessTags(access_tags)
             except ValueError as e:
                 raise HTTPException(
                     status_code=HTTP_403_FORBIDDEN,
@@ -1961,7 +2158,14 @@ def get_router(
             access_tags=access_tags,
         )
         links = links_for_node(
-            structure_family, structure, get_base_url(request), path + f"/{node.key}"
+            structure_family,
+            structure,
+            get_base_url(request),
+            "/".join(
+                quote(part, safe="")
+                for part in [*path.strip("/").split("/"), node.key]
+                if part
+            ),
         )
         data_sources_dump = [
             ds.model_dump() for ds in await node.data_sources(include_assets=True)
@@ -1992,13 +2196,13 @@ def get_router(
         path: str,
         body: schemas.PutDataSourceRequest,
         settings: Settings = Depends(get_settings),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
-        patch_shape: Optional[tuple[int, ...]] = Depends(patch_shape_param),
-        patch_offset: Optional[tuple[int, ...]] = Depends(patch_offset_param),
+        patch_shape: tuple[int, ...] | None = Depends(patch_shape_param),
+        patch_offset: tuple[int, ...] | None = Depends(patch_offset_param),
         _=Security(check_scopes, scopes=["write:metadata", "register"]),
     ):
         entry = await get_entry(
@@ -2035,20 +2239,20 @@ def get_router(
     async def delete(
         request: Request,
         path: str,
-        recursive: Optional[bool] = Query(
+        recursive: bool | None = Query(
             False, description="Delete children recursively"
         ),
-        external_only: Optional[bool] = Query(
+        external_only: bool | None = Query(
             True,
             description=(
                 "Delete the node, but only if this would not "
                 "affect any internally-managed data sources"
             ),
         ),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["delete:node", "delete:revision"]),
     ):
@@ -2078,10 +2282,10 @@ def get_router(
         request: Request,
         path: str,
         persist: bool = Query(True, description="Persist data to storage"),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["write:data"]),
     ):
@@ -2103,13 +2307,11 @@ def get_router(
                 status_code=HTTP_405_METHOD_NOT_ALLOWED,
                 detail="This node cannot accept array data.",
             )
-        media_type = request.headers["content-type"]
-        if entry.structure_family == "array":
-            deserializer = deserialization_registry.dispatch("array", media_type)
-        elif entry.structure_family == "sparse":
-            deserializer = deserialization_registry.dispatch("sparse", media_type)
-        else:
+        if entry.structure_family not in ("array", "sparse"):
             raise NotImplementedError(entry.structure_family)
+        media_type, deserializer = body_deserializer(
+            request, entry.structure_family, deserialization_registry
+        )
         await ensure_awaitable(
             entry.write, media_type, deserializer, entry, body, persist
         )
@@ -2121,10 +2323,10 @@ def get_router(
         path: str,
         block: NDBlock = Depends(parse_block_param),
         persist: bool = Query(True, description="Persist data to storage"),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["write:data"]),
     ):
@@ -2147,9 +2349,8 @@ def get_router(
             )
 
         body = await request.body()
-        media_type = request.headers["content-type"]
-        deserializer = deserialization_registry.dispatch(
-            entry.structure_family, media_type
+        media_type, deserializer = body_deserializer(
+            request, entry.structure_family, deserialization_registry
         )
         await ensure_awaitable(
             entry.write_block, block, media_type, deserializer, entry, body, persist
@@ -2164,10 +2365,10 @@ def get_router(
         shape=Depends(shape_param),
         extend: bool = False,
         persist: bool = Query(True, description="Persist data to storage"),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["write:data"]),
     ):
@@ -2201,8 +2402,9 @@ def get_router(
             )
 
         body = await request.body()
-        media_type = request.headers["content-type"]
-        deserializer = deserialization_registry.dispatch("array", media_type)
+        media_type, deserializer = body_deserializer(
+            request, "array", deserialization_registry
+        )
         structure = await ensure_awaitable(
             entry.patch,
             shape,
@@ -2221,10 +2423,10 @@ def get_router(
     async def put_node_full(
         request: Request,
         path: str,
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["write:data"]),
     ):
@@ -2246,9 +2448,8 @@ def get_router(
                 detail="This node does not support writing.",
             )
         body = await request.body()
-        media_type = request.headers["content-type"]
-        deserializer = deserialization_registry.dispatch(
-            StructureFamily.table, media_type
+        media_type, deserializer = body_deserializer(
+            request, StructureFamily.table, deserialization_registry
         )
         await ensure_awaitable(entry.write, media_type, deserializer, entry, body)
         return json_or_msgpack(request, None)
@@ -2258,10 +2459,10 @@ def get_router(
         partition: int,
         path: str,
         request: Request,
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["write:data"]),
     ):
@@ -2283,9 +2484,8 @@ def get_router(
                 detail="This node does not supporting writing a partition.",
             )
         body = await request.body()
-        media_type = request.headers["content-type"]
-        deserializer = deserialization_registry.dispatch(
-            StructureFamily.table, media_type
+        media_type, deserializer = body_deserializer(
+            request, StructureFamily.table, deserialization_registry
         )
         await ensure_awaitable(
             entry.write_partition, media_type, deserializer, entry, body, partition
@@ -2297,10 +2497,10 @@ def get_router(
         partition: int,
         path: str,
         request: Request,
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["write:data"]),
     ):
@@ -2316,15 +2516,14 @@ def get_router(
             None,
             getattr(request.app.state, "access_policy", None),
         )
-        if not hasattr(entry, "write_partition"):
+        if not hasattr(entry, "append_partition"):
             raise HTTPException(
                 status_code=HTTP_405_METHOD_NOT_ALLOWED,
-                detail="This node does not supporting writing a partition.",
+                detail="This node does not support appending to a partition.",
             )
         body = await request.body()
-        media_type = request.headers["content-type"]
-        deserializer = deserialization_registry.dispatch(
-            StructureFamily.table, media_type
+        media_type, deserializer = body_deserializer(
+            request, StructureFamily.table, deserialization_registry
         )
         await ensure_awaitable(
             entry.append_partition, media_type, deserializer, entry, body, partition
@@ -2335,10 +2534,10 @@ def get_router(
     async def put_awkward_full(
         request: Request,
         path: str,
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["write:data"]),
     ):
@@ -2360,14 +2559,20 @@ def get_router(
                 status_code=HTTP_405_METHOD_NOT_ALLOWED,
                 detail="This node cannot be written to.",
             )
-        media_type = request.headers["content-type"]
-        deserializer = deserialization_registry.dispatch(
-            StructureFamily.awkward, media_type
+        media_type, deserializer = body_deserializer(
+            request, StructureFamily.awkward, deserialization_registry
         )
         structure = entry.structure()
+        # The body comes from the client, and its keys are used as file names.
+        # Accept only the buffers that the form of this node names.
+        expected_keys = set(structure.awkward_form.expected_from_buffers())
+        if media_type == "application/zip":
+            # The names are checked before any member is decompressed.
+            require_expected_buffers(zipped_buffer_names(body), expected_keys)
         data = await ensure_awaitable(
             deserializer, body, structure.form, structure.length
         )
+        require_expected_buffers(data, expected_keys)
         await ensure_awaitable(entry.write, data)
         return json_or_msgpack(request, None)
 
@@ -2377,8 +2582,8 @@ def get_router(
         path: str,
         body: schemas.PatchMetadataRequest,
         settings: Settings = Depends(get_settings),
-        principal: Optional[Principal] = Depends(get_current_principal),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        principal: Principal | None = Depends(get_current_principal),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         drop_revision: bool = False,
         root_tree=Depends(get_root_tree),
@@ -2482,6 +2687,7 @@ def get_router(
                 (access_tags_modified, access_tags) = await policy.modify_node(
                     entry, principal, authn_access_tags, authn_scopes, access_tags
                 )
+                access_tags = ApprovedAccessTags(access_tags)
             except ValueError as e:
                 raise HTTPException(
                     status_code=HTTP_403_FORBIDDEN,
@@ -2517,8 +2723,8 @@ def get_router(
         path: str,
         body: schemas.PutMetadataRequest,
         settings: Settings = Depends(get_settings),
-        principal: Optional[Principal] = Depends(get_current_principal),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        principal: Principal | None = Depends(get_current_principal),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         drop_revision: bool = False,
         root_tree=Depends(get_root_tree),
@@ -2574,6 +2780,7 @@ def get_router(
                 (access_tags_modified, access_tags) = await policy.modify_node(
                     entry, principal, authn_access_tags, authn_scopes, access_tags
                 )
+                access_tags = ApprovedAccessTags(access_tags)
             except ValueError as e:
                 raise HTTPException(
                     status_code=HTTP_403_FORBIDDEN,
@@ -2608,10 +2815,10 @@ def get_router(
         request: Request,
         path: str,
         page: PaginationParams = Depends(),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["read:metadata"]),
     ):
@@ -2649,10 +2856,10 @@ def get_router(
         request: Request,
         path: str,
         number: int,
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["delete:revision"]),
     ):
@@ -2682,12 +2889,12 @@ def get_router(
         request: Request,
         path: str,
         id: int,
-        relative_path: Optional[Path] = None,
+        relative_path: Path | None = None,
         settings: Settings = Depends(get_settings),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["read:data"]),
     ):
@@ -2750,19 +2957,33 @@ def get_router(
             )
         path = path_from_uri(asset.data_uri)
         if relative_path is not None:
-            # Be doubly sure that this is under the Asset's data_uri directory
-            # and not sneakily escaping it.
-            if not os.path.commonpath([path, path / relative_path]) != path:
-                # This should not be possible.
-                raise RuntimeError(
-                    f"Refusing to serve {path / relative_path} because it is outside "
-                    "of the Asset's directory"
+            # The relative path comes from the request. Serve only files inside
+            # the Asset's directory, after resolving ".." and symbolic links.
+            try:
+                full_path = await anyio.to_thread.run_sync(
+                    contained_path, path, relative_path
                 )
-            full_path = path / relative_path
+            except UnsafePath:
+                raise HTTPException(
+                    status_code=HTTP_400_BAD_REQUEST,
+                    detail=(
+                        "relative_path query parameter must name a file inside "
+                        "of this asset's directory"
+                    ),
+                )
+            filename = relative_path.name
         else:
             full_path = path
-        stat_result = await anyio.to_thread.run_sync(os.stat, full_path)
-        filename = full_path.name
+            filename = path.name
+        try:
+            stat_result = await anyio.to_thread.run_sync(os.stat, full_path)
+        except (FileNotFoundError, NotADirectoryError):
+            stat_result = None
+        if stat_result is None or not stat.S_ISREG(stat_result.st_mode):
+            raise HTTPException(
+                status_code=HTTP_404_NOT_FOUND,
+                detail="This asset has no such file.",
+            )
         return FileResponse(
             full_path,
             stat_result=stat_result,
@@ -2775,10 +2996,10 @@ def get_router(
         path: str,
         id: int,
         settings: Settings = Depends(get_settings),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["read:data"]),
     ):
@@ -2826,7 +3047,9 @@ def get_router(
         # Walk the directory and any subdirectories. Aggregate a list of all the
         # files, given as paths relative to the directory root.
         for root, _directories, files in os.walk(path):
-            manifest.extend(Path(root, file) for file in files)
+            manifest.extend(
+                Path(root, file).relative_to(path).as_posix() for file in files
+            )
         return json_or_msgpack(request, {"manifest": manifest})
 
     @router.delete(
@@ -2845,10 +3068,10 @@ def get_router(
             ),
         ),
         settings: Settings = Depends(get_settings),
-        principal: Optional[Principal] = Depends(get_current_principal),
+        principal: Principal | None = Depends(get_current_principal),
         root_tree=Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
-        authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+        authn_access_tags: AccessTags | None = Depends(get_current_access_tags),
         authn_scopes: Scopes = Depends(get_current_scopes),
         _=Security(check_scopes, scopes=["delete:node"]),
     ):
@@ -2883,11 +3106,11 @@ def get_router(
         return json_or_msgpack(request, result)
 
     async def validate_specs(
-        specs: List[Spec],
+        specs: list[Spec],
         metadata: dict,
-        entry: Optional[AnyAdapter] = None,
-        structure_family: Optional[StructureFamily] = None,
-        structure: Optional[dict] = None,
+        entry: AnyAdapter | None = None,
+        structure_family: StructureFamily | None = None,
+        structure: dict | None = None,
         settings: Settings = Depends(get_settings),
     ):
         metadata_modified = False

@@ -1,5 +1,6 @@
 import io
 import os
+import secrets
 import sys
 import tempfile
 from pathlib import Path
@@ -12,16 +13,17 @@ import stamina
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from tiled import profiles
+from tiled.authn_database.core import initialize_authn_database
 from tiled.catalog import from_uri, in_memory
 from tiled.client import Context, from_context
 from tiled.client.base import BaseClient
 from tiled.config import Authentication
 from tiled.server.app import build_app
 from tiled.server.settings import get_settings
-from tiled.utils import ensure_specified_sql_driver
+from tiled.utils import ensure_specified_sql_driver, ensure_uri
 
 from .utils import enter_username_password as utils_enter_uname_passwd
-from .utils import temp_postgres
+from .utils import temp_postgres, temp_postgres_sync
 
 
 @pytest.fixture(autouse=True, scope="session")
@@ -56,9 +58,9 @@ def s3_bucket_uri():
     server.start()
     host, port = server.get_host_and_port()
     # moto accepts any credentials; use placeholder values.
-    os.environ[
-        "TILED_TEST_BUCKET"
-    ] = f"http://bucketadmin:bucketadmin@{host}:{port}/buck"
+    os.environ["TILED_TEST_BUCKET"] = (
+        f"http://bucketadmin:bucketadmin@{host}:{port}/buck"
+    )
     try:
         yield
     finally:
@@ -105,11 +107,9 @@ def set_tiled_cache_dir():
     # is still open. It is closed by transport shutdown, but not all tests
     # correctly shut down the transport. This is probably related to the
     # thread-leaking issue.
-    # This option was added to TemporaryDirectory in Python 3.10
-    kwargs = {}
-    if sys.platform.startswith("win") and sys.version_info >= (3, 10):
-        kwargs["ignore_cleanup_errors"] = True
-    with tempfile.TemporaryDirectory(**kwargs) as tmpdir:
+    with tempfile.TemporaryDirectory(
+        ignore_cleanup_errors=sys.platform.startswith("win")
+    ) as tmpdir:
         os.environ["TILED_CACHE_DIR"] = str(tmpdir)
         yield
         del os.environ["TILED_CACHE_DIR"]
@@ -214,6 +214,21 @@ async def postgres_uri():
         yield uri_with_database
 
 
+@pytest.fixture(scope="module")
+def duckdb_uri_module(tmpdir_module):
+    "URI of a DuckDB database file shared by all tests in the module."
+    return f"duckdb:///{tmpdir_module / 'tiled.duckdb'}"
+
+
+@pytest.fixture(scope="module")
+def postgres_uri_module():
+    "URI of a fresh PostgreSQL database shared by all tests in the module."
+    if not TILED_TEST_POSTGRESQL_URI:
+        raise pytest.skip("No TILED_TEST_POSTGRESQL_URI configured")
+    with temp_postgres_sync(TILED_TEST_POSTGRESQL_URI) as uri_with_database:
+        yield uri_with_database
+
+
 @pytest.fixture(params=["sqlite_uri", "postgres_uri"])
 def sqlite_or_postgres_uri(request):
     yield request.getfixturevalue(request.param)
@@ -314,6 +329,30 @@ def catalog_adapter(request):
     yield request.getfixturevalue(request.param)
 
 
+@pytest.fixture(scope="module", params=["sqlite", "postgresql"])
+def catalog_adapter_module(request, tmpdir_module):
+    """
+    Catalog adapter on a fresh database, shared by all tests in the module.
+
+    Building a server (and, for PostgreSQL, a database) is expensive, so
+    prefer this over the function-scoped `catalog_adapter` when the tests do
+    not need a pristine catalog. The tests in a module then share one
+    catalog: each must write under keys of its own and must not assume that
+    the catalog contains only what it created itself.
+
+    Note that startup() and shutdown() are not called, and must be run
+    either manually or via the app (as in `Context.from_app(build_app(...))`).
+    """
+    if request.param == "sqlite":
+        return in_memory(writable_storage=str(tmpdir_module / "sqlite"))
+    else:
+        return from_uri(
+            request.getfixturevalue("postgres_uri_module"),
+            writable_storage=str(tmpdir_module / "postgresql"),
+            init_if_not_exists=True,
+        )
+
+
 @pytest.fixture(
     params=["sqlite_with_example_data_adapter", "postgresql_with_example_data_adapter"]
 )
@@ -352,23 +391,43 @@ def url_limit(request: pytest.FixtureRequest):
 
 
 @pytest.fixture
-def redis_uri():
+def redis_key_prefix():
+    """A Redis key prefix unique to this test.
+
+    Each test builds a fresh catalog, so node IDs (and therefore Redis keys and
+    pub/sub channels) repeat across tests. A unique prefix keeps tests that run
+    at the same time on different xdist workers apart.
+    """
+    # "test-" marks keys left behind if teardown does not run; the random part
+    # is short enough to type when inspecting Redis by hand.
+    return f"test-{secrets.token_hex(4)}:"
+
+
+@pytest.fixture
+def redis_uri(redis_key_prefix):
     if uri := os.getenv("TILED_TEST_REDIS"):
         import redis
 
-        client = redis.from_url(uri, socket_timeout=10, socket_connect_timeout=30)
-        # Delete all keys from the current database before and after test.
-        client.flushdb()
         yield uri
-        client.flushdb()
+        # Delete only this test's keys; other tests may be using the server.
+        client = redis.from_url(uri, socket_timeout=10, socket_connect_timeout=30)
+        with client:
+            keys = list(client.scan_iter(match=f"{redis_key_prefix}*"))
+            if keys:
+                client.delete(*keys)
     else:
         raise pytest.skip("No TILED_TEST_REDIS configured")
 
 
+# Signing keys for test JWTs. PyJWT warns about HMAC keys shorter than the
+# 32 bytes that RFC 7518 recommends for HS256, so these are at least that long.
+TOY_SECRET_KEY = "toy-secret-key-for-tests-0123456789"
+TOY_NEW_SECRET_KEY = "toy-new-secret-key-for-tests-0123456789"
+
 # Shared authentication config for tests that need multi-user JWT auth.
 # Uses the toy DictionaryAuthenticator with alice/bob users.
 TOY_AUTHENTICATION = {
-    "secret_keys": ["SECRET"],
+    "secret_keys": [TOY_SECRET_KEY],
     "providers": [
         {
             "provider": "toy",
@@ -383,22 +442,16 @@ TOY_AUTHENTICATION = {
 
 def init_auth_database(tmpdir):
     """Initialize an auth database and return its URI."""
-    import subprocess
-
     database_uri = f"sqlite:///{tmpdir / 'auth.db'}"
-    subprocess.run(
-        [sys.executable, "-m", "tiled", "admin", "initialize-database", database_uri],
-        check=True,
-        capture_output=True,
-    )
+    initialize_authn_database(database_uri)
     return database_uri
 
 
-def build_test_app(tmpdir, redis_uri, public=False):
+def build_test_app(tmpdir, redis_uri, redis_key_prefix, public=False):
     tree = from_uri(
         "sqlite:///:memory:",
         writable_storage=[
-            f"file://localhost{str(tmpdir / 'data')}",
+            ensure_uri(tmpdir / "data"),
             f"duckdb:///{tmpdir / 'data.duckdb'}",
         ],
         readable_storage=[Path(tempfile.gettempdir()).resolve()],
@@ -407,6 +460,7 @@ def build_test_app(tmpdir, redis_uri, public=False):
         # the test suite should be going on for more than ten minutes.
         cache_config={
             "uri": redis_uri,
+            "key_prefix": redis_key_prefix,
             "data_ttl": 600,  # 10 minutes
             "seq_ttl": 600,  # 10 minutes
             "socket_timeout": 600,  # 10 minutes
@@ -424,21 +478,25 @@ def build_test_app(tmpdir, redis_uri, public=False):
 
 
 @pytest.fixture(scope="function")
-def tiled_websocket_context(tmpdir, redis_uri):
+def tiled_websocket_context(tmpdir, redis_uri, redis_key_prefix):
     """Fixture that provides a Tiled context with websocket support."""
-    with Context.from_app(build_test_app(tmpdir, redis_uri, public=False)) as context:
+    app = build_test_app(tmpdir, redis_uri, redis_key_prefix, public=False)
+    with Context.from_app(app) as context:
         yield context
 
 
 @pytest.fixture(scope="function")
-def tiled_websocket_context_public(tmpdir, redis_uri):
+def tiled_websocket_context_public(tmpdir, redis_uri, redis_key_prefix):
     """Fixture that provides a Tiled context with websocket support."""
-    with Context.from_app(build_test_app(tmpdir, redis_uri, public=True)) as context:
+    app = build_test_app(tmpdir, redis_uri, redis_key_prefix, public=True)
+    with Context.from_app(app) as context:
         yield context
 
 
 @pytest.fixture(scope="function")
-def tiled_websocket_context_multiuser(tmpdir, redis_uri, enter_username_password):
+def tiled_websocket_context_multiuser(
+    tmpdir, redis_uri, redis_key_prefix, enter_username_password
+):
     """Fixture that provides a multi-user Tiled context with JWT auth and websocket support.
 
     Logs in as 'alice' during setup so that context.tokens and from_context()
@@ -463,6 +521,7 @@ def tiled_websocket_context_multiuser(tmpdir, redis_uri, enter_username_password
         ],
         "streaming_cache": {
             "uri": redis_uri,
+            "key_prefix": redis_key_prefix,
             "data_ttl": 600,
             "seq_ttl": 600,
             "socket_timeout": 600,

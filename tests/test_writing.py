@@ -12,22 +12,27 @@ import os
 import pathlib
 import threading
 import uuid
+from dataclasses import asdict
 from datetime import datetime
 from urllib.parse import urljoin, urlparse
 
 import awkward
 import boto3
 import dask.dataframe
+import httpx2 as httpx
 import numpy
 import pandas
 import pandas.testing
 import pyarrow
 import pytest
 import sparse
+import stamina
 from botocore.exceptions import ClientError as BotoClientError
 from pandas.testing import assert_frame_equal
 from starlette.status import (
+    HTTP_200_OK,
     HTTP_404_NOT_FOUND,
+    HTTP_405_METHOD_NOT_ALLOWED,
     HTTP_409_CONFLICT,
     HTTP_415_UNSUPPORTED_MEDIA_TYPE,
     HTTP_422_UNPROCESSABLE_CONTENT,
@@ -40,12 +45,18 @@ from tiled.client.utils import ClientError
 from tiled.mimetypes import PARQUET_MIMETYPE
 from tiled.queries import Key
 from tiled.server.app import build_app
-from tiled.structures.array import BuiltinDtype
+from tiled.structures.array import ArrayStructure, BuiltinDtype
 from tiled.structures.core import Spec, StructureFamily
 from tiled.structures.data_source import DataSource
 from tiled.structures.sparse import COOStructure
 from tiled.structures.table import TableStructure
-from tiled.utils import APACHE_ARROW_FILE_MIME_TYPE, patch_mimetypes, sanitize_uri
+from tiled.utils import (
+    APACHE_ARROW_FILE_MIME_TYPE,
+    Conflicts,
+    ensure_uri,
+    patch_mimetypes,
+    sanitize_uri,
+)
 from tiled.validation_registration import ValidationRegistry
 
 from .utils import fail_with_status_code
@@ -107,7 +118,7 @@ def tree(tmpdir, tmp_s3_bucket):
             }
         )
 
-    writable_storage.append(f"file://localhost{str(tmpdir / 'data')}")
+    writable_storage.append(ensure_uri(tmpdir / "data"))
 
     return in_memory(writable_storage=writable_storage)
 
@@ -125,6 +136,66 @@ def metadata_client(module_tmp_path):
         client = from_context(context)
         client.write_array([1, 2, 3], key="invalid_check")
         yield client
+
+
+def test_created_node_links_have_no_double_slash(tree):
+    with Context.from_app(build_app(tree)) as context:
+        client = from_context(context)
+        with record_history() as history:
+            x = client.write_array([1, 2, 3], key="x")
+            y = client.create_container("c").write_array([1, 2, 3], key="y")
+        for node in (x, y):
+            for url in node.item["links"].values():
+                assert "//" not in urlparse(url).path
+        assert all("//" not in r.url.path for r in history.requests)
+
+
+@pytest.mark.parametrize(
+    "dt_units, kind, accepted",
+    [
+        ("[ns]", "M", True),
+        ("[10m]", "m", True),
+        ("[ns]", "i", False),  # Not a datetime or timedelta.
+        ("[ns]|O", "M", False),  # Not a unit; would change the dtype.
+    ],
+)
+def test_structure_dt_units_are_validated(tree, dt_units, kind, accepted):
+    "The dtype string is built from the structure, which a client may supply."
+    with Context.from_app(build_app(tree)) as context:
+        client = from_context(context)
+        structure = ArrayStructure.from_array(numpy.zeros(3, dtype="int64"))
+        body = {
+            "id": "x",
+            "structure_family": "array",
+            "metadata": {},
+            "specs": [],
+            "data_sources": [
+                {
+                    "structure_family": "array",
+                    "structure": {
+                        **asdict(structure),
+                        "data_type": {
+                            "endianness": "little",
+                            "kind": kind,
+                            "itemsize": 8,
+                            "dt_units": dt_units,
+                        },
+                    },
+                    "management": "writable",
+                    "assets": [],
+                    "parameters": {},
+                }
+            ],
+        }
+
+        response = client.context.http_client.post("/api/v1/metadata/", json=body)
+
+        if accepted:
+            assert response.status_code == HTTP_200_OK
+            assert client["x"].dtype == numpy.dtype(f"<{kind}8{dt_units}")
+        else:
+            assert response.status_code == HTTP_422_UNPROCESSABLE_CONTENT
+            assert "x" not in client
 
 
 def test_write_array_full(tree):
@@ -209,6 +280,39 @@ def test_write_array_chunked(tree, shape, chunks):
         assert result.specs == specs
 
 
+@pytest.mark.parametrize(
+    "data, outcome",
+    [
+        ([0, 1, 2, 3], "cast"),  # int64 within the same kind as float64
+        (numpy.arange(4, dtype="float32"), "cast"),
+        (numpy.array(["a", "b", "c", "d"]), "dtype"),
+        (numpy.ones(3), "elements"),
+        (numpy.ones((2, 3)), "elements"),
+    ],
+    ids=["ints", "float32", "strings", "too-few", "too-many"],
+)
+def test_write_checks_dtype_and_shape(tree, data, outcome):
+    "The server reads the bytes by the structure, so the data must fit it."
+    with Context.from_app(build_app(tree)) as context:
+        client = from_context(context)
+        x = client.write_array(numpy.zeros(4, dtype="float64"), key="x")
+        y = client.write_array(
+            dask.array.zeros((2, 4), dtype="float64", chunks=(1, 4)), key="y"
+        )
+
+        if outcome == "cast":
+            x.write(data)
+            numpy.testing.assert_array_equal(x.read(), numpy.asarray(data))
+            y.write_block(data, block=(1, 0))  # Four elements fit the (1, 4) block.
+            numpy.testing.assert_array_equal(y.read()[1], numpy.asarray(data))
+        else:
+            with pytest.raises(ValueError, match=outcome):
+                x.write(data)
+            with pytest.raises(ValueError, match=outcome):
+                y.write_block(data, block=(1, 0))
+            numpy.testing.assert_array_equal(x.read(), numpy.zeros(4))
+
+
 def test_extend_array(tree):
     "Extend an array with additional data, expanding its shape."
     with Context.from_app(
@@ -225,9 +329,11 @@ def test_extend_array(tree):
         assert ac.shape == a.shape
 
         # Patching data into a region beyond the current extent of the array
-        # raises a ValueError (catching a 409 from the server).
-        with pytest.raises(ValueError):
+        # raises Conflicts (catching a 409 from the server). Conflicts
+        # subclasses ValueError, which this operation historically raised.
+        with pytest.raises(Conflicts):
             ac.patch(new_data, offset=(3,))
+        assert issubclass(Conflicts, ValueError)
         # With extend=True, the array is expanded.
         ac.patch(new_data, offset=(3,), extend=True)
         # The local cache of the structure is updated.
@@ -262,6 +368,33 @@ def test_extend_array(tree):
             ac.patch(ones.astype("uint8"), offset=9, extend=True)
 
 
+def test_patch_array_with_partial_last_chunk(tree):
+    "Patch an array whose shape is not a whole number of chunks."
+    with Context.from_app(
+        build_app(tree, validation_registry=validation_registry)
+    ) as context:
+        client = from_context(context)
+
+        a = numpy.arange(10)
+        ac = client.write_array(dask.array.from_array(a, chunks=3))
+        assert ac.chunks == ((3, 3, 3, 1),)
+
+        # Writing past the end without extend=True is refused.
+        with pytest.raises(Conflicts):
+            ac.patch(numpy.array([10, 11]), offset=(10,))
+        numpy.testing.assert_equal(ac.read(), a)
+
+        # Extending by one element grows the array by one element.
+        ac.patch(numpy.array([10]), offset=(10,), extend=True)
+        assert ac.shape == (11,)
+        assert ac.chunks == ((3, 3, 3, 2),)
+        numpy.testing.assert_equal(ac.read(), numpy.arange(11))
+
+        ac.patch(numpy.array([11, 12]), offset=(11,), extend=True)
+        assert ac.shape == (13,)
+        numpy.testing.assert_equal(ac.read(), numpy.arange(13))
+
+
 def test_write_table_full(tree):
     with Context.from_app(
         build_app(tree, validation_registry=validation_registry)
@@ -285,6 +418,50 @@ def test_write_table_full(tree):
         pandas.testing.assert_frame_equal(result_dataframe, df)
         assert result.metadata == metadata
         assert result.specs == specs
+
+        # A string column is `object` in the structure's meta (from the Arrow
+        # schema) but may be sent as `string` by the server (dask reads
+        # Parquet that way); reading a partition must not fail on that.
+        df = pandas.DataFrame({"number": [1.0, 2.0], "label": ["x", "y"]})
+        client.write_table(df, key="strings")
+        for structure_clients in ["numpy", "dask"]:
+            node = from_context(context, structure_clients=structure_clients)["strings"]
+            partition = node.read_partition(0)
+            if structure_clients == "dask":
+                partition = partition.compute()
+            assert list(partition["label"]) == ["x", "y"]
+            with pytest.raises(IndexError):
+                node.read_partition(1)
+
+
+@pytest.mark.parametrize(
+    "column_name, table_name",
+    [
+        (
+            "column_name_that_exceeds_the_sixty_three_byte_sql_identifier_limit",
+            None,
+        ),
+        ("1invalid_start", None),
+        ('invalid"name', None),
+        ("valid_column", "select"),
+    ],
+)
+def test_invalid_sql_identifier_does_not_create_catalog_node(
+    tree, column_name, table_name
+):
+    with Context.from_app(build_app(tree)) as context:
+        client = from_context(context)
+        key = "invalid_sql_identifier"
+        schema = pyarrow.schema([pyarrow.field(column_name, pyarrow.int64())])
+
+        with fail_with_status_code(HTTP_422_UNPROCESSABLE_CONTENT):
+            client.create_appendable_table(schema, key=key, table_name=table_name)
+
+        assert key not in client
+        client.create_appendable_table(
+            pyarrow.schema([pyarrow.field("valid_column", pyarrow.int64())]), key=key
+        )
+        assert key in client
 
 
 def test_write_table_partitioned(tree):
@@ -479,6 +656,10 @@ def test_metadata_revisions(tree):
         client = from_context(context)
         ac = client.write_array([1, 2, 3], key="revise_me")
         assert len(ac.metadata_revisions[:]) == 0
+        # Iteration ends at once; indexing is out of range.
+        assert list(ac.metadata_revisions) == []
+        with pytest.raises(IndexError):
+            ac.metadata_revisions[0]
         ac.update_metadata(metadata={"a": 1})
         assert ac.metadata["a"] == 1
         assert client["revise_me"].metadata["a"] == 1
@@ -487,6 +668,11 @@ def test_metadata_revisions(tree):
         assert ac.metadata["a"] == 2
         assert client["revise_me"].metadata["a"] == 2
         assert len(ac.metadata_revisions[:]) == 2
+        # Iteration yields every revision once, then ends.
+        assert [r["revision_number"] for r in ac.metadata_revisions] == [1, 2]
+        assert ac.metadata_revisions[1]["revision_number"] == 2
+        with pytest.raises(IndexError):
+            ac.metadata_revisions[2]
         ac.metadata_revisions.delete_revision(1)
         assert len(ac.metadata_revisions[:]) == 1
         with fail_with_status_code(HTTP_404_NOT_FOUND):
@@ -505,6 +691,9 @@ def test_metadata_revisions_count(tree):
         # Revisions are returned ordered by revision number.
         revision_numbers = [r["revision_number"] for r in ac.metadata_revisions[:]]
         assert revision_numbers == [1, 2, 3]
+        # A bounded slice stops where it says; the server offers a next page.
+        assert [r["revision_number"] for r in ac.metadata_revisions[0:2]] == [1, 2]
+        assert [r["revision_number"] for r in ac.metadata_revisions[1:]] == [2, 3]
 
 
 def test_metadata_revisions_count_empty(tree):
@@ -553,6 +742,38 @@ def test_metadata_revisions_pagination(tree):
             revision_numbers += [r["revision_number"] for r in page["data"]]
             url = page["links"]["next"]
         assert revision_numbers == [1, 2, 3]
+
+
+def test_metadata_revisions_slice_multiple_pages(tree):
+    # The client fetches an unbounded revisions slice in server-sized pages
+    # (100 by default) and accumulates the revisions from all pages into a
+    # single flat list of revision records.
+    with Context.from_app(build_app(tree)) as context:
+        client = from_context(context)
+        ac = client.write_array([1, 2, 3], key="paginate_revisions_client")
+        num_revisions = 102  # Two server pages: 100 + 2.
+        for i in range(num_revisions):
+            ac.replace_metadata(metadata={"a": i})
+        revisions = ac.metadata_revisions[:]
+        assert len(revisions) == num_revisions
+        assert all(isinstance(revision, dict) for revision in revisions)
+        revision_numbers = [r["revision_number"] for r in revisions]
+        assert revision_numbers == list(range(1, num_revisions + 1))
+
+
+def test_from_context_node_path_include_data_sources(tree):
+    # from_context passes include_data_sources through to the initial
+    # metadata fetch, so a client pointed directly at a node (via
+    # node_path_parts) sees its data sources without an extra refresh.
+    with Context.from_app(build_app(tree)) as context:
+        client = from_context(context)
+        client.write_array([1, 2, 3], key="leaf_with_data_sources")
+        leaf = from_context(
+            context,
+            node_path_parts=["leaf_with_data_sources"],
+            include_data_sources=True,
+        )
+        assert leaf.data_sources()
 
 
 def test_replace_metadata(tiled_websocket_context):
@@ -857,8 +1078,59 @@ def test_table_bytes_column_json_export(tree, buffer, media_type):
     if media_type == "application/json":
         assert json.loads(payload)["label"] == expected
     else:
-        rows = [json.loads(line) for line in payload.splitlines()]
+        rows = [
+            json.loads(record) for record in payload.split("\x1e") if record.strip()
+        ]
         assert [row["label"] for row in rows] == expected
+
+
+@pytest.mark.parametrize(
+    "method, route",
+    [
+        ("put", "array/full/{array}"),
+        ("put", "array/block/{array}?block=0"),
+        ("patch", "array/full/{array}?offset=0&shape=3"),
+        ("put", "table/full/{table}"),
+        ("put", "table/partition/{table}?partition=0"),
+        ("patch", "table/partition/{table}?partition=0"),
+    ],
+)
+@pytest.mark.parametrize(
+    "content_type", [None, "application/x-does-not-exist"], ids=["missing", "unknown"]
+)
+def test_write_with_unsupported_content_type(tree, method, route, content_type):
+    "A body of a media type that cannot be deserialized gets 415, not 500."
+    with Context.from_app(build_app(tree)) as context:
+        client = from_context(context)
+        client.write_array([1, 2, 3], key="array")
+        client.write_table(pandas.DataFrame({"a": [1]}), key="table")
+        url = "/api/v1/" + route.format(array="array", table="table")
+        headers = {} if content_type is None else {"Content-Type": content_type}
+
+        response = client.context.http_client.request(
+            method, url, content=b"x", headers=headers
+        )
+
+        assert response.status_code == HTTP_415_UNSUPPORTED_MEDIA_TYPE
+        detail = response.json()["detail"]
+        assert "application/octet-stream" in detail or "text/csv" in detail
+
+
+def test_write_with_content_type_parameters(tree):
+    "Parameters of the media type, such as a charset, do not matter."
+    with Context.from_app(build_app(tree)) as context:
+        client = from_context(context)
+        node = client.write_array(numpy.zeros(3, dtype="i8"), key="x")
+        array = numpy.arange(3, dtype="i8")
+
+        response = client.context.http_client.put(
+            "/api/v1/array/full/x",
+            content=array.tobytes(),
+            headers={"Content-Type": "application/octet-stream; charset=binary"},
+        )
+
+        assert response.status_code == HTTP_200_OK
+        numpy.testing.assert_array_equal(node.read(), array)
 
 
 def test_write_with_specified_mimetype(tree):
@@ -883,7 +1155,9 @@ def test_write_with_specified_mimetype(tree):
                 ],
             )
             x.write_partition(0, df)
-            x.read()
+            assert_frame_equal(x.read(), df, check_dtype=False)
+            x.write(df + 1)
+            assert_frame_equal(x.read(), df + 1, check_dtype=False)
             x.refresh()
             assert x.data_sources()[0].mimetype == mimetype
 
@@ -899,6 +1173,18 @@ def test_write_with_specified_mimetype(tree):
                     ),
                 ],
             )
+
+
+def test_append_partition_to_table_whose_storage_cannot_append(tree):
+    "The default table storage holds whole partitions; appending gets 405."
+    with Context.from_app(build_app(tree)) as context:
+        client = from_context(context)
+        df = pandas.DataFrame({"a": [1, 2]})
+        node = client.write_table(df, key="x")
+
+        with fail_with_status_code(HTTP_405_METHOD_NOT_ALLOWED):
+            node.append_partition(0, df)
+        assert node.read().equals(df)
 
 
 @pytest.mark.parametrize(
@@ -924,56 +1210,75 @@ def test_write_with_specified_mimetype(tree):
         ),
     ],
 )
+@pytest.mark.parametrize("storage", ["sql", "csv"])
 def test_append_partition(
     tree: CatalogContainerAdapter,
     orig_file: dict,
     file_to_append: dict,
     expected_file: dict,
+    storage: str,
 ):
+    "Rows are appended by column name, to a table in SQL storage or in a CSV file."
     with Context.from_app(build_app(tree)) as context:
         client = from_context(context, include_data_sources=True)
         orig_table = pyarrow.Table.from_pydict(orig_file)
         table_to_append = pyarrow.Table.from_pydict(file_to_append)
 
-        x = client.create_appendable_table(orig_table.schema, key="x")
+        if storage == "sql":
+            x = client.create_appendable_table(orig_table.schema, key="x")
+        else:
+            x = client.new(
+                "table",
+                [
+                    DataSource(
+                        structure_family=StructureFamily.table,
+                        structure=TableStructure.from_pandas(orig_table.to_pandas()),
+                        mimetype="text/csv",
+                    )
+                ],
+                key="x",
+            )
         x.append_partition(0, orig_table)
-        x.append_partition(0, table_to_append)
+        # The columns of the appended rows come in another order.
+        x.append_partition(
+            0, table_to_append.select(reversed(table_to_append.column_names))
+        )
+        assert_frame_equal(x.read(), pandas.DataFrame(expected_file), check_dtype=False)
+        # Other columns are refused.
+        other = pyarrow.Table.from_pydict({"other": [1]})
+        with fail_with_status_code(HTTP_422_UNPROCESSABLE_CONTENT):
+            x.append_partition(0, other)
+        if storage == "sql":
+            # So are values that the columns' types cannot hold.
+            nested = pyarrow.Table.from_pydict(
+                {name: [[1, 2]] for name in orig_table.column_names}
+            )
+            with fail_with_status_code(HTTP_422_UNPROCESSABLE_CONTENT):
+                x.append_partition(0, nested)
         assert_frame_equal(x.read(), pandas.DataFrame(expected_file), check_dtype=False)
 
 
 @pytest.mark.parametrize(
-    "table_name, expected",
+    "table_name, valid",
     [
-        (None, None),
-        ("valid_table_name", None),
-        (
-            "_invalid_table_name",
-            pytest.raises(ValueError, match=r"Malformed SQL identifier.+"),
-        ),
-        (
-            "invalid-table-name",
-            pytest.raises(ValueError, match=r"Malformed SQL identifier.+"),
-        ),
-        (
-            "UPPERCASE_TABLE_NAME",
-            pytest.raises(ValueError, match=r"Malformed SQL identifier.+"),
-        ),
-        (
-            "",
-            pytest.raises(ValueError, match=r"Malformed SQL identifier.+"),
-        ),
+        (None, True),
+        ("valid_table_name", True),
+        ("_invalid_table_name", False),
+        ("invalid-table-name", False),
+        ("UPPERCASE_TABLE_NAME", False),
+        ("", False),
     ],
 )
 def test_create_table_with_custom_name(
     tree: CatalogContainerAdapter,
     table_name: str,
-    expected: str,
+    valid: bool,
 ):
     table = pyarrow.Table.from_arrays([[1, 2, 3]], ["column_name"])
     with Context.from_app(build_app(tree)) as context:
         client = from_context(context, include_data_sources=True)
-        if isinstance(expected, type(pytest.raises(ValueError))):
-            with expected:
+        if not valid:
+            with fail_with_status_code(HTTP_422_UNPROCESSABLE_CONTENT):
                 client.create_appendable_table(table.schema, table_name=table_name)
         else:
             x = client.create_appendable_table(table.schema, table_name=table_name)
@@ -1015,3 +1320,220 @@ def test_deprecated_argument_order_raises_warning(tree: CatalogContainerAdapter)
         with pytest.warns(DeprecationWarning, match=r"The order of arguments"):
             x.append_partition(table, 0)  # this argument order is deprecated
         assert x.read() is not None
+
+
+# Tests for retried non-idempotent write requests
+
+
+class LoseResponseOnce(httpx.BaseTransport):
+    """Simulate a lost response: the first request matching (method,
+    url_substring) is forwarded to the wrapped transport -- so the server fully
+    processes it -- but a ReadTimeout is raised to the caller. Subsequent
+    requests pass through unmodified."""
+
+    def __init__(self, wrapped, method="POST", url_substring="/metadata/"):
+        self._wrapped = wrapped
+        self._method = method
+        self._url_substring = url_substring
+        self.tripped = False
+
+    def handle_request(self, request):
+        response = self._wrapped.handle_request(request)
+        if (
+            not self.tripped
+            and request.method == self._method
+            and self._url_substring in str(request.url)
+        ):
+            self.tripped = True
+            raise httpx.ReadTimeout("Simulated lost response", request=request)
+        return response
+
+
+class FailBeforeSendOnce(httpx.BaseTransport):
+    """Simulate a connect-phase failure: the first request matching (method,
+    url_substring) raises ConnectError WITHOUT being forwarded -- the server
+    never sees it. Subsequent requests pass through unmodified."""
+
+    def __init__(self, wrapped, method="POST", url_substring="/metadata/"):
+        self._wrapped = wrapped
+        self._method = method
+        self._url_substring = url_substring
+        self.tripped = False
+
+    def handle_request(self, request):
+        if (
+            not self.tripped
+            and request.method == self._method
+            and self._url_substring in str(request.url)
+        ):
+            self.tripped = True
+            raise httpx.ConnectError("Simulated connection failure", request=request)
+        return self._wrapped.handle_request(request)
+
+
+@pytest.fixture
+def retries_enabled():
+    """Enable stamina retries (disabled globally in conftest) without backoff."""
+    stamina.set_active(True)
+    try:
+        with stamina.set_testing(True, attempts=3):
+            yield
+    finally:
+        stamina.set_active(False)
+
+
+def _wrap_transport(client, transport_cls, **kwargs):
+    transport = transport_cls(client.context.http_client._transport, **kwargs)
+    client.context.http_client._transport = transport
+    return transport
+
+
+@pytest.mark.parametrize(
+    "kind, key",
+    [("container", "x"), ("array", "x"), ("container", None)],
+    ids=["container", "array", "auto-key"],
+)
+def test_retried_create_adopts_own_node(tree, retries_enabled, kind, key):
+    """A retried create whose first attempt succeeded server-side (lost
+    response) is adopted instead of raising 409 -- also when no key was
+    supplied, because the client generates the key before the first attempt so
+    all retries share it (no duplicate node under a second server-generated
+    key). Metadata with numpy types checks that the match uses the same JSON
+    normalization as the create."""
+    with Context.from_app(build_app(tree)) as context:
+        client = from_context(context)
+        transport = _wrap_transport(client, LoseResponseOnce)
+
+        metadata = {"count": numpy.int64(3), "vals": numpy.arange(2)}
+        specs = [Spec("SomeSpec")]
+        if kind == "container":
+            node = client.create_container(key=key, metadata=metadata, specs=specs)
+        else:
+            node = client.write_array(
+                numpy.arange(10), key=key, metadata=metadata, specs=specs
+            )
+
+        assert transport.tripped  # The simulated lost response did happen
+        created_key = node.item["id"]
+        if key is not None:
+            assert created_key == key
+        assert created_key in client
+        assert len(list(client)) == 1  # one node total: no duplicate from the retry
+        assert node.metadata["count"] == 3  # numpy types normalized to JSON
+        assert node.metadata["vals"] == [0, 1]
+        assert [spec.name for spec in node.specs] == ["SomeSpec"]
+
+        # The adopted node is fully usable.
+        if kind == "container":
+            node.create_container(key="child")
+            assert "child" in client[created_key]
+        else:
+            numpy.testing.assert_array_equal(node.read(), numpy.arange(10))
+
+
+@pytest.mark.parametrize(
+    "lossy, precreate_kind, precreate_kwargs, attempt_kwargs",
+    [
+        # A clean first-attempt 409 (no lost response) must raise as before.
+        (False, "container", {}, {}),
+        # After a lost response, a 409 for a non-matching node is a genuine
+        # key collision and must raise: different structure family, ...
+        (True, "array", {}, {}),
+        # ... different specs, ...
+        (
+            True,
+            "container",
+            {"specs": [Spec("SpecA")]},
+            {"specs": [Spec("SpecB")]},
+        ),
+        # ... or different metadata.
+        (True, "container", {"metadata": {"a": 1}}, {"metadata": {"a": 2}}),
+    ],
+    ids=["clean-conflict", "family-mismatch", "specs-mismatch", "metadata-mismatch"],
+)
+def test_retried_create_conflict_not_adopted(
+    tree, retries_enabled, lossy, precreate_kind, precreate_kwargs, attempt_kwargs
+):
+    "409 Conflicts that can not be positively matched to our own create raise."
+    with Context.from_app(build_app(tree)) as context:
+        client = from_context(context)
+        if precreate_kind == "container":
+            client.create_container(key="x", **precreate_kwargs)
+        else:
+            client.write_array(numpy.arange(5), key="x", **precreate_kwargs)
+
+        if lossy:
+            _wrap_transport(client, LoseResponseOnce)
+        with pytest.raises(ClientError) as info:
+            client.create_container(key="x", **attempt_kwargs)
+        assert info.value.response.status_code == httpx.codes.CONFLICT
+
+
+@pytest.mark.parametrize(
+    "transport_cls, expect_raise",
+    [(LoseResponseOnce, True), (FailBeforeSendOnce, False)],
+    ids=["maybe-processed-raises", "unsent-retried"],
+)
+def test_json_patch_metadata_retry_policy(
+    tree, retries_enabled, transport_cls, expect_raise
+):
+    """A JSON Patch may append to a list, which is not idempotent, so it follows
+    the same policy as appending rows: a request that may have been processed
+    raises, one that was never sent is retried. Either way the element is
+    appended exactly once."""
+    with Context.from_app(build_app(tree)) as context:
+        client = from_context(context)
+        ac = client.write_array([1, 2, 3], metadata={"items": [1]}, key="x")
+
+        transport = _wrap_transport(
+            client, transport_cls, method="PATCH", url_substring="/metadata/x"
+        )
+        patch = [{"op": "add", "path": "/items/-", "value": 2}]
+
+        if expect_raise:
+            with pytest.raises(httpx.ReadTimeout):
+                ac.patch_metadata(
+                    metadata_patch=patch, content_type=patch_mimetypes.JSON_PATCH
+                )
+        else:
+            ac.patch_metadata(
+                metadata_patch=patch, content_type=patch_mimetypes.JSON_PATCH
+            )
+        assert transport.tripped
+
+        assert client["x"].metadata["items"] == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "transport_cls, expect_raise",
+    [(LoseResponseOnce, True), (FailBeforeSendOnce, False)],
+    ids=["maybe-processed-raises", "unsent-retried"],
+)
+def test_append_partition_retry_policy(
+    tree, retries_enabled, transport_cls, expect_raise
+):
+    """Appending rows is not idempotent, so an append whose request may have
+    been processed (lost response) raises instead of retrying (a retry would
+    duplicate the rows), while a connect-phase failure (request never sent) is
+    retried transparently. Either way the rows appear exactly once."""
+    with Context.from_app(build_app(tree)) as context:
+        client = from_context(context)
+        schema = pyarrow.schema([("x", pyarrow.int64()), ("y", pyarrow.float64())])
+        df_client = client.create_appendable_table(schema=schema, key="t")
+        table = pyarrow.Table.from_pydict({"x": [1, 2, 3], "y": [1.0, 2.0, 3.0]})
+
+        transport = _wrap_transport(
+            client, transport_cls, method="PATCH", url_substring="/table/partition/"
+        )
+
+        if expect_raise:
+            with pytest.raises(httpx.ReadTimeout):
+                df_client.append_partition(0, table)
+        else:
+            df_client.append_partition(0, table)
+        assert transport.tripped
+
+        # In both cases the server applied the append exactly once.
+        result = client["t"].read()
+        assert len(result) == 3
+        assert list(result["x"]) == [1, 2, 3]

@@ -1,17 +1,18 @@
 import concurrent.futures
 import itertools
 import math
-from typing import TYPE_CHECKING, Optional, Union
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse
 
 import dask
 import dask.array
-import httpx
+import httpx2 as httpx
 import numpy
 from numpy.typing import NDArray
 
 from ..ndslice import NDBlock, NDSlice, split_slice
 from ..structures.core import STRUCTURE_TYPES
+from ..utils import Conflicts
 from .base import BaseClient
 from .utils import (
     chunks_repr,
@@ -85,7 +86,7 @@ class _DaskArrayClient(BaseClient):
     def __array__(self, *args, **kwargs):
         return self.read().__array__(*args, **kwargs)
 
-    def _get_block(self, block: NDBlock, block_slice: Optional[NDSlice] = None):
+    def _get_block(self, block: NDBlock, block_slice: NDSlice | None = None):
         """Fetch the data for one chunk (block) in a chunked array.
 
         This private method is used internally by the client and requires the
@@ -282,7 +283,7 @@ class _DaskArrayClient(BaseClient):
         )
 
         # Build a client-side dask array whose chunks correspond to subsplits of the slice
-        name = "remote-dask-array-" f"{self.uri}"
+        name = f"remote-dask-array-{self.uri}"
         dask_tasks = {
             (name,) + indx: (self._get_slice, slc)
             for indx, (slc) in indexed_slices.items()
@@ -296,9 +297,31 @@ class _DaskArrayClient(BaseClient):
         )
         return dask_array
 
+    def _as_bytes(self, array, shape):
+        """The bytes of `array`, as the server reads them: `shape`, in this dtype.
+
+        The server interprets the bytes it receives by the dtype and shape of
+        the structure, so the data has to be in that dtype and hold as many
+        elements as that shape. A value that can be cast within its kind, such
+        as a list of integers for a float array, is cast.
+        """
+        array = numpy.asarray(array)
+        if array.dtype != self.dtype:
+            if not numpy.can_cast(array.dtype, self.dtype, casting="same_kind"):
+                raise ValueError(
+                    f"Data has dtype {array.dtype}, which cannot be cast to the "
+                    f"dtype of this array, {self.dtype}."
+                )
+            array = array.astype(self.dtype)
+        if array.size != math.prod(shape):
+            raise ValueError(
+                f"Data has {array.size} elements; this write expects "
+                f"{math.prod(shape)}, for the shape {tuple(shape)}."
+            )
+        return numpy.ascontiguousarray(array).tobytes()
+
     def write(self, array, persist=True):
-        if not (hasattr(array, "shape") and hasattr(array, "dtype")):
-            array = numpy.asarray(array)
+        content = self._as_bytes(array, self.shape)
 
         params = {}
         if persist is False:
@@ -309,15 +332,15 @@ class _DaskArrayClient(BaseClient):
                 handle_error(
                     self.context.http_client.put(
                         self.item["links"]["full"],
-                        content=array.tobytes(),
+                        content=content,
                         headers={"Content-Type": "application/octet-stream"},
                         params=params,
                     )
                 )
 
     def write_block(self, array, block, slice=..., persist=True):
-        if not (hasattr(array, "shape") and hasattr(array, "dtype")):
-            array = numpy.asarray(array)
+        block_shape = NDBlock(block).shape_from_chunks(self.chunks)
+        content = self._as_bytes(array, NDSlice(slice).shape_after_slice(block_shape))
 
         url_path = self.item["links"]["block"].format(*block)
         params = {
@@ -332,7 +355,7 @@ class _DaskArrayClient(BaseClient):
                 handle_error(
                     self.context.http_client.put(
                         url_path,
-                        content=array.tobytes(),
+                        content=content,
                         headers={"Content-Type": "application/octet-stream"},
                         params=params,
                     )
@@ -341,7 +364,7 @@ class _DaskArrayClient(BaseClient):
     def patch(
         self,
         array: NDArray,
-        offset: Union[int, tuple[int, ...]],
+        offset: int | tuple[int, ...],
         extend=False,
         persist=True,
     ):
@@ -429,7 +452,7 @@ class _DaskArrayClient(BaseClient):
                     httpx.codes.BAD_REQUEST,
                     httpx.codes.CONFLICT,
                 ]:
-                    raise ValueError(
+                    detail = (
                         response.json()
                         .get("detail", "Array parameters conflict.")
                         .replace(
@@ -437,6 +460,9 @@ class _DaskArrayClient(BaseClient):
                             "Pass keyword argument ",  # Python function argument
                         )
                     )
+                    if response.status_code == httpx.codes.CONFLICT:
+                        raise Conflicts(detail)
+                    raise ValueError(detail)
                 handle_error(response)
         # Update cached structure.
         new_structure = response.json()
@@ -503,7 +529,7 @@ class _DaskArrayClient(BaseClient):
 
     def subscribe(
         self,
-        executor: Optional[concurrent.futures.Executor] = None,
+        executor: concurrent.futures.Executor | None = None,
     ) -> "ArraySubscription":
         """
         Subscribe to streaming updates about this array.
