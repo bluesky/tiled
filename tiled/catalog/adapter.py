@@ -332,6 +332,7 @@ class Context:
         storage_pool_size=5,
         storage_max_overflow=10,
         webhook_secret_keys: list[str] | None = None,
+        broker: Any = None,
     ):
         self.engine = get_database_engine(database_settings)
         self.database_settings = database_settings
@@ -382,6 +383,12 @@ class Context:
         self.cache_config = cache_config
         self.webhook_secret_keys: list[str] = webhook_secret_keys or []
         self.webhook_dispatcher = None
+        # Optional file-read/write broker. ``broker=None`` (the default)
+        # keeps reads and writes in-process; a worker path or an
+        # ``AbstractBroker`` instance routes them through a subprocess.
+        from ..broker.user_subprocess_broker import resolve_broker
+
+        self.broker = resolve_broker(broker)
 
     def session(self):
         "Convenience method for constructing an AsyncSession context"
@@ -967,6 +974,18 @@ class CatalogNodeAdapter:
         # Every asset, also those not passed to the adapter: some adapters open
         # the first asset of the data source whatever its parameter.
         await self._require_readable(asset.data_uri for asset in data_source.assets)
+        # Tree-adapter-agnostic seam: hand the decision to the broker package.
+        from ..broker.adapter import wrap_if_brokered
+
+        brokered = wrap_if_brokered(
+            self.context.broker,
+            data_source,
+            metadata=self.node.metadata_,
+            specs=self.node.specs or [],
+            has_standing_queries=bool(self.queries),
+        )
+        if brokered is not None:
+            return brokered
         adapter = await anyio.to_thread.run_sync(
             partial(
                 adapter_cls.from_catalog,
@@ -1007,6 +1026,10 @@ class CatalogNodeAdapter:
         """
         if self.queries:
             # Standing queries expect a fully-built adapter to search.
+            return None
+        # When the broker is enabled, let `get_adapter` produce the brokered
+        # proxy rather than resolving assets lazily here.
+        if self.context.broker is not None:
             return None
 
         # Read the data source's meta (id, mimetype, properties, structure)
@@ -3255,6 +3278,7 @@ def in_memory(
     top_level_access_tags=None,
     cache_config=None,
     webhook_secret_keys: list[str] | None = None,
+    broker: Any = None,
 ):
     if not named_memory:
         uri = "sqlite:///:memory:"
@@ -3273,6 +3297,7 @@ def in_memory(
         top_level_access_tags=top_level_access_tags,
         cache_config=cache_config,
         webhook_secret_keys=webhook_secret_keys,
+        broker=broker,
     )
 
 
@@ -3366,6 +3391,7 @@ def from_uri(
     storage_pool_size=5,
     catalog_max_overflow=10,
     storage_max_overflow=10,
+    broker: Any = None,
 ):
     uri = ensure_specified_sql_driver(uri)
     if init_if_not_exists and not is_memory_sqlite(uri):
@@ -3391,6 +3417,7 @@ def from_uri(
         storage_pool_size=storage_pool_size,
         storage_max_overflow=storage_max_overflow,
         webhook_secret_keys=webhook_secret_keys,
+        broker=broker,
     )
     node = RootNode(metadata, specs, top_level_access_tags)
     mount_path = (

@@ -47,6 +47,7 @@ dynamic = ["version"]
 
 [project.scripts]
 tiled = "tiled.commandline.main:main"
+tiled-broker-worker = "tiled.broker.user_subprocess_broker.worker:main"
 
 [project.optional-dependencies]
 # When updating the dependencies, make sure to coordinate changes with the list
