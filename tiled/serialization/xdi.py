@@ -20,6 +20,10 @@ The expected metadata structure mirrors that produced by tiled.examples.xdi.XDIA
     }
 
 The MIME type is "application/x-xdi" and the file extension alias ".xdi" is registered.
+Containers export archives using "application/x-xdi+zip" or ".xdi.zip".
+For example, run.export("spectra.xdi.zip") infers the archive format, while
+run.export("spectra.zip", format="application/x-xdi+zip") requests it explicitly.
+The generic "application/zip" MIME type is not claimed by this exporter.
 """
 
 import io
@@ -32,6 +36,7 @@ from ..utils import SerializationError, ensure_awaitable
 
 # Register ".xdi" extension -> "application/x-xdi"
 mimetypes.types_map.setdefault(".xdi", "application/x-xdi")
+mimetypes.types_map.setdefault(".xdi.zip", "application/x-xdi+zip")
 
 # XDI-defined namespaces (from the specification dictionary).
 # Used as a lookup table to prioritise known fields when writing.
@@ -65,8 +70,6 @@ def _serialize_xdi(df, metadata):
 
     Parameters
     ----------
-    mimetype : str
-        The requested MIME type (accepted but not used).
     df : pandas.DataFrame
         The data table. The first column should be the energy/abscissa array.
     metadata : dict
@@ -142,8 +145,13 @@ def _serialize_xdi(df, metadata):
 
 
 @default_serialization_registry.register("xdi", "application/x-xdi")
-def serialize_xdi(mimetype, df, metadata):
+def serialize_xdi(mimetype, df, metadata, filter_for_access=None):
     """Serialize one XDI-tagged table as an XDI text file."""
+    if filter_for_access is not None:
+        raise SerializationError(
+            "Single-file XDI export requires a table. "
+            "Export containers as application/x-xdi+zip (.xdi.zip) instead."
+        )
     return _serialize_xdi(df, metadata)
 
 
@@ -153,6 +161,9 @@ async def _walk_xdi_tables(node, filter_for_access, path=()):
     if filtered.structure_family == StructureFamily.table:
         if any(spec.name == "xdi" for spec in filtered.specs):
             yield path, filtered
+        return
+
+    if filtered.structure_family != StructureFamily.container:
         return
 
     if hasattr(filtered, "items_range"):
@@ -173,7 +184,7 @@ def _archive_name(path):
     return "/".join(parts) + ".xdi"
 
 
-@default_serialization_registry.register("xdi", "application/zip")
+@default_serialization_registry.register("xdi", "application/x-xdi+zip")
 async def serialize_xdi_zip(mimetype, node, metadata, filter_for_access=None):
     """Export XDI-tagged table descendants of a container as a ZIP archive.
 
@@ -181,7 +192,7 @@ async def serialize_xdi_zip(mimetype, node, metadata, filter_for_access=None):
     that table's own metadata. Only table descendants tagged with Spec("xdi")
     are included.
     """
-    if node.structure_family != StructureFamily.container:
+    if getattr(node, "structure_family", None) != StructureFamily.container:
         raise SerializationError(
             "XDI ZIP export requires a container with XDI-tagged table descendants."
         )
