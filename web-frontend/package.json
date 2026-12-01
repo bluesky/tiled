@@ -43,7 +43,7 @@
     "@types/js-yaml": "^4.0.5",
     "@types/material-ui": "^0.21.12",
     "@types/node": "^22.15.28",
-    "@types/react": "^19.1.6",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.1.5",
     "@types/react-syntax-highlighter": "^13.5.2",
     "@types/recharts": "^1.8.23",
