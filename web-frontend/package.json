@@ -19,7 +19,7 @@
     "@emotion/react": "^11.7.1",
     "@emotion/styled": "^11.14.1",
     "@fontsource/roboto": "^4.5.8",
-    "@mui/icons-material": "^9.5.0",
+    "@mui/icons-material": "^9.6.0",
     "@mui/material": "^9.5.0",
     "@mui/styled-engine": "^9.5.0",
     "@mui/system": "^9.5.0",
