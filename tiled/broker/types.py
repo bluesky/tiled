@@ -20,6 +20,7 @@ Nothing about the body is interpreted from the header unless the header says
 from __future__ import annotations
 
 import builtins
+import dataclasses
 import enum
 import json
 from dataclasses import dataclass, field
@@ -32,9 +33,6 @@ from ..structures.core import StructureFamily
 class Op(enum.StrEnum):
     """Which storage-touching operation the worker should perform."""
 
-    metadata = "metadata"
-    structure = "structure"
-    specs = "specs"
     read = "read"
     read_block = "read_block"
     read_partition = "read_partition"
@@ -44,9 +42,17 @@ class Op(enum.StrEnum):
     write_block = "write_block"
     write_partition = "write_partition"
     patch = "patch"
-    list_directory = "list_directory"
-    __getitem__ = "__getitem__"
-    keys = "keys"
+
+
+#: Ops that modify storage. All other ops are reads.
+_WRITE_OPS = frozenset(
+    {
+        Op.write,
+        Op.write_block,
+        Op.write_partition,
+        Op.patch,
+    }
+)
 
 
 class BodyKind(enum.StrEnum):
@@ -98,24 +104,12 @@ def _decode_slice_arg(arg: Any) -> Any:
 
 def _encode_ndslice(slice: NDSlice | NDBlock) -> list[Any]:
     """Encode an NDSlice or NDBlock as JSON, preserving integer (block) indices."""
-    out = []
-    for arg in slice:
-        if arg is Ellipsis or isinstance(arg, builtins.slice):
-            out.append(_encode_slice_arg(arg))
-        else:
-            out.append(int(arg))
-    return out
-
-
-#: Ops that modify storage. All other ops are reads.
-_WRITE_OPS = frozenset(
-    {
-        Op.write,
-        Op.write_block,
-        Op.write_partition,
-        Op.patch,
-    }
-)
+    return [
+        _encode_slice_arg(arg)
+        if arg is Ellipsis or isinstance(arg, builtins.slice)
+        else _encode_slice_arg(int(arg))
+        for arg in slice
+    ]
 
 
 def _decode_ndslice(payload: list[Any], cls=NDSlice) -> NDSlice:
@@ -123,7 +117,7 @@ def _decode_ndslice(payload: list[Any], cls=NDSlice) -> NDSlice:
 
 
 @dataclass(frozen=True)
-class ReadTicket:
+class Ticket:
     """A self-contained description of one operation to perform in a worker.
 
     It describes reads *and* writes: the worker builds an adapter purely from
@@ -189,7 +183,7 @@ class ReadTicket:
         }
 
     @classmethod
-    def from_json(cls, payload: dict[str, Any], body: bytes = b"") -> ReadTicket:
+    def from_json(cls, payload: dict[str, Any], body: bytes = b"") -> Ticket:
         return cls(
             mimetype=payload["mimetype"],
             structure_family=StructureFamily(payload["structure_family"]),
@@ -249,6 +243,15 @@ class DataEnvelope:
     error_code: ErrorCode | None = None
     error_message: str | None = None
 
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "body_kind": str(self.body_kind),
+            "meta": self.meta,
+            "error_code": str(self.error_code) if self.error_code else None,
+            "error_message": self.error_message,
+        }
+
     @classmethod
     def from_json(cls, payload: dict[str, Any], body: bytes = b"") -> DataEnvelope:
         code = payload.get("error_code")
@@ -260,6 +263,19 @@ class DataEnvelope:
             error_code=ErrorCode(code) if code else None,
             error_message=payload.get("error_message"),
         )
+
+
+def structure_to_json(structure) -> dict[str, Any] | list[Any] | None:
+    "JSON form of a structure, matching what ``Structure.from_json`` consumes."
+    if structure is None:
+        return None
+    if isinstance(structure, dict):
+        return structure
+    if isinstance(structure, (tuple, list)):
+        return [list(structure[0]), list(structure[1])]
+    if dataclasses.is_dataclass(structure):
+        return dataclasses.asdict(structure)
+    raise TypeError(f"Cannot serialize structure of type {type(structure).__name__}")
 
 
 def encode_message(header: dict[str, Any], body: bytes = b"") -> bytes:

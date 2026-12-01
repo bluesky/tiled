@@ -2,7 +2,7 @@
 
 A broker is the object a :class:`~tiled.broker.adapter.BrokeredAdapter` talks
 to instead of touching storage directly: it takes a
-:class:`~tiled.broker.types.ReadTicket` and returns the resulting value, or
+:class:`~tiled.broker.types.Ticket` and returns the resulting value, or
 raises the exception the server already knows how to turn into an HTTP error.
 
 A broker does **not** have to run in a subprocess (or anywhere else in
@@ -18,7 +18,7 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 from .policy import TargetCredentials
-from .types import ReadTicket
+from .types import Ticket
 
 
 class BrokerError(RuntimeError):
@@ -26,7 +26,7 @@ class BrokerError(RuntimeError):
 
 
 class AbstractBroker(ABC):
-    """Interface for objects that execute a :class:`ReadTicket`.
+    """Interface for objects that execute a :class:`Ticket`.
 
     A broker only has to implement :meth:`execute`. It is used by
     :class:`~tiled.broker.adapter.BrokeredAdapter` in place of touching storage
@@ -36,7 +36,7 @@ class AbstractBroker(ABC):
     @abstractmethod
     async def execute(
         self,
-        ticket: ReadTicket,
+        ticket: Ticket,
         credentials: TargetCredentials | None = None,
         payload: Any = None,
     ) -> Any:
@@ -51,18 +51,3 @@ class AbstractBroker(ABC):
         implementation that moves tickets across a process boundary can encode
         ``payload`` into its own wire format and may ignore this argument.
         """
-
-
-class Broker(AbstractBroker):
-    """Alias kept for readability; :class:`AbstractBroker` is the interface.
-
-    Existing code may subclass or annotate with ``Broker``. New code should
-    use :class:`AbstractBroker`.
-    """
-
-    async def execute(
-        self,
-        ticket: ReadTicket,
-        credentials: TargetCredentials | None = None,
-    ) -> Any:
-        raise NotImplementedError

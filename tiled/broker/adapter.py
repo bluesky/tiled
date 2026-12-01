@@ -23,45 +23,11 @@ from typing import Any
 from ..structures.core import StructureFamily
 from ._brokers import AbstractBroker
 from .policy import current_target_credentials
-from .types import ReadTicket
-
-
-def structure_to_json(structure) -> dict[str, Any] | None:
-    "JSON form of a structure, matching what ``Structure.from_json`` consumes."
-    if structure is None:
-        return None
-    if isinstance(structure, dict):
-        return structure
-    # `ArrayStructure` and friends serialize through pydantic-compatible
-    # dataclass dumping; use the same shape the server stores in the catalog.
-    import dataclasses
-
-    if dataclasses.is_dataclass(structure):
-        return dataclasses.asdict(structure)
-    raise TypeError(f"Cannot serialize structure of type {type(structure).__name__}")
-
-
-def _assets_of(data_source) -> list[str]:
-    return [asset.data_uri for asset in data_source.assets]
-
-
-def _asset_parameters_of(data_source) -> list[str]:
-    return [
-        getattr(asset, "parameter", None) or "data_uri" for asset in data_source.assets
-    ]
-
-
-def _asset_is_file_uri(data_source) -> bool:
-    from urllib.parse import urlparse
-
-    assets = getattr(data_source, "assets", None) or []
-    if not assets:
-        return False
-    return all(urlparse(asset.data_uri).scheme == "file" for asset in assets)
+from .types import Ticket, structure_to_json
 
 
 class BrokeredAdapter:
-    """Proxy a file-backed data source's reads through an :class:`AbstractBroker`."""
+    """Proxy a file-backed data source's reads and writes through a broker."""
 
     def __init__(
         self,
@@ -75,8 +41,7 @@ class BrokeredAdapter:
         self._data_source = data_source
         self._metadata = metadata if metadata is not None else {}
         self._specs = specs or []
-        self.structure_family = data_source.structure_family
-        self.structure_family_name = StructureFamily(data_source.structure_family)
+        self.structure_family = StructureFamily(data_source.structure_family)
 
     # ---- descriptor-only, no I/O ------------------------------------ #
     def structure(self):
@@ -94,30 +59,28 @@ class BrokeredAdapter:
         return getattr(structure, "dims", None)
 
     # ---- ticket construction ---------------------------------------- #
-    def _make_ticket(
-        self, op: str, *args, body=None, body_kind=None, body_meta=None, **kwargs
-    ) -> ReadTicket:
+    def _make_ticket(self, op: str, *args, **kwargs) -> Ticket:
         specs = [
             {"name": s.name, "version": s.version}
             for s in (self._specs or [])
             if getattr(s, "name", None) is not None
         ]
-        return ReadTicket(
+        return Ticket(
             mimetype=self._data_source.mimetype,
-            structure_family=self.structure_family_name,
+            structure_family=self.structure_family,
             structure=structure_to_json(self._data_source.structure),
             parameters=dict(self._data_source.parameters or {}),
             properties=dict(self._data_source.properties or {}),
-            assets=_assets_of(self._data_source),
-            asset_parameters=_asset_parameters_of(self._data_source),
+            assets=[asset.data_uri for asset in self._data_source.assets],
+            asset_parameters=[
+                getattr(asset, "parameter", None) or "data_uri"
+                for asset in self._data_source.assets
+            ],
             metadata=self._metadata,
             specs=specs,
             op=op,
             args=tuple(args),
             kwargs=kwargs,
-            body_kind=body_kind,
-            body_meta=body_meta or {},
-            body=body or b"",
         )
 
     async def _run(self, op: str, *args, payload: Any = None, **kwargs) -> Any:
@@ -125,10 +88,6 @@ class BrokeredAdapter:
         credentials = current_target_credentials.get()
         return await self._broker.execute(ticket, credentials, payload)
 
-    async def _write(self, op: str, data, *args, **kwargs) -> Any:
-        # The broker decides how (or whether) to encode the payload; the
-        # adapter only names the operation and passes the value through.
-        return await self._run(op, *args, payload=data, **kwargs)
 
     # ---- reads (async, like the catalog wrappers) -------------------- #
     async def read(self, *args, **kwargs):
@@ -147,20 +106,22 @@ class BrokeredAdapter:
     async def write(self, *args, **kwargs):
         # `write(data)` or `write(data, slice=...)`; the payload is the first arg.
         data, rest = args[0], args[1:]
-        return await self._write("write", data, *rest, **kwargs)
+        return await self._run("write", *rest, payload=data, **kwargs)
 
     async def write_block(self, *args, **kwargs):
         data, rest = args[0], args[1:]
-        return await self._write("write_block", data, *rest, **kwargs)
+        return await self._run("write_block", *rest, payload=data, **kwargs)
 
     async def write_partition(self, *args, **kwargs):
         # The adapter protocol is `write_partition(partition, data)`.
         partition, data, rest = args[0], args[1], args[2:]
-        return await self._write("write_partition", data, partition, *rest, **kwargs)
+        return await self._run(
+            "write_partition", partition, *rest, payload=data, **kwargs
+        )
 
     async def patch(self, *args, **kwargs):
         data, rest = args[0], args[1:]
-        return await self._write("patch", data, *rest, **kwargs)
+        return await self._run("patch", *rest, payload=data, **kwargs)
 
     def __getitem__(self, key):
         # Column-style access is expected to be synchronous; it is not used for
@@ -173,7 +134,12 @@ class BrokeredAdapter:
 
 def supports_brokering(data_source) -> bool:
     "Whether this data source's reads can run in a worker (v1: file:// only)."
-    return _asset_is_file_uri(data_source)
+    from urllib.parse import urlparse
+
+    assets = getattr(data_source, "assets", None) or []
+    return bool(assets) and all(
+        urlparse(asset.data_uri).scheme == "file" for asset in assets
+    )
 
 
 def wrap_if_brokered(

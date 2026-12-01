@@ -1,4 +1,4 @@
-"""The ticket/envelope wire format: encode a reply, encode a write payload.
+"""The ticket/envelope wire format: encode and decode values for a worker.
 
 These helpers belong to *this* implementation, not to the broker interface.
 A different broker may use a different transport (or none at all); the only
@@ -19,42 +19,46 @@ def decode_envelope(envelope: DataEnvelope) -> Any:
     "Materialize the value carried by ``envelope``, or raise its error."
     if not envelope.ok:
         raise_for_error(envelope)
-    kind = envelope.body_kind
+    return decode_value(envelope.body_kind, envelope.meta, envelope.body)
+
+
+def decode_value(kind: BodyKind, meta: dict[str, Any], body: bytes) -> Any:
+    "Decode a value from its body kind, metadata, and raw bytes."
     if kind == BodyKind.none:
         return None
     if kind == BodyKind.json:
-        return envelope.meta.get("value")
+        return meta.get("value")
     if kind == BodyKind.ndarray:
         import numpy
 
-        dtype = numpy.dtype(envelope.meta["dtype"])
-        shape = tuple(envelope.meta["shape"])
-        arr = numpy.frombuffer(envelope.body, dtype=dtype)
-        if len(shape) == 0:
-            return arr[0]
-        return arr.reshape(shape)
+        dtype = numpy.dtype(meta["dtype"])
+        shape = tuple(meta["shape"])
+        return numpy.frombuffer(body, dtype=dtype).reshape(shape)
     if kind == BodyKind.arrow:
         import pyarrow
 
-        table = pyarrow.ipc.open_file(io.BytesIO(envelope.body)).read_all()
+        table = pyarrow.ipc.open_file(io.BytesIO(body)).read_all()
         return table.to_pandas()
     if kind == BodyKind.ragged:
         import awkward
+        import numpy
         import pyarrow
 
-        from ..structures.ragged import RaggedStructure, make_ragged_array
+        from ...structures.ragged import RaggedStructure, make_ragged_array
 
-        structure = RaggedStructure.from_json(envelope.meta["structure"])
-        table = pyarrow.ipc.open_file(io.BytesIO(envelope.body)).read_all()
+        structure = RaggedStructure.from_json(meta["structure"])
+        table = pyarrow.ipc.open_file(io.BytesIO(body)).read_all()
+        form = awkward.forms.from_dict(meta["awkward_form"])
+        buffer_dtypes = form.expected_from_buffers()
         container = {
-            key: column.to_pylist()[0]
+            key: numpy.asarray(column.to_pylist()[0], dtype=buffer_dtypes[key])
             for key, column in zip(table.column_names, table.columns)
         }
         array = awkward.from_buffers(
-            envelope.meta["awkward_form"], structure.shape[0], container
+            meta["awkward_form"], structure.shape[0], container
         )
         return make_ragged_array(array, shape=structure.shape)
-    raise BrokerError(f"Unknown envelope body_kind {kind!r}")
+    raise BrokerError(f"Unknown body_kind {kind!r}")
 
 
 def raise_for_error(envelope: DataEnvelope) -> None:
@@ -69,62 +73,70 @@ def raise_for_error(envelope: DataEnvelope) -> None:
         raise IndexError(message)
     if code == ErrorCode.ShapeMismatch:
         raise IncompatibleShapeError(message)
-    if code == ErrorCode.Unsupported:
-        raise BrokerError(message)
     if code == ErrorCode.BadTicket:
         raise BrokerError(f"Bad ticket: {message}")
     raise BrokerError(message)
 
 
-def encode_write_body(value) -> tuple[BodyKind, dict[str, Any], bytes]:
-    """Encode a write payload as ``(body_kind, body_meta, body_bytes)``.
+def encode_value(value) -> tuple[BodyKind, dict[str, Any], bytes]:
+    """Encode a value as ``(body_kind, metadata, body_bytes)``.
 
-    Mirrors the worker's decoder: numpy arrays go as raw bytes, tables as
-    Arrow IPC, and ragged arrays as Arrow IPC buffers plus an Awkward form.
+    Numpy arrays go as raw bytes, tables as Arrow IPC, and ragged arrays as
+    Arrow IPC buffers plus an Awkward form.
     """
     import numpy
     import pandas
     import pyarrow
 
-    if type(value).__name__ == "RaggedArray" or _looks_ragged(value):
+    if _is_ragged(value):
+        import dataclasses
+
         import awkward
 
-        from ..structures.ragged import RaggedStructure, make_ragged_array
+        from ...structures.ragged import RaggedStructure, make_ragged_array
 
         value = make_ragged_array(value)
         form, _, buffers = awkward.to_buffers(value._impl)
         buffers = {key: numpy.asarray(val).ravel() for key, val in buffers.items()}
         structure = RaggedStructure.from_array(value)
         table = pyarrow.table({k: [v] for k, v in buffers.items()})
-        sink = io.BytesIO()
-        with pyarrow.ipc.new_file(sink, table.schema) as writer:
-            writer.write_table(table)
-        meta = {"structure": structure.to_json(), "awkward_form": form.to_dict()}
-        return BodyKind.ragged, meta, sink.getvalue()
+        meta = {
+            "structure": dataclasses.asdict(structure),
+            "awkward_form": form.to_dict(),
+        }
+        return BodyKind.ragged, meta, _arrow_ipc_bytes(table)
     if isinstance(value, numpy.ndarray):
-        arr = numpy.ascontiguousarray(numpy.asarray(value))
+        arr = numpy.asarray(value)
+        body = numpy.ascontiguousarray(arr).tobytes()
         return (
             BodyKind.ndarray,
             {"dtype": arr.dtype.str, "shape": list(arr.shape)},
-            arr.tobytes(),
+            body,
         )
     if isinstance(value, pandas.DataFrame):
         table = pyarrow.Table.from_pandas(value, preserve_index=False)
-        sink = io.BytesIO()
-        with pyarrow.ipc.new_file(sink, table.schema) as writer:
-            writer.write_table(table)
-        return BodyKind.arrow, {}, sink.getvalue()
+        return BodyKind.arrow, {}, _arrow_ipc_bytes(table)
     if isinstance(value, pyarrow.Table):
-        sink = io.BytesIO()
-        with pyarrow.ipc.new_file(sink, value.schema) as writer:
-            writer.write_table(value)
-        return BodyKind.arrow, {}, sink.getvalue()
+        return BodyKind.arrow, {}, _arrow_ipc_bytes(value)
     todense = getattr(value, "todense", None)
     if callable(todense):
-        return encode_write_body(todense())
+        return encode_value(todense())
     raise TypeError(f"Cannot encode write payload of type {type(value).__name__}")
 
 
-def _looks_ragged(value) -> bool:
-    # Avoid importing awkward/ragged just to check; the class name is stable.
-    return type(value).__module__.startswith(("ragged", "awkward"))
+def _arrow_ipc_bytes(table) -> bytes:
+    "Serialize an Arrow table as an IPC file."
+    import pyarrow
+
+    sink = io.BytesIO()
+    with pyarrow.ipc.new_file(sink, table.schema) as writer:
+        writer.write_table(table)
+    return sink.getvalue()
+
+
+def _is_ragged(value) -> bool:
+    "Whether ``value`` is a ragged/awkward array without importing either."
+    value_type = type(value)
+    return value_type.__name__ == "RaggedArray" or value_type.__module__.split(".")[
+        0
+    ] in {"ragged", "awkward"}

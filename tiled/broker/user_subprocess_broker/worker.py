@@ -1,7 +1,7 @@
 """The elevated worker: the only code that runs with the target uid.
 
 This is a *leaf* program. It is started (usually via ``sudo``) as the target
-user, reads exactly one :class:`~tiled.broker.types.ReadTicket` from stdin,
+user, reads exactly one :class:`~tiled.broker.types.Ticket` from stdin,
 performs the requested operation, and writes one
 :class:`~tiled.broker.types.DataEnvelope` to stdout.
 
@@ -21,8 +21,6 @@ or storage pools.
 from __future__ import annotations
 
 import errno
-import io
-import os
 import resource
 import sys
 
@@ -32,9 +30,11 @@ from ..types import (
     DataEnvelope,
     ErrorCode,
     Op,
-    ReadTicket,
+    Ticket,
     encode_message,
+    structure_to_json,
 )
+from .wire import decode_value, encode_value
 
 #: Asset URI schemes the worker is allowed to open.
 _ALLOWED_SCHEMES = frozenset({"file"})
@@ -90,7 +90,7 @@ def _adapter_class_for(mimetype: str | None):
     return adapter_cls
 
 
-def _placeholder_node(ticket: ReadTicket):
+def _placeholder_node(ticket: Ticket):
     "A minimal stand-in for an ORM Node (only what from_catalog reads)."
 
     class _Node:
@@ -101,7 +101,7 @@ def _placeholder_node(ticket: ReadTicket):
     return _Node()
 
 
-def _data_source(ticket: ReadTicket):
+def _data_source(ticket: Ticket):
     "Rebuild a server ``DataSource`` from the ticket (structure, parameters, assets)."
     from ...server.schemas import Asset, DataSource
     from ...structures.core import STRUCTURE_TYPES
@@ -148,7 +148,7 @@ def _check_assets(assets: list[str]) -> None:
             )
 
 
-def _build_adapter(ticket: ReadTicket):
+def _build_adapter(ticket: Ticket):
     _check_assets(ticket.assets)
     adapter_cls = _adapter_class_for(ticket.mimetype)
     data_source = _data_source(ticket)
@@ -173,106 +173,8 @@ def _readable_directories(assets: list[str]) -> list[str]:
     return sorted({str(path_from_uri(uri).parent) for uri in assets})
 
 
-# --------------------------------------------------------------------------- #
-# Encoding results.
-# --------------------------------------------------------------------------- #
-
-
-def _ndarray_envelope(result) -> DataEnvelope:
-    import numpy
-
-    arr = numpy.ascontiguousarray(numpy.asarray(result))
-    return DataEnvelope(
-        ok=True,
-        body_kind=BodyKind.ndarray,
-        meta={"dtype": arr.dtype.str, "shape": list(arr.shape)},
-        body=arr.tobytes(),
-    )
-
-
-def _arrow_envelope(table) -> DataEnvelope:
-    import pyarrow
-
-    sink = io.BytesIO()
-    with pyarrow.ipc.new_file(sink, table.schema) as writer:
-        writer.write_table(table)
-    return DataEnvelope(
-        ok=True,
-        body_kind=BodyKind.arrow,
-        meta={"columns": list(table.column_names)},
-        body=sink.getvalue(),
-    )
-
-
 def _json_envelope(value) -> DataEnvelope:
     return DataEnvelope(ok=True, body_kind=BodyKind.json, meta={"value": value})
-
-
-def _structure_to_json(structure):
-    "JSON form of a structure, or ``(shape, chunks)`` if that is what was given."
-    import dataclasses
-
-    if isinstance(structure, (tuple, list)):
-        # Already ``(shape, chunks)`` as a JSON-friendly pair.
-        return [list(structure[0]), list(structure[1])]
-    if dataclasses.is_dataclass(structure):
-        dumped = dataclasses.asdict(structure)
-        # `data_type`/`chunks` may hold tuples; asdict keeps them as-is, and the
-        # codec is JSON, so coerce the known tuple-valued fields.
-        for key in ("shape", "chunks", "dims"):
-            if isinstance(dumped.get(key), tuple):
-                dumped[key] = list(dumped[key])
-        return dumped
-    return structure
-
-
-def _looks_ragged(value) -> bool:
-    "Whether ``value`` is a ragged/awkward array (without importing either)."
-    return type(value).__module__.split(".")[0] in {"ragged", "awkward"}
-
-
-def _encode_result(result) -> DataEnvelope:
-    import numpy
-    import pandas
-    import pyarrow
-
-    if isinstance(result, numpy.ndarray):
-        return _ndarray_envelope(result)
-    if isinstance(result, pandas.DataFrame):
-        return _arrow_envelope(pyarrow.Table.from_pandas(result, preserve_index=False))
-    if isinstance(result, pyarrow.Table):
-        return _arrow_envelope(result)
-    # Ragged arrays cross as Arrow IPC buffers plus an Awkward form.
-    if _looks_ragged(result):
-        import awkward
-        import numpy
-        import pyarrow
-
-        array = result
-        form, _, buffers = awkward.to_buffers(array._impl)
-        buffers = {key: numpy.asarray(val).ravel() for key, val in buffers.items()}
-        table = pyarrow.table({k: [v] for k, v in buffers.items()})
-        sink = io.BytesIO()
-        with pyarrow.ipc.new_file(sink, table.schema) as writer:
-            writer.write_table(table)
-        from ...structures.ragged import RaggedStructure
-
-        return DataEnvelope(
-            ok=True,
-            body_kind=BodyKind.ragged,
-            meta={
-                "structure": RaggedStructure.from_array(array).to_json(),
-                "awkward_form": form.to_dict(),
-            },
-            body=sink.getvalue(),
-        )
-    # Sparse arrays: densify for the wire.
-    todense = getattr(result, "todense", None)
-    if callable(todense):
-        return _ndarray_envelope(todense())
-    raise WorkerError(
-        ErrorCode.Internal, f"Cannot encode result of type {type(result).__name__}"
-    )
 
 
 # --------------------------------------------------------------------------- #
@@ -280,102 +182,38 @@ def _encode_result(result) -> DataEnvelope:
 # --------------------------------------------------------------------------- #
 
 
-def _decode_body(ticket: ReadTicket):
-    """Reconstruct the write payload (ndarray, table, or ragged array)."""
-    kind = ticket.body_kind
-    if kind is None:
-        raise WorkerError(ErrorCode.BadTicket, "write op without a body_kind")
-    if kind == BodyKind.ndarray:
-        import numpy
-
-        dtype = numpy.dtype(ticket.body_meta["dtype"])
-        shape = tuple(ticket.body_meta["shape"])
-        return numpy.frombuffer(ticket.body, dtype=dtype).reshape(shape)
-    if kind == BodyKind.arrow:
-        import pyarrow
-
-        table = pyarrow.ipc.open_file(io.BytesIO(ticket.body)).read_all()
-        return table.to_pandas()
-    if kind == BodyKind.ragged:
-        import awkward
-        import pyarrow
-
-        from ...structures.ragged import RaggedStructure, make_ragged_array
-
-        structure = RaggedStructure.from_json(ticket.body_meta["structure"])
-        table = pyarrow.ipc.open_file(io.BytesIO(ticket.body)).read_all()
-        # Each form-key is a column holding exactly one buffer, mirroring the
-        # `awkward.to_buffers` layout the server used to build the body.
-        container = {
-            key: column.to_pylist()[0]
-            for key, column in zip(table.column_names, table.columns)
-        }
-        array = awkward.from_buffers(
-            ticket.body_meta["awkward_form"], structure.shape[0], container
-        )
-        return make_ragged_array(array, shape=structure.shape)
-    raise WorkerError(ErrorCode.BadTicket, f"Unsupported body_kind {kind!r}")
-
-
-def _perform(adapter, ticket: ReadTicket) -> DataEnvelope:
+def _perform(adapter, ticket: Ticket) -> DataEnvelope:
     op = ticket.op
     args = list(ticket.args)
     kwargs = dict(ticket.kwargs)
-    if op == Op.metadata:
-        return _json_envelope(adapter.metadata())
-    if op == Op.specs:
-        return _json_envelope(
-            [{"name": s.name, "version": s.version} for s in adapter.specs()]
-        )
-    if op == Op.structure:
-        return DataEnvelope(ok=True, body_kind=BodyKind.none)
-    if op == Op.list_directory:
-        # Operational diagnostic: enumerate a directory as the target uid.
-        directory = path_from_uri(ticket.assets[0])
-        entries = []
-        for name in sorted(os.listdir(directory)):
-            entry_path = directory / name
-            st = os.stat(entry_path)
-            entries.append(
-                {
-                    "name": name,
-                    "size": st.st_size,
-                    "mode": oct(st.st_mode & 0o777),
-                    "is_dir": entry_path.is_dir(),
-                }
-            )
-        return _json_envelope(entries)
-    if op == Op.read:
-        result = adapter.read(*args, **kwargs)
-    elif op == Op.read_block:
-        result = adapter.read_block(*args, **kwargs)
-    elif op == Op.read_partition:
-        result = adapter.read_partition(*args, **kwargs)
-    elif op == Op.write:
-        adapter.write(_decode_body(ticket))
-        return DataEnvelope(ok=True, body_kind=BodyKind.none)
-    elif op == Op.write_block:
-        adapter.write_block(_decode_body(ticket), *args, **kwargs)
-        return DataEnvelope(ok=True, body_kind=BodyKind.none)
-    elif op == Op.write_partition:
-        # Ticket args are `(partition,)`; the payload travels in the body.
-        adapter.write_partition(args[0], _decode_body(ticket), **kwargs)
+    if op in (Op.read, Op.read_block, Op.read_partition):
+        result = getattr(adapter, op.value)(*args, **kwargs)
+    elif op in (Op.write, Op.write_block, Op.write_partition):
+        if ticket.body_kind is None:
+            raise WorkerError(ErrorCode.BadTicket, "write op without a body_kind")
+        data = decode_value(ticket.body_kind, ticket.body_meta, ticket.body)
+        if op == Op.write_partition:
+            getattr(adapter, op.value)(args[0], data, **kwargs)
+        else:
+            getattr(adapter, op.value)(data, *args, **kwargs)
         return DataEnvelope(ok=True, body_kind=BodyKind.none)
     elif op == Op.patch:
-        new_structure = adapter.patch(_decode_body(ticket), *args, **kwargs)
+        if ticket.body_kind is None:
+            raise WorkerError(ErrorCode.BadTicket, "write op without a body_kind")
+        data = decode_value(ticket.body_kind, ticket.body_meta, ticket.body)
+        new_structure = adapter.patch(data, *args, **kwargs)
         # `patch` may resize the array; the new shape/chunks must travel back so
         # the catalog can update its record. `None` means "structure unchanged".
         if new_structure is None:
             return DataEnvelope(ok=True, body_kind=BodyKind.none)
-        return _json_envelope(_structure_to_json(new_structure))
-    elif op == Op.__getitem__:
-        # A container column: return bytes for the child array read.
-        raise WorkerError(
-            ErrorCode.Unsupported, "Column selection goes via read(fields=...)"
-        )
+        return _json_envelope(structure_to_json(new_structure))
     else:
         raise WorkerError(ErrorCode.Unsupported, f"Unsupported op {op!r}")
-    return _encode_result(result)
+    try:
+        body_kind, meta, body = encode_value(result)
+    except TypeError as exc:
+        raise WorkerError(ErrorCode.Internal, str(exc)) from exc
+    return DataEnvelope(ok=True, body_kind=body_kind, meta=meta, body=body)
 
 
 # --------------------------------------------------------------------------- #
@@ -403,24 +241,17 @@ def _map_exception(exc: BaseException) -> WorkerError:
 
 
 def _encode_envelope(envelope: DataEnvelope) -> bytes:
-    return encode_message(
-        {
-            "ok": envelope.ok,
-            "body_kind": str(envelope.body_kind),
-            "meta": envelope.meta,
-        },
-        envelope.body,
-    )
+    return encode_message(envelope.to_json(), envelope.body)
 
 
 def _encode_error(error: WorkerError) -> bytes:
     return encode_message(
-        {
-            "ok": False,
-            "body_kind": str(BodyKind.none),
-            "error_code": str(error.code),
-            "error_message": error.message,
-        }
+        DataEnvelope(
+            ok=False,
+            body_kind=BodyKind.none,
+            error_code=error.code,
+            error_message=error.message,
+        ).to_json()
     )
 
 
@@ -430,17 +261,13 @@ def handle(raw: bytes) -> bytes:
 
     try:
         header, body = decode_message(raw)
-        ticket = ReadTicket.from_json(header, body)
+        ticket = Ticket.from_json(header, body)
     except Exception as exc:  # malformed input from the server
         return _encode_error(WorkerError(ErrorCode.BadTicket, str(exc)))
     try:
         _apply_rlimits()
-        # `list_directory` needs no adapter; run it directly.
-        if ticket.op == Op.list_directory:
-            envelope = _perform(None, ticket)
-        else:
-            adapter = _build_adapter(ticket)
-            envelope = _perform(adapter, ticket)
+        adapter = _build_adapter(ticket)
+        envelope = _perform(adapter, ticket)
     except BaseException as exc:  # noqa: BLE001 - report everything as a code
         return _encode_error(_map_exception(exc))
     return _encode_envelope(envelope)

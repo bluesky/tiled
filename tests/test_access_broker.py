@@ -27,7 +27,7 @@ from tiled.broker.types import (
     DataEnvelope,
     ErrorCode,
     Op,
-    ReadTicket,
+    Ticket,
     decode_message,
     encode_message,
 )
@@ -54,7 +54,7 @@ def npy_file(tmp_path):
 def _npy_ticket(path, op=Op.read, args=(), kwargs=None, structure="auto"):
     if structure == "auto":
         structure = _npy_structure_json(path)
-    return ReadTicket(
+    return Ticket(
         mimetype="application/x-npy",
         structure_family=StructureFamily.array,
         structure=structure,
@@ -70,7 +70,7 @@ def _npy_ticket(path, op=Op.read, args=(), kwargs=None, structure="auto"):
 
 
 def _npy_structure_json(path):
-    from tiled.broker.adapter import structure_to_json
+    from tiled.broker.types import structure_to_json
 
     arr = np.load(path)
     from tiled.structures.array import ArrayStructure, BuiltinDtype
@@ -124,7 +124,7 @@ def test_ticket_roundtrip_preserves_ndslice_and_block():
         args=(NDBlock(0), NDSlice(slice(1, 3))),
         kwargs={"fields": ["a", "b"]},
     )
-    restored = ReadTicket.from_json(ticket.to_json())
+    restored = Ticket.from_json(ticket.to_json())
     assert restored.op == Op.read_block
     assert isinstance(restored.args[0], NDBlock)
     assert isinstance(restored.args[1], NDSlice)
@@ -160,7 +160,7 @@ def test_worker_rejects_unknown_mimetype(tmp_path):
     path = tmp_path / "x.bin"
     path.write_bytes(b"\x00")
     ticket = _npy_ticket(path, structure=None)
-    ticket = ReadTicket(**{**ticket.__dict__, "mimetype": "application/x-unknown"})
+    ticket = Ticket(**{**ticket.__dict__, "mimetype": "application/x-unknown"})
     envelope = _envelope(_run_worker(ticket))
     assert not envelope.ok
     assert envelope.error_code == ErrorCode.Unsupported
@@ -168,7 +168,7 @@ def test_worker_rejects_unknown_mimetype(tmp_path):
 
 def test_worker_rejects_non_file_scheme(tmp_path):
     ticket = _npy_ticket(tmp_path / "x.npy", structure=None)
-    ticket = ReadTicket(**{**ticket.__dict__, "assets": ["s3://bucket/key"]})
+    ticket = Ticket(**{**ticket.__dict__, "assets": ["s3://bucket/key"]})
     envelope = _envelope(_run_worker(ticket))
     assert not envelope.ok
     assert envelope.error_code == ErrorCode.Unsupported
@@ -348,7 +348,7 @@ def test_worker_roundtrip_table(tmp_path):
     path = tmp_path / "table.csv"
     df = pd.DataFrame({"a": [1, 2, 3], "b": ["x", "y", "z"]})
     df.to_csv(path, index=False)
-    ticket = ReadTicket(
+    ticket = Ticket(
         mimetype="text/csv",
         structure_family=StructureFamily.table,
         parameters={},
@@ -422,10 +422,53 @@ def test_resolve_broker_rejects_non_broker():
     with pytest.raises(TypeError):
         resolve_broker(42)
 
+    class DuckBroker:
+        async def execute(self, ticket, credentials=None, payload=None):
+            pass
+
+    with pytest.raises(TypeError):
+        resolve_broker(DuckBroker())
+
 
 def test_sudo_elevator_requires_absolute_path():
     with pytest.raises(ValueError):
         SudoElevator(worker="relative/path")
+
+
+@pytest.mark.anyio
+async def test_cancelling_execute_propagates_and_kills_worker():
+    import asyncio
+    import sys
+
+    from tiled.broker.user_subprocess_broker.elevator import _communicate
+
+    class SleepingElevator(Elevator):
+        proc = None
+
+        async def run(self, payload, credentials, *, timeout_s=30.0):
+            self.proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                "import time; time.sleep(60)",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            return await _communicate(self.proc, payload, timeout_s)
+
+    elevator = SleepingElevator()
+    broker = UserSubprocessBroker(elevator=elevator)
+    task = asyncio.create_task(
+        broker.execute(Ticket(mimetype="test", structure_family=StructureFamily.array))
+    )
+    while elevator.proc is None:
+        await asyncio.sleep(0)
+    await asyncio.sleep(0.05)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert elevator.proc.returncode is not None
 
 
 def test_resolve_target_credentials_reads_uid(monkeypatch):
@@ -462,7 +505,7 @@ def test_broker_error_from_unsupported(tmp_path):
     path = tmp_path / "x.npy"
     np.save(path, np.zeros(1))
     ticket = _npy_ticket(path)
-    ticket = ReadTicket(**{**ticket.__dict__, "mimetype": "application/x-nope"})
+    ticket = Ticket(**{**ticket.__dict__, "mimetype": "application/x-nope"})
 
     async def _go():
         broker = UserSubprocessBroker(elevator=DirectElevator())
@@ -523,13 +566,11 @@ def _zarr_adapter(path):
 
 def test_write_body_roundtrips_through_ticket():
     from tiled.broker.types import decode_message, encode_message
-    from tiled.broker.user_subprocess_broker.wire import (
-        encode_write_body as _encode_write_body,
-    )
+    from tiled.broker.user_subprocess_broker.wire import decode_value, encode_value
 
     data = np.arange(16.0).reshape(4, 4)
-    kind, meta, body = _encode_write_body(data)
-    ticket = ReadTicket(
+    kind, meta, body = encode_value(data)
+    ticket = Ticket(
         mimetype="application/x-npy",
         structure_family=StructureFamily.array,
         op=Op.write,
@@ -538,11 +579,173 @@ def test_write_body_roundtrips_through_ticket():
         body=body,
     )
     header, raw = decode_message(encode_message(ticket.to_json(), ticket.body))
-    decoded = ReadTicket.from_json(header, raw)
+    decoded = Ticket.from_json(header, raw)
     assert decoded.body_kind == kind
     assert decoded.body == body
-    restored = np.frombuffer(decoded.body, dtype=meta["dtype"]).reshape(meta["shape"])
+    restored = decode_value(decoded.body_kind, decoded.body_meta, decoded.body)
     assert np.array_equal(restored, data)
+
+
+def test_wire_ndarray_roundtrips_including_zero_dimensional_values():
+    from tiled.broker.user_subprocess_broker.wire import decode_value, encode_value
+
+    for data in (np.arange(6).reshape(2, 3), np.array(3.5)):
+        kind, meta, body = encode_value(data)
+        restored = decode_value(kind, meta, body)
+
+        assert isinstance(restored, np.ndarray)
+        assert restored.shape == data.shape
+        np.testing.assert_array_equal(restored, data)
+
+
+def test_wire_dataframe_roundtrip():
+    from tiled.broker.user_subprocess_broker.wire import decode_value, encode_value
+
+    data = pd.DataFrame({"a": [1, 2], "b": ["x", "y"]})
+    kind, meta, body = encode_value(data)
+
+    assert kind == BodyKind.arrow
+    pd.testing.assert_frame_equal(decode_value(kind, meta, body), data)
+
+
+def test_wire_arrow_table_roundtrip():
+    import pyarrow
+
+    from tiled.broker.user_subprocess_broker.wire import decode_value, encode_value
+
+    table = pyarrow.table({"a": [1, 2], "b": ["x", "y"]})
+    kind, meta, body = encode_value(table)
+
+    assert kind == BodyKind.arrow
+    pd.testing.assert_frame_equal(decode_value(kind, meta, body), table.to_pandas())
+
+
+def test_wire_ragged_roundtrip():
+    import awkward
+
+    from tiled.broker.user_subprocess_broker.wire import decode_value, encode_value
+    from tiled.structures.ragged import make_ragged_array
+
+    data = make_ragged_array([[1, 2], [3]])
+    kind, meta, body = encode_value(data)
+    restored = decode_value(kind, meta, body)
+
+    assert kind == BodyKind.ragged
+    assert awkward.array_equal(data._impl, restored._impl)
+
+
+def test_wire_sparse_matrix_roundtrip():
+    from tiled.broker.user_subprocess_broker.wire import decode_value, encode_value
+
+    class SparseLike:
+        def todense(self):
+            return np.array([[0, 1], [2, 0]])
+
+    data = SparseLike()
+    kind, meta, body = encode_value(data)
+    restored = decode_value(kind, meta, body)
+
+    assert kind == BodyKind.ndarray
+    np.testing.assert_array_equal(restored, data.todense())
+
+
+def test_worker_roundtrips_ragged_values_through_shared_codec():
+    import awkward
+
+    from tiled.broker.user_subprocess_broker.wire import decode_envelope, encode_value
+    from tiled.broker.user_subprocess_broker.worker import _perform
+    from tiled.structures.ragged import make_ragged_array
+
+    class RaggedAdapter:
+        def write(self, data):
+            self.data = data
+
+        def read(self):
+            return self.data
+
+    data = make_ragged_array([[1, 2], [3]])
+    kind, meta, body = encode_value(data)
+    adapter = RaggedAdapter()
+    write_ticket = Ticket(
+        mimetype="application/x-ragged-test",
+        structure_family=StructureFamily.ragged,
+        op=Op.write,
+        body_kind=kind,
+        body_meta=meta,
+        body=body,
+    )
+    _perform(adapter, write_ticket)
+
+    envelope = _perform(
+        adapter,
+        Ticket(
+            mimetype="application/x-ragged-test",
+            structure_family=StructureFamily.ragged,
+            op=Op.read,
+        ),
+    )
+    restored = decode_envelope(envelope)
+
+    assert awkward.array_equal(data._impl, restored._impl)
+
+
+def test_worker_write_forwards_slice_keyword():
+    from tiled.broker.user_subprocess_broker.wire import encode_value
+    from tiled.broker.user_subprocess_broker.worker import _perform
+
+    class SliceAwareAdapter:
+        def __init__(self):
+            self.data = np.zeros(4, dtype=int)
+
+        def write(self, data, slice):
+            self.data[slice] = data
+
+    data = np.array([3, 5])
+    kind, meta, body = encode_value(data)
+    ticket = Ticket(
+        mimetype="application/x-slice-test",
+        structure_family=StructureFamily.array,
+        op=Op.write,
+        kwargs={"slice": slice(1, 3)},
+        body_kind=kind,
+        body_meta=meta,
+        body=body,
+    )
+    header, raw_body = decode_message(encode_message(ticket.to_json(), ticket.body))
+    ticket = Ticket.from_json(header, raw_body)
+    adapter = SliceAwareAdapter()
+
+    _perform(adapter, ticket)
+
+    np.testing.assert_array_equal(adapter.data, [0, 3, 5, 0])
+
+
+def test_worker_rejects_write_without_body_kind():
+    from tiled.broker.user_subprocess_broker.worker import WorkerError, _perform
+
+    ticket = Ticket(
+        mimetype="application/x-slice-test",
+        structure_family=StructureFamily.array,
+        op=Op.write,
+    )
+
+    with pytest.raises(WorkerError, match="without a body_kind"):
+        _perform(None, ticket)
+
+
+def test_data_envelope_json_roundtrips_ok_and_error():
+    envelopes = (
+        DataEnvelope(ok=True, body_kind=BodyKind.json, meta={"value": [1, 2]}),
+        DataEnvelope(
+            ok=False,
+            body_kind=BodyKind.none,
+            error_code=ErrorCode.NotFound,
+            error_message="missing",
+        ),
+    )
+
+    for envelope in envelopes:
+        assert DataEnvelope.from_json(envelope.to_json(), envelope.body) == envelope
 
 
 @pytest.mark.anyio
@@ -613,11 +816,11 @@ async def test_broker_write_permission_denied(tmp_path):
 
 def test_is_write_flags():
     for op in (Op.write, Op.write_block, Op.write_partition, Op.patch):
-        assert ReadTicket(
+        assert Ticket(
             mimetype="m", structure_family=StructureFamily.array, op=op
         ).is_write
-    for op in (Op.read, Op.read_block, Op.metadata):
-        assert not ReadTicket(
+    for op in (Op.read, Op.read_block):
+        assert not Ticket(
             mimetype="m", structure_family=StructureFamily.array, op=op
         ).is_write
 

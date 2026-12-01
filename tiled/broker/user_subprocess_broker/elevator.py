@@ -52,12 +52,9 @@ async def _communicate(
         await proc.wait()
         raise ElevatorError(f"Worker timed out after {timeout_s}s")
     except asyncio.CancelledError:
-        # `wait_for` propagates cancellation of the inner task on timeout in some
-        # Python versions; only treat it as a timeout if this coroutine was not
-        # itself cancelled from outside.
         proc.kill()
         await proc.wait()
-        raise ElevatorError(f"Worker cancelled or timed out after {timeout_s}s")
+        raise
     returncode = await proc.wait()
     if returncode != 0:
         detail = stderr.decode(errors="replace").strip() if stderr else ""
@@ -117,9 +114,6 @@ class SudoElevator(Elevator):
         command: list[str] | None = None,
         sudo: str = "/usr/bin/sudo",
     ) -> None:
-        if not os.path.isabs(worker):
-            raise ValueError(f"sudo worker path must be absolute, got {worker!r}")
-        self._worker = worker
         self._command = list(command) if command else [worker]
         for part in self._command:
             if not os.path.isabs(part):
@@ -130,8 +124,7 @@ class SudoElevator(Elevator):
 
     async def run(self, payload, credentials, *, timeout_s=DEFAULT_TIMEOUT_S):
         if credentials.username:
-            target = credentials.username
-            target_args = ["-u", target]
+            target_args = ["-u", credentials.username]
         else:
             # sudo accepts '#<uid>' to refer to a numeric uid.
             target_args = [f"-u#{credentials.uid}"]

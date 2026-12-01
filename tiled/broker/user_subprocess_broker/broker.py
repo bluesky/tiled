@@ -8,20 +8,9 @@ from typing import Any
 
 from .._brokers import AbstractBroker, BrokerError
 from ..policy import TargetCredentials
-from ..types import ReadTicket, decode_message, encode_message
+from ..types import DataEnvelope, Ticket, decode_message, encode_message
 from .elevator import DEFAULT_TIMEOUT_S, Elevator, ElevatorError
-from .wire import decode_envelope, encode_write_body
-
-
-def _current_uid() -> int:
-    return os.getuid()
-
-
-def _parse(raw: bytes):
-    from ..types import DataEnvelope
-
-    header, body = decode_message(raw)
-    return DataEnvelope.from_json(header, body)
+from .wire import decode_envelope, encode_value
 
 
 class UserSubprocessBroker(AbstractBroker):
@@ -75,7 +64,7 @@ class UserSubprocessBroker(AbstractBroker):
 
     async def execute(
         self,
-        ticket: ReadTicket,
+        ticket: Ticket,
         credentials: TargetCredentials | None = None,
         payload: Any = None,
     ) -> Any:
@@ -88,9 +77,9 @@ class UserSubprocessBroker(AbstractBroker):
         that crosses the process boundary is pure bytes.
         """
         if credentials is None:
-            credentials = TargetCredentials.from_uid(_current_uid())
+            credentials = TargetCredentials.from_uid(os.getuid())
         if payload is not None:
-            body_kind, body_meta, body = encode_write_body(payload)
+            body_kind, body_meta, body = encode_value(payload)
             ticket = dataclasses.replace(
                 ticket, body_kind=body_kind, body_meta=body_meta, body=body
             )
@@ -101,7 +90,8 @@ class UserSubprocessBroker(AbstractBroker):
             )
         except ElevatorError as exc:
             raise BrokerError(str(exc)) from exc
-        return decode_envelope(_parse(raw))
+        header, body = decode_message(raw)
+        return decode_envelope(DataEnvelope.from_json(header, body))
 
 
 def resolve_broker(broker: Any) -> AbstractBroker | None:
@@ -122,15 +112,13 @@ def resolve_broker(broker: Any) -> AbstractBroker | None:
     if broker is None:
         return None
     if isinstance(broker, str):
-        if not broker:
-            raise ValueError("broker path must not be an empty string")
         if not os.path.isabs(broker):
             raise ValueError(
                 "broker must be an absolute path to the worker executable, "
                 f"got {broker!r}"
             )
         return UserSubprocessBroker(worker=broker)
-    if isinstance(broker, AbstractBroker) or hasattr(broker, "execute"):
+    if isinstance(broker, AbstractBroker):
         return broker
     raise TypeError(
         "broker must be None, an absolute worker path, or an AbstractBroker "
