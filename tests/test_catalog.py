@@ -1710,7 +1710,7 @@ def test_access_predicate_uses_array_parameter_on_postgresql():
         )
     )
     assert "= ANY (ARRAY[10, 20, 30])" in sql  # deduplicated, sorted, one array
-    assert "IN (" not in sql
+    assert "tag_id IN (" not in sql
     parameterized = str(condition.compile(dialect=postgresql_dialect.dialect()))
     assert parameterized.count("%(") == 2  # parent id + the one array parameter
 

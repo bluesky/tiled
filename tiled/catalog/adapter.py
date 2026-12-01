@@ -3146,11 +3146,18 @@ def _access_tags_predicate(query, node, parent_id, inherits, dialect_name):
     # SQLAlchemy simplifies a true()/false() only where it is a direct operand
     # of and_/or_, so the constant cases are handled here.
     if isinstance(inherits, False_):
-        # A bare EXISTS, which PostgreSQL plans as a semi-join.
-        # (EXISTS rather than IN: it is much faster in SQLite.)
         if tagged is None:
             return false()
-        return tagged.where(orm.NodeAccessTagAssociation.node_id == node.id).exists()
+        if dialect_name == "sqlite":
+            # EXISTS is much faster than IN in SQLite.
+            return tagged.where(
+                orm.NodeAccessTagAssociation.node_id == node.id
+            ).exists()
+        # In PostgreSQL, a bare EXISTS (or IN) becomes a hash semi-join that
+        # reads every child of the container, even for one page. DISTINCT
+        # makes it start from the matching tag rows instead, as the UNION
+        # below does.
+        return node.id.in_(tagged.distinct())
     # List the passing children outright, those with a query tag and the
     # untagged ones, and test membership. PostgreSQL plans this as one
     # semi-join over two index scans that read only rows that pass. An OR of
