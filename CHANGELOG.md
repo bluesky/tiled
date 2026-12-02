@@ -3,6 +3,15 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Locust acceptance test `locust/array_reading.py`: random regions of a 3D test
+  array at doubling sizes plus whole planes, written by the test itself, with a
+  failure-ratio threshold (shared in `locust/common.py`) that sets the exit code
+  for nightly and pre-release CI.
+
 ## v0.2.23 (2026-11-25)
 
 ### Security
