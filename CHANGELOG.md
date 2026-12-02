@@ -3,6 +3,14 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- A new catalog database migration (`8f2400f6ac20`) adds a PostgreSQL index
+  on `nodes (parent, key)` that serves `KeyLike` searches for the start of a
+  key (`before=False`), such as a partial Bluesky run UID.
+
 ## v0.2.23 (2026-11-25)
 
 ### Security
