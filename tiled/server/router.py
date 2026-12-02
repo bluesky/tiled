@@ -904,8 +904,10 @@ def get_router(
         if structure_family == StructureFamily.array:
             # The size is known from the structure; check it before reading.
             structure = entry.structure()
+            # Some adapters give the shape as whole-number floats; slicing needs ints.
+            declared_shape = tuple(int(dim) for dim in structure.shape)
             try:
-                shape = slice.shape_after_slice(structure.shape)
+                shape = slice.shape_after_slice(declared_shape)
             except IndexError:
                 raise HTTPException(
                     status_code=HTTP_400_BAD_REQUEST,

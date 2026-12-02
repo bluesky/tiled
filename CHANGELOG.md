@@ -3,6 +3,15 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Reading a slice of an array (`/array/full` with `slice`) failed with HTTP 500
+  when the adapter gave the array's shape as floats, as the databroker
+  MongoDB adapter does for an Event Descriptor that records one. This began
+  with the size check added in v0.2.23.
+
 ## v0.2.23 (2026-11-25)
 
 ### Security
