@@ -997,7 +997,7 @@ class CatalogNodeAdapter:
         parameters = dict(data_source.parameters)
         if getattr(adapter_cls, "accepts_readable_directories", False):
             parameters["readable_directories"] = [
-                storage.path
+                str(storage.path)
                 for storage in self.context.readable_storage.values()
                 if isinstance(storage, FileStorage)
             ]

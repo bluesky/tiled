@@ -97,9 +97,7 @@ _LANDLOCK_ACCESS_FS_MAKE_BLOCK = 1 << 11
 _LANDLOCK_ACCESS_FS_MAKE_SYM = 1 << 12
 _LANDLOCK_ACCESS_FS_REFER = 1 << 13
 _LANDLOCK_ACCESS_FS_TRUNCATE = 1 << 14
-_LANDLOCK_READ_ACCESS = (
-    _LANDLOCK_ACCESS_FS_READ_FILE | _LANDLOCK_ACCESS_FS_READ_DIR
-)
+_LANDLOCK_READ_ACCESS = _LANDLOCK_ACCESS_FS_READ_FILE | _LANDLOCK_ACCESS_FS_READ_DIR
 _LANDLOCK_RUNTIME_ACCESS = _LANDLOCK_READ_ACCESS | _LANDLOCK_ACCESS_FS_EXECUTE
 _LANDLOCK_WRITE_ACCESS = (
     _LANDLOCK_ACCESS_FS_WRITE_FILE
@@ -180,7 +178,9 @@ def _validate_ticket_paths(ticket):
     readable_roots = [Path(root).resolve(strict=True) for root in ticket.allowed_roots]
     writable_roots = [Path(root).resolve(strict=True) for root in ticket.writable_roots]
     if any(not root.is_dir() for root in (*readable_roots, *writable_roots)):
-        raise WorkerError(ErrorCode.PermissionDenied, "Storage roots must be directories")
+        raise WorkerError(
+            ErrorCode.PermissionDenied, "Storage roots must be directories"
+        )
     if not readable_roots and not (ticket.is_write and writable_roots):
         raise WorkerError(
             ErrorCode.PermissionDenied,
@@ -197,9 +197,7 @@ def _validate_ticket_paths(ticket):
         readable_or_writable = readable_roots + (
             writable_roots if ticket.is_write else []
         )
-        if not any(
-            resolved.is_relative_to(root) for root in readable_or_writable
-        ):
+        if not any(resolved.is_relative_to(root) for root in readable_or_writable):
             raise WorkerError(
                 ErrorCode.PermissionDenied,
                 f"Asset {path!s} is outside readable file roots",
@@ -270,8 +268,10 @@ def _apply_filesystem_sandbox(ticket):
         if ticket.is_write:
             for root in ticket.writable_roots:
                 resolved = Path(root).resolve(strict=True)
-                roots[resolved] = roots.get(resolved, 0) | _LANDLOCK_READ_ACCESS | (
-                    _LANDLOCK_WRITE_ACCESS
+                roots[resolved] = (
+                    roots.get(resolved, 0)
+                    | _LANDLOCK_READ_ACCESS
+                    | (_LANDLOCK_WRITE_ACCESS)
                 )
         runtime_paths = {
             Path(path).resolve(strict=True)
@@ -292,8 +292,10 @@ def _apply_filesystem_sandbox(ticket):
             if path and Path(path).is_absolute() and Path(path).exists()
         }
         for path in runtime_paths:
-            runtime_access = _LANDLOCK_RUNTIME_ACCESS if path.is_dir() else (
-                _LANDLOCK_ACCESS_FS_EXECUTE | _LANDLOCK_ACCESS_FS_READ_FILE
+            runtime_access = (
+                _LANDLOCK_RUNTIME_ACCESS
+                if path.is_dir()
+                else (_LANDLOCK_ACCESS_FS_EXECUTE | _LANDLOCK_ACCESS_FS_READ_FILE)
             )
             roots[path] = roots.get(path, 0) | runtime_access
 
@@ -684,7 +686,9 @@ def _read_asset_envelope(descriptor, relative_path, allowed_roots) -> DataEnvelo
     return DataEnvelope(ok=True, body_kind=BodyKind.bytes, body=data)
 
 
-def _read_regular_file_without_following_symlinks(path: Path, allowed_root: Path) -> bytes:
+def _read_regular_file_without_following_symlinks(
+    path: Path, allowed_root: Path
+) -> bytes:
     """Open a resolved file from its storage root, rejecting symlink swaps."""
     nofollow = getattr(os, "O_NOFOLLOW", None)
     directory = getattr(os, "O_DIRECTORY", None)

@@ -97,9 +97,7 @@ class DirectElevator(Elevator):
             target_uid = username_uid
         current_uid = getattr(os, "getuid", lambda: None)()
         if target_uid is None or target_uid != current_uid:
-            raise ElevatorError(
-                "DirectElevator cannot assume a different OS identity"
-            )
+            raise ElevatorError("DirectElevator cannot assume a different OS identity")
         proc = await asyncio.create_subprocess_exec(
             self._python,
             # `-I` isolates the interpreter: with `-m`, `sys.path[0]` would

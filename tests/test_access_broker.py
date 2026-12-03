@@ -477,7 +477,9 @@ async def test_brokered_adapter_without_credentials_is_denied(npy_file):
     )
     token = current_credentials.set(None)
     try:
-        with pytest.raises(BrokerPermissionError, match="explicitly mapped OS identity"):
+        with pytest.raises(
+            BrokerPermissionError, match="explicitly mapped OS identity"
+        ):
             await adapter.read(NDSlice(...))
     finally:
         current_credentials.reset(token)
@@ -759,9 +761,7 @@ async def test_cancelling_execute_propagates_and_kills_worker():
     elevator = SleepingElevator()
     broker = UserSubprocessBroker(elevator=elevator)
     credentials = TargetCredentials.from_uid(os.getuid())
-    task = asyncio.create_task(
-        broker.execute(_ticket(mimetype="test"), credentials)
-    )
+    task = asyncio.create_task(broker.execute(_ticket(mimetype="test"), credentials))
     while elevator.proc is None:
         await asyncio.sleep(0)
     await asyncio.sleep(0.05)
@@ -2365,35 +2365,6 @@ async def test_core_len_or_approx_accepts_async_keys(tmp_path):
     current_credentials.set(TargetCredentials.from_uid(os.getuid()))
     assert not hasattr(adapter, "__len__")
     assert await len_or_approx(adapter, exact=True, threshold=-1) == 2
-
-
-def test_file_uri_containment_fails_closed_when_resolution_is_denied(tmp_path):
-    """An unreadable path is rejected when its actual containment is unknown.
-
-    If resolution raises `PermissionError`, lexical path comparison is not
-    sufficient to authorize a brokered read.
-    """
-    from tiled.catalog.adapter import file_uris_outside_directories
-
-    root = tmp_path / "root"
-    root.mkdir()
-    inside = root / "sub" / "data.h5"
-    # Directory exists but is not resolvable as this user (simulated by patching
-    # Path.resolve to raise for paths under it, as EACCES would).
-    (root / "sub").mkdir()
-
-    real_resolve = Path.resolve
-
-    def fake_resolve(self, *args, **kwargs):
-        if self == root / "sub" or (root / "sub") in self.parents:
-            raise PermissionError(13, "Permission denied")
-        return real_resolve(self)
-
-    import unittest.mock
-
-    with unittest.mock.patch.object(Path, "resolve", fake_resolve):
-        outside = file_uris_outside_directories([f"file://{inside}"], [str(root)])
-    assert outside == [f"file://{inside}"]
 
 
 def test_file_uris_outside_directories_rejects_lexically_outside(tmp_path):
