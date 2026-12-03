@@ -3,10 +3,26 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
-## Unreleased
+## v0.2.23 (2026-11-25)
+
+### Security
+
+- The WebSocket route `/stream/single` requires the `read:data` and
+  `read:metadata` scopes, like the HTTP routes that serve the same data. A
+  credential without them was accepted
+  _when the server had no access policy configured_.
+- The webhook URL check also refuses IPv6 addresses that stand for a blocked
+  IPv4 address (IPv4-mapped, IPv4-compatible, 6to4 and Teredo), and the
+  unspecified address `::`.
 
 ### Added
 
+- A migration script can declare `required_at_startup = False`, meaning that
+  the server does not need this migration in order to work. The server then
+  starts, with a warning, on a database that has not applied it yet (but is
+  at the previous revision), so that a new version of Tiled can be deployed
+  before the database is upgraded. A database two or more migrations behind
+  is refused, as before. The catalog migration in this release declares this.
 - `streaming_cache.key_prefix`, prepended to every Redis key and pub/sub
   channel the streaming cache uses. These are named by node ID alone, so
   separate Tiled deployments sharing one Redis server received each other's
@@ -16,6 +32,11 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 ### Fixed
 
+- The OAuth authorization redirect no longer requests the `offline_access`
+  scope by default. Identity providers that reject it, such as ORCID, failed
+  every login. The redirect now requests `openid`, plus `extra_scopes` for
+  `EntraAuthenticator`, which can list `offline_access` to request it again.
+  [#1658](https://github.com/bluesky/tiled/issues/1658)
 - Node keys are percent-encoded wherever they become a segment of a URL path,
   in the links the server returns and in the URLs the Python client builds.
   A key with `#`, `?`, a space or `+` addressed another node or failed: writing
@@ -42,6 +63,10 @@ Write the date in place of the "Unreleased" in the case a new version is release
   with HTTP 422, as are values that the columns' types cannot hold (previously
   HTTP 500). The first append to a CSV partition writes the header, which it
   left out, so the first row of data was read back as the header.
+- Fix opening and registering existing Arrow tables. Infer structure from IPC
+  schemas without loading row data, preserve the partition count, and support
+  `from_uris` plus the `.arrow` and Feather v2 `.feather` extensions. Feather
+  v1 and Arrow IPC streams (`.arrows`) are not supported.
 - A full write to a table in Arrow storage raised after truncating the file,
   so the table read back empty.
 - A table in SQL storage created with a `primary_key` but without
@@ -49,39 +74,21 @@ Write the date in place of the "Unreleased" in the case a new version is release
 - Reading a subset of a table's columns from SQL storage returns them in the
   requested order (previously in an arbitrary order), and an unknown column is
   refused with HTTP 400 (previously dropped without notice).
-
-## v0.2.22 (2026-11-18)
-
-### Security
-
-- The WebSocket route `/stream/single` requires the `read:data` and
-  `read:metadata` scopes, like the HTTP routes that serve the same data. A
-  credential without them was accepted when the server had no access policy.
-- The webhook URL check also refuses IPv6 addresses that stand for a blocked
-  IPv4 address (IPv4-mapped, IPv4-compatible, 6to4 and Teredo), and the
-  unspecified address `::`.
-
-### Added
-
-- `streaming_cache.key_prefix`, prepended to every Redis key and pub/sub
-  channel the streaming cache uses. These are named by node ID alone, so
-  separate Tiled deployments sharing one Redis server received each other's
-  streamed data; giving each deployment its own prefix keeps them apart. Tests
-  that use Redis each get a unique prefix, which fixes intermittent failures
-  when they ran at the same time on different pytest-xdist workers.
-
-### Changed
-
-- The `tiled_csrf` and `tiled_api_key` cookies carry the `Secure` attribute
-  when they are set over HTTPS.
-- `GET /array/full` and `GET /array/block` compare the size of the requested
-  data, known from the structure, with `response_bytesize_limit` before any
-  data is read. A slice out of range for the array responds with HTTP 400.
-- A zip archive uploaded to `PUT /awkward/full` has its member names checked
-  against the form before any member is decompressed.
-
-### Fixed
-
+- Serialize database initialization on PostgreSQL with an advisory lock, so
+  replicas starting at once against a fresh database no longer crash on
+  colliding DDL.
+- Fixed recursive deletion (`delete_contents(..., recursive=True)`) in SQLite
+  catalogs created before the closure-table migration (`e05e918092c3`), which
+  failed with `FOREIGN KEY constraint failed` because the foreign keys of
+  `nodes` and `nodes_closure` did not cascade.
+- Fixed deleting a node that a graph entity is bound to in a migrated
+  catalog: the entity is now deleted along with the node, as in a fresh
+  installation, instead of being left unbound.
+- Fixed two authentication-database downgrade migrations on PostgreSQL:
+  `d829476bc173` left a server-side cursor open on `api_keys`, so a later
+  `ALTER TABLE api_keys` in the same `tiled admin downgrade-database` run
+  failed; and `d88e91ea03f9` added `NOT NULL` columns without values, which
+  failed on any table with rows.
 - Creating a node responds with HTTP 409 only when its key exists. Every
   integrity error of the catalog database, such as a violated foreign key,
   was reported as a key collision.
@@ -110,6 +117,16 @@ Write the date in place of the "Unreleased" in the case a new version is release
   HTTP 406.
 - Exporting a container to HDF5 writes each column of a table it holds as its
   own dataset, string columns included. Every column held the whole table.
+
+### Changed
+
+- The `tiled_csrf` and `tiled_api_key` cookies carry the `Secure` attribute
+  when they are set over HTTPS.
+- `GET /array/full` and `GET /array/block` compare the size of the requested
+  data, known from the structure, with `response_bytesize_limit` before any
+  data is read. A slice out of range for the array responds with HTTP 400.
+- A zip archive uploaded to `PUT /awkward/full` has its member names checked
+  against the form before any member is decompressed.
 
 ## v0.2.22 (2026-11-18)
 
@@ -247,6 +264,19 @@ wherever it is used.
 
 ### Changed
 
+- A new catalog database migration (`bfbcd5d137d0`) brings databases
+  migrated from older versions in line with the schema that a fresh
+  installation gets: `ON DELETE CASCADE` on the foreign keys of `entities`,
+  and on SQLite also of `nodes` and `nodes_closure`; `NOT NULL` on the
+  columns of `data_source_asset_association` (PostgreSQL); and index naming.
+  Run `tiled catalog upgrade-database`. On SQLite, the migration rebuilds the
+  `nodes`, `nodes_closure` and `entities` tables, which takes time
+  proportional to their size.
+- The `properties` column of `data_sources` is `NOT NULL` with default `{}`
+  in the ORM, as it already was in migrated databases.
+- A new authentication database migration (`967cde08e8a1`) makes
+  `time_created` `NOT NULL` in `principals` and `roles` on PostgreSQL, as it
+  is in the ORM and in the other tables. Run `tiled admin upgrade-database`.
 - The test suite runs without warnings: async fixtures declare their event loop
   scope, test JWTs are signed with keys of the length RFC 7518 recommends, and
   expected warnings are asserted or filtered where they are raised. The flaky
@@ -311,9 +341,6 @@ wherever it is used.
 
 ### Fixed
 
-- Composing a slice with a negative step with a second slice gave an empty
-  result when the composed stop lay before the first element: the stop was a
-  negative number, which Python counts from the end. Such a stop is now open.
 - Search requests (`/search`, `/search-deep`, `/distinct`) whose filter
   parameters for one query type were given different numbers of times, for
   example a query given twice with one of its parameters given only once, now
