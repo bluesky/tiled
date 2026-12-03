@@ -99,7 +99,7 @@ async def get_entry(
                 # lookup is a worker call), so accept either.
                 try:
                     entry = await ensure_awaitable(entry.__getitem__, segment)
-                except (KeyError, TypeError):
+                except (AttributeError, KeyError, TypeError):
                     raise NoEntry(path_parts)
 
             # filter and keep only what we are allowed to see from here
