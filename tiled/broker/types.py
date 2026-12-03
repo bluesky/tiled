@@ -1,9 +1,9 @@
-"""Wire types exchanged between the server and the elevated worker.
+"""The ticket and envelope types a broker exchanges with its executor.
 
-Everything here must be JSON-serializable (plus a raw binary body), because it
-crosses a process boundary between different privilege levels. In particular we
-never use ``pickle``: the ticket is untrusted input to the worker, and a pickle
-would make that input executable.
+Everything here must be JSON-serializable (plus a raw binary body), because an
+implementation may carry it across a process boundary. In particular we never
+use ``pickle``: a ticket is untrusted input to whatever executes it, and a
+pickle would make that input executable.
 
 Framing
 -------
@@ -27,7 +27,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..ndslice import NDBlock, NDSlice
-from ..structures.core import StructureFamily
 
 
 class Op(enum.StrEnum):
@@ -36,11 +35,20 @@ class Op(enum.StrEnum):
     read = "read"
     read_block = "read_block"
     read_partition = "read_partition"
-    # Write operations. They run storage-touching code as the target uid, so
-    # POSIX permissions gate *writing* just as they gate reading.
+    # A single named item (`adapter.get(key)`): column values for tables and
+    # sparse arrays, a child *descriptor* for containers.
+    get = "get"
+    # A container's child names (`adapter.keys()`).
+    keys = "keys"
+    # Raw bytes of one asset (`adapter.asset_by_id(id)`), optionally a file
+    # inside a directory asset addressed by ``relative_path``.
+    read_asset = "read_asset"
+    # Write operations. They go to the broker exactly as reads do, so whatever
+    # gate the implementation applies to reading applies to writing too.
     write = "write"
     write_block = "write_block"
     write_partition = "write_partition"
+    append_partition = "append_partition"
     patch = "patch"
 
 
@@ -50,6 +58,7 @@ _WRITE_OPS = frozenset(
         Op.write,
         Op.write_block,
         Op.write_partition,
+        Op.append_partition,
         Op.patch,
     }
 )
@@ -62,6 +71,7 @@ class BodyKind(enum.StrEnum):
     arrow = "arrow"  # Arrow IPC file bytes
     ragged = "ragged"  # Arrow IPC file bytes; the header carries a RaggedStructure
     json = "json"  # no body; the value is in the header
+    bytes = "bytes"  # opaque raw bytes (e.g. a downloadable asset)
     none = "none"  # no body, no value (e.g. container structure())
 
 
@@ -88,7 +98,10 @@ def _encode_slice_arg(arg: Any) -> Any:
             "stop": arg.stop,
             "step": arg.step,
         }
-    if isinstance(arg, (int, str)):
+    if arg is None or isinstance(arg, (bool, int, str)):
+        # ``None`` is a real argument value (e.g. a container child lookup with
+        # ``fields=None``), not an error: pass it through as JSON null. Booleans
+        # (an asset's ``is_directory``) likewise.
         return arg
     raise TypeError(f"Cannot encode read argument {arg!r}")
 
@@ -121,21 +134,34 @@ class Ticket:
     """A self-contained description of one operation to perform in a worker.
 
     It describes reads *and* writes: the worker builds an adapter purely from
-    ``mimetype`` + ``parameters`` + ``assets`` (it never imports a callable
-    named in the ticket), and the envelope it returns is self-describing.
+    the serialized data source, and the envelope it returns is self-describing.
     Write payloads are carried in ``body`` (see :class:`BodyKind`).
+
+    ``adapter`` names the adapter class to build, as ``module:QualName``. The
+    server resolves it from *its* registry -- which includes any custom adapters
+    it was configured with -- and the worker imports the same class, so both
+    sides agree for built-in and custom formats alike. ``adapter_parameters``
+    are the exact ``from_catalog`` keyword arguments the server would have used,
+    so the worker's construction is byte-identical. ``None``/empty falls back to
+    the worker's default mimetype map, for callers that do not supply them.
+
+    ``data_source`` is ``tiled.structures.data_source.DataSource`` in its JSON
+    form -- the same shape :meth:`DataSource.from_json` consumes. Carrying it
+    whole (rather than re-deriving ``mimetype``/``structure``/assets) lets the
+    worker reuse Tiled's own ``from_json`` and
+    :func:`~tiled.adapters.utils.init_adapter_from_catalog`.
     """
 
-    mimetype: str
-    structure_family: StructureFamily
-    structure: dict[str, Any] | None = None
-    parameters: dict[str, Any] = field(default_factory=dict)
-    properties: dict[str, Any] = field(default_factory=dict)
-    assets: list[str] = field(default_factory=list)
-    #: Per-asset catalog `parameter` name (e.g. "data_uri" or "data_uris"),
-    #: positionally aligned with ``assets``. Lets the worker rebuild a
-    #: ``DataSource`` whose adapters see the right keyword.
-    asset_parameters: list[str] = field(default_factory=list)
+    #: `tiled.structures.data_source.DataSource` as JSON.
+    data_source: dict[str, Any]
+    #: Adapter class to build, as ``module:QualName`` (see the class docstring).
+    adapter: str | None = None
+    #: Exact ``from_catalog`` keyword arguments for ``adapter``.
+    adapter_parameters: dict[str, Any] = field(default_factory=dict)
+    #: Configured readable file roots for adapter and asset access.
+    allowed_roots: tuple[str, ...] = ()
+    #: Configured writable file roots; the worker grants mutation rights only here.
+    writable_roots: tuple[str, ...] = ()
     #: Node metadata/specs, so the worker can build the adapter without the DB.
     metadata: dict[str, Any] | None = None
     specs: list[dict[str, Any]] = field(default_factory=list)
@@ -162,17 +188,15 @@ class Ticket:
         "Materialize ``specs`` as :class:`~tiled.structures.core.Spec` objects."
         from ..structures.core import Spec
 
-        return [Spec(**spec) for spec in self.specs]
+        return [Spec.from_json(spec) for spec in self.specs]
 
     def to_json(self) -> dict[str, Any]:
         return {
-            "mimetype": self.mimetype,
-            "structure_family": str(self.structure_family),
-            "structure": self.structure,
-            "parameters": self.parameters,
-            "properties": self.properties,
-            "assets": self.assets,
-            "asset_parameters": self.asset_parameters,
+            "data_source": self.data_source,
+            "adapter": self.adapter,
+            "adapter_parameters": self.adapter_parameters,
+            "allowed_roots": list(self.allowed_roots),
+            "writable_roots": list(self.writable_roots),
             "metadata": self.metadata,
             "specs": self.specs,
             "op": str(self.op),
@@ -185,13 +209,11 @@ class Ticket:
     @classmethod
     def from_json(cls, payload: dict[str, Any], body: bytes = b"") -> Ticket:
         return cls(
-            mimetype=payload["mimetype"],
-            structure_family=StructureFamily(payload["structure_family"]),
-            structure=payload.get("structure"),
-            parameters=payload.get("parameters") or {},
-            properties=payload.get("properties") or {},
-            assets=list(payload.get("assets") or []),
-            asset_parameters=list(payload.get("asset_parameters") or []),
+            data_source=payload["data_source"],
+            adapter=payload.get("adapter"),
+            adapter_parameters=payload.get("adapter_parameters") or {},
+            allowed_roots=tuple(payload.get("allowed_roots") or ()),
+            writable_roots=tuple(payload.get("writable_roots") or ()),
             metadata=payload.get("metadata"),
             specs=list(payload.get("specs") or []),
             op=Op(payload.get("op", "read")),

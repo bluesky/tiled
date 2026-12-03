@@ -2955,6 +2955,24 @@ def get_router(
                 status_code=HTTP_400_BAD_REQUEST,
                 detail="Only download assets stored as file:// is currently supported.",
             )
+        # When the node is brokered, read the bytes in the worker as the
+        # requesting identity; the server cannot open an fsec-only file itself.
+        brokered_bytes = (
+            await entry.asset_bytes(asset, relative_path)
+            if hasattr(entry, "asset_bytes")
+            else None
+        )
+        if brokered_bytes is not None:
+            filename = (
+                relative_path.name
+                if relative_path is not None
+                else path_from_uri(asset.data_uri).name or "download"
+            )
+            return Response(
+                content=brokered_bytes,
+                media_type="application/octet-stream",
+                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            )
         path = path_from_uri(asset.data_uri)
         if relative_path is not None:
             # The relative path comes from the request. Serve only files inside

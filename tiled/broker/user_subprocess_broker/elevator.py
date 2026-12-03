@@ -3,8 +3,8 @@
 Every elevator runs the *same* worker program (``tiled.broker.user_subprocess_broker.worker``) with the
 same stdin/stdout protocol; they differ only in how the child is started:
 
-- :class:`DirectElevator` runs the worker as the current user (used for the
-  in-process identity fallback and for tests, no privilege change).
+- :class:`DirectElevator` runs the worker as the current user, and only accepts
+  credentials that resolve to that same user (for tests and no privilege change).
 - :class:`SudoElevator` runs ``sudo -n -u <user> -- <worker>`` so the child has
   the target uid. It requires a pre-configured sudoers rule that allows the
   server user to run exactly that worker path as the target user without a
@@ -18,7 +18,7 @@ import os
 import sys
 from abc import ABC, abstractmethod
 
-from ..policy import TargetCredentials
+from .policy import TargetCredentials
 
 #: Upper bound on any single worker invocation.
 DEFAULT_TIMEOUT_S = 30.0
@@ -80,8 +80,32 @@ class DirectElevator(Elevator):
         self._module = module
 
     async def run(self, payload, credentials, *, timeout_s=DEFAULT_TIMEOUT_S):
+        if credentials is None:
+            raise ElevatorError("DirectElevator requires an explicit target identity")
+        target_uid = credentials.uid
+        if credentials.username:
+            try:
+                import pwd
+
+                username_uid = pwd.getpwnam(credentials.username).pw_uid
+            except (ImportError, KeyError) as exc:
+                raise ElevatorError(
+                    f"Cannot resolve target user {credentials.username!r}"
+                ) from exc
+            if target_uid is not None and target_uid != username_uid:
+                raise ElevatorError("Target username and uid do not match")
+            target_uid = username_uid
+        current_uid = getattr(os, "getuid", lambda: None)()
+        if target_uid is None or target_uid != current_uid:
+            raise ElevatorError(
+                "DirectElevator cannot assume a different OS identity"
+            )
         proc = await asyncio.create_subprocess_exec(
             self._python,
+            # `-I` isolates the interpreter: with `-m`, `sys.path[0]` would
+            # otherwise be the (caller-chosen) working directory, letting a
+            # planted `tiled` package shadow the real one.
+            "-I",
             "-m",
             self._module,
             stdin=asyncio.subprocess.PIPE,
@@ -101,33 +125,57 @@ class SudoElevator(Elevator):
         console script). Used as the sole command when ``command`` is not given.
     command : list[str] | None
         The exact argv sudo should run, after ``sudo -n -u <user> --``. Defaults
-        to ``[worker]``. Set it to ``[python, worker]`` if the sudoers rule names
-        an interpreter plus the script (sudo matches argv exactly).
+        to ``[worker]``. Set it to ``[python, "-I", "-m", module]`` when the
+        sudoers rule names an interpreter plus a module (sudo matches argv
+        exactly).
     sudo : str
         Path to the ``sudo`` binary.
+
+    Notes
+    -----
+    The command is fixed at construction time and is never derived from the
+    request, so a client cannot choose what runs as the target user. The
+    sudoers rule should name this exact argv (interpreter and flags included);
+    naming only the interpreter would let the server user run *any* code as the
+    target.
     """
 
     def __init__(
         self,
         *,
-        worker: str,
+        worker: str | None = None,
         command: list[str] | None = None,
         sudo: str = "/usr/bin/sudo",
     ) -> None:
-        self._command = list(command) if command else [worker]
-        for part in self._command:
-            if not os.path.isabs(part):
-                raise ValueError(
-                    f"sudo command entries must be absolute paths, got {part!r}"
-                )
+        if command is not None:
+            self._command = list(command)
+        elif worker is not None:
+            self._command = [worker]
+        else:
+            raise ValueError("SudoElevator needs either 'worker' or 'command'")
+        if not self._command:
+            raise ValueError("sudo command must not be empty")
+        # The executable must be absolute; flags (like "-I") and the module name
+        # that follow it need not be. A relative *executable* would be resolved
+        # against sudo's cwd, which is not ours to trust.
+        if not os.path.isabs(self._command[0]):
+            raise ValueError(
+                "sudo command executable must be an absolute path, got "
+                f"{self._command[0]!r}"
+            )
         self._sudo = sudo
 
     async def run(self, payload, credentials, *, timeout_s=DEFAULT_TIMEOUT_S):
         if credentials.username:
             target_args = ["-u", credentials.username]
-        else:
+        elif credentials.uid is not None:
             # sudo accepts '#<uid>' to refer to a numeric uid.
             target_args = [f"-u#{credentials.uid}"]
+        else:
+            raise ElevatorError(
+                "credentials carry neither a username nor a uid; "
+                "cannot choose a target user"
+            )
         proc = await asyncio.create_subprocess_exec(
             self._sudo,
             "-n",  # non-interactive: fail instead of prompting

@@ -11,7 +11,7 @@ import io
 from typing import Any
 
 from ...adapters.utils import IncompatibleShapeError
-from .._brokers import BrokerError
+from .._brokers import BrokerError, BrokerNotFoundError, BrokerPermissionError
 from ..types import BodyKind, DataEnvelope, ErrorCode
 
 
@@ -28,10 +28,12 @@ def decode_value(kind: BodyKind, meta: dict[str, Any], body: bytes) -> Any:
         return None
     if kind == BodyKind.json:
         return meta.get("value")
+    if kind == BodyKind.bytes:
+        return body
     if kind == BodyKind.ndarray:
         import numpy
 
-        dtype = numpy.dtype(meta["dtype"])
+        dtype = _numpy_dtype_from_metadata(numpy, meta["dtype"])
         shape = tuple(meta["shape"])
         return numpy.frombuffer(body, dtype=dtype).reshape(shape)
     if kind == BodyKind.arrow:
@@ -66,9 +68,9 @@ def raise_for_error(envelope: DataEnvelope) -> None:
     code = envelope.error_code
     message = envelope.error_message or str(code)
     if code == ErrorCode.PermissionDenied:
-        raise PermissionError(message)
+        raise BrokerPermissionError(message)
     if code == ErrorCode.NotFound:
-        raise FileNotFoundError(message)
+        raise BrokerNotFoundError(message)
     if code == ErrorCode.IndexOutOfBounds:
         raise IndexError(message)
     if code == ErrorCode.ShapeMismatch:
@@ -88,6 +90,8 @@ def encode_value(value) -> tuple[BodyKind, dict[str, Any], bytes]:
     import pandas
     import pyarrow
 
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return BodyKind.bytes, {}, bytes(value)
     if _is_ragged(value):
         import dataclasses
 
@@ -110,7 +114,10 @@ def encode_value(value) -> tuple[BodyKind, dict[str, Any], bytes]:
         body = numpy.ascontiguousarray(arr).tobytes()
         return (
             BodyKind.ndarray,
-            {"dtype": arr.dtype.str, "shape": list(arr.shape)},
+            {
+                "dtype": arr.dtype.descr if arr.dtype.fields else arr.dtype.str,
+                "shape": list(arr.shape),
+            },
             body,
         )
     if isinstance(value, pandas.DataFrame):
@@ -132,6 +139,22 @@ def _arrow_ipc_bytes(table) -> bytes:
     with pyarrow.ipc.new_file(sink, table.schema) as writer:
         writer.write_table(table)
     return sink.getvalue()
+
+
+def _numpy_dtype_from_metadata(numpy, value):
+    """Restore JSON-list dtype descriptors emitted by ``dtype.descr``."""
+    if not isinstance(value, list):
+        return numpy.dtype(value)
+    fields = []
+    for field in value:
+        name, field_type, *shape = field
+        if isinstance(name, list):
+            name = tuple(name)
+        if isinstance(field_type, list):
+            field_type = _numpy_dtype_from_metadata(numpy, field_type)
+        shape = [tuple(item) if isinstance(item, list) else item for item in shape]
+        fields.append((name, field_type, *shape))
+    return numpy.dtype(fields)
 
 
 def _is_ragged(value) -> bool:

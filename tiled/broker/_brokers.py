@@ -17,12 +17,23 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import Any
 
-from .policy import TargetCredentials
 from .types import Ticket
 
 
 class BrokerError(RuntimeError):
     "A broker reported an error that has no more specific mapping."
+
+
+class BrokerUnsupportedError(BrokerError):
+    "A configured broker cannot securely perform the requested operation."
+
+
+class BrokerPermissionError(PermissionError):
+    "A brokered operation has no authorized identity or access to its data."
+
+
+class BrokerNotFoundError(FileNotFoundError):
+    "A brokered operation could not find the requested file or asset."
 
 
 class AbstractBroker(ABC):
@@ -37,13 +48,15 @@ class AbstractBroker(ABC):
     async def execute(
         self,
         ticket: Ticket,
-        credentials: TargetCredentials | None = None,
+        credentials: Any = None,
         payload: Any = None,
     ) -> Any:
         """Perform the operation described by ``ticket`` and return its value.
 
-        ``credentials`` names the identity the operation should run as;
-        ``None`` means the implementation's default.
+        ``credentials`` names the identity the operation should run as, and is
+        opaque to this interface: an implementation defines its own concrete
+        type (the subprocess broker uses a uid) or ignores it entirely. ``None``
+        means the implementation's default.
 
         ``payload`` is the in-memory value for write operations (a numpy
         array, DataFrame, ragged array, ...) and ``None`` for reads. The

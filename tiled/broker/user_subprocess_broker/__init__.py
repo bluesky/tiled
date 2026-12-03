@@ -7,18 +7,21 @@ has usually been elevated (via ``sudo``) to the target uid, and the result is
 returned across the process boundary. POSIX file permissions on the elevated
 process gate the operation.
 
-Everything this implementation requires -- the worker program and the
-elevation backends -- lives in this subpackage.
+Everything this implementation requires -- the worker program, the elevation
+backends, and the uid policy -- lives in this subpackage.
 """
 
 from .broker import UserSubprocessBroker, resolve_broker
 from .elevator import DirectElevator, Elevator, ElevatorError, SudoElevator
+from .policy import TargetCredentials, credentials_from_session_scope
 
 __all__ = [
     "DirectElevator",
     "Elevator",
     "ElevatorError",
     "SudoElevator",
+    "TargetCredentials",
+    "credentials_from_session_scope",
     "UserSubprocessBroker",
     "resolve_broker",
 ]

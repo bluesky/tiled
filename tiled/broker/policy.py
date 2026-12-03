@@ -1,84 +1,42 @@
-"""Choosing which uid a brokered operation should run as.
+"""Per-request context passed to a broker.
 
-The :class:`~tiled.broker.adapter.BrokeredAdapter` reads the current credentials
-from a ContextVar to stamp each ticket. The server does not currently populate
-that ContextVar from the authenticated principal; request wiring is a follow-up.
+The interface deliberately does not say what credentials *are*. A broker may
+need no credentials at all (in-process), an OS identity (the subprocess broker,
+which uses a uid), or something else entirely. This module therefore holds only
+the mechanism -- a ``ContextVar`` carrying an opaque value.
 
-When credentials are absent, the broker implementation uses its default
-identity (the current OS user for the subprocess broker).
+:class:`~tiled.broker.adapter.BrokeredAdapter` stamps each ticket with whatever
+the ContextVar currently holds. The server populates it from authenticated
+session state for the lifetime of the request.
 """
 
 from __future__ import annotations
 
-import dataclasses
-import os
 from contextvars import ContextVar
 from typing import Any
 
-
-@dataclasses.dataclass(frozen=True)
-class TargetCredentials:
-    """The identity a brokered operation should run as.
-
-    ``uid`` is the numeric user id. When a deployment prefers usernames (e.g.
-    for ``sudo -u``), ``username`` is set; otherwise it is resolved from the
-    uid by the elevator.
-    """
-
-    uid: int
-    username: str | None = None
-
-    @classmethod
-    def from_uid(cls, uid: int) -> TargetCredentials:
-        return cls(uid=int(uid))
-
-
 #: The credentials the current request's brokered operations should run as.
-current_target_credentials: ContextVar[TargetCredentials | None] = ContextVar(
-    "tiled_current_target_credentials", default=None
+#:
+#: Typed as ``Any`` deliberately: the value's shape is the configured
+#: implementation's business, not the interface's. The subprocess broker stores
+#: :class:`~tiled.broker.user_subprocess_broker.TargetCredentials` here.
+current_credentials: ContextVar[Any] = ContextVar(
+    "tiled_broker_current_credentials", default=None
 )
 
 
-def _as_uid(value: Any) -> int | None:
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value
-    if isinstance(value, str) and value.isdigit():
-        return int(value)
-    return None
+class BrokerRequestContextMiddleware:
+    """Keep broker credentials isolated to one complete ASGI request."""
 
+    def __init__(self, app):
+        self.app = app
 
-def _uid_from_principal(principal: Any) -> int | None:
-    """Extract a numeric uid from a principal, tolerating its absence.
-
-    A uid may appear as ``principal.uid`` or ``principal.user_uid``, or in a
-    mapping with either key. Anything unrecognized is treated as "no uid".
-    """
-    if principal is None:
-        return None
-    for attribute in ("uid", "user_uid"):
-        uid = _as_uid(getattr(principal, attribute, None))
-        if uid is not None:
-            return uid
-    # Mapping-style principals (e.g. raw claims dicts).
-    if isinstance(principal, dict):
-        for key in ("uid", "user_uid"):
-            uid = _as_uid(principal.get(key))
-            if uid is not None:
-                return uid
-    return None
-
-
-def resolve_target_credentials(principal: Any) -> TargetCredentials | None:
-    """Decide which uid the current request's brokered operations should run as.
-
-    Returns ``None`` unless ``TILED_ACCESS_BROKER=1`` and a numeric uid is
-    present on the principal. The server does not currently call this helper
-    when handling requests.
-    """
-    if os.getenv("TILED_ACCESS_BROKER", "0") != "1":
-        # Explicit opt-in for resolving credentials from a principal.
-        return None
-    uid = _uid_from_principal(principal)
-    if uid is None:
-        return None
-    return TargetCredentials.from_uid(uid)
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in {"http", "websocket"}:
+            await self.app(scope, receive, send)
+            return
+        token = current_credentials.set(None)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            current_credentials.reset(token)

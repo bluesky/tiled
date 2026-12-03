@@ -192,6 +192,11 @@ def file_uris_outside_directories(data_uris, directories):
                 resolved = resolved_parents[path.parent] / path.name
                 if resolved.is_symlink():
                     resolved = resolved.resolve()
+        except PermissionError:
+            # A lexical match cannot establish containment through symlinks or
+            # ``..``. If the server cannot resolve the path, it must fail closed.
+            outside.append(data_uri)
+            continue
         except (OSError, RuntimeError, ValueError):
             # For example a loop of symbolic links, or a null byte.
             outside.append(data_uri)
@@ -653,6 +658,41 @@ class CatalogNodeAdapter:
         await self._require_readable([asset.data_uri])
         return Asset.from_orm(asset)
 
+    def _readable_file_storage_roots(self):
+        return [
+            str(storage.path)
+            for storage in getattr(self.context, "readable_storage", {}).values()
+            if isinstance(storage, FileStorage)
+        ]
+
+    def _writable_file_storage_roots(self):
+        return [
+            str(storage.path)
+            for storage in getattr(self.context, "writable_storage", {}).values()
+            if isinstance(storage, FileStorage)
+        ]
+
+    async def asset_bytes(self, asset, relative_path=None):
+        """The asset's bytes, read through the broker when one is configured.
+
+        Returns ``None`` when the node is not brokered, so the caller falls back
+        to serving the file in-process (the previous behavior).
+        """
+        if self.context.broker is None:
+            return None
+        data_source = await self.data_sources(include_assets=True)
+        from ..broker.adapter import wrap_if_brokered
+
+        (data_source,) = data_source
+        brokered = wrap_if_brokered(
+            self.context.broker,
+            data_source,
+            allowed_roots=self._readable_file_storage_roots(),
+        )
+        if brokered is None:
+            return None
+        return await brokered.read_asset(asset, relative_path)
+
     def structure(self):
         data_sources = self.node.data_sources or []
         if data_sources:
@@ -748,7 +788,6 @@ class CatalogNodeAdapter:
         This only counts up to `threshold`+1 nodes, so is fast even for large
         containers. If result is <= `threshold`, it is exact.
         """
-
         limited = self._scope_statement(select(literal(1)).select_from(orm.Node)).limit(
             threshold + 1
         )
@@ -795,7 +834,9 @@ class CatalogNodeAdapter:
                 if catalog_adapter.node.data_sources:
                     adapter = await catalog_adapter.get_adapter()
                     for segment in segments[i:]:
-                        adapter = await anyio.to_thread.run_sync(adapter.get, segment)
+                        # `ensure_awaitable` so a brokered container (whose
+                        # `get` is async) and a concrete one (sync) both work.
+                        adapter = await ensure_awaitable(adapter.get, segment)
                         if adapter is None:
                             raise NoEntry(segments)
                     return adapter
@@ -977,12 +1018,19 @@ class CatalogNodeAdapter:
         # Tree-adapter-agnostic seam: hand the decision to the broker package.
         from ..broker.adapter import wrap_if_brokered
 
+        # The broker package owns its worker-side adapter reference format. Keep
+        # the resolved class and the parameters used by the in-process path here.
+        adapter_parameters = self._adapter_parameters(adapter_cls, data_source)
         brokered = wrap_if_brokered(
             self.context.broker,
             data_source,
             metadata=self.node.metadata_,
-            specs=self.node.specs or [],
+            specs=self.specs,
             has_standing_queries=bool(self.queries),
+            adapter_cls=adapter_cls,
+            adapter_parameters=adapter_parameters,
+            allowed_roots=self._readable_file_storage_roots(),
+            writable_roots=self._writable_file_storage_roots(),
         )
         if brokered is not None:
             return brokered
@@ -991,7 +1039,7 @@ class CatalogNodeAdapter:
                 adapter_cls.from_catalog,
                 data_source,
                 self.node,
-                **self._adapter_parameters(adapter_cls, data_source),
+                **adapter_parameters,
             ),
         )
         for query in self.queries:
@@ -2279,7 +2327,7 @@ class CatalogContainerAdapter(CatalogNodeAdapter):
 
         # Case 1: Node has external data sources -- delegate to the associated adapter
         if self.node.data_sources:
-            keys = (await self.get_adapter()).keys()
+            keys = await ensure_awaitable((await self.get_adapter()).keys)
             if self.default_sorting_direction == -1:
                 keys = reversed(keys)
             start = (cursor + 1) if cursor is not None else 0
@@ -2315,7 +2363,7 @@ class CatalogContainerAdapter(CatalogNodeAdapter):
         The server uses `keys_page()` internally for cursor-based pagination.
         """
         if self.node.data_sources:
-            keys = (await self.get_adapter()).keys()
+            keys = await ensure_awaitable((await self.get_adapter()).keys)
             if self.default_sorting_direction == -1:
                 keys = reversed(keys)
             keys, _ = slice_by_offset(keys, offset=offset, limit=limit)
@@ -2364,7 +2412,7 @@ class CatalogContainerAdapter(CatalogNodeAdapter):
 
         # Case 1: Node has external data sources -- delegate to the associated adapter
         if self.node.data_sources:
-            items = (await self.get_adapter()).items()
+            items = await ensure_awaitable((await self.get_adapter()).items)
             if self.default_sorting_direction == -1:
                 items = reversed(items)
             start = (cursor + 1) if cursor is not None else 0
@@ -2410,7 +2458,7 @@ class CatalogContainerAdapter(CatalogNodeAdapter):
         The server uses `items_page()` internally for cursor-based pagination.
         """
         if self.node.data_sources:
-            items = (await self.get_adapter()).items()
+            items = await ensure_awaitable((await self.get_adapter()).items)
             if self.default_sorting_direction == -1:
                 items = reversed(items)
             items, _ = slice_by_offset(items, offset=offset, limit=limit)
@@ -2789,7 +2837,10 @@ class CatalogTableAdapter(CatalogNodeAdapter):
         )
 
     async def get(self, *args, **kwargs):
-        return (await self.get_adapter()).get(*args, **kwargs)
+        # `ensure_awaitable` because a brokered adapter's `get` is async while the
+        # concrete table adapters' is sync; the router serves columns via
+        # `read(fields=...)`, so this path must work for both kinds.
+        return await ensure_awaitable((await self.get_adapter()).get, *args, **kwargs)
 
     async def read(self, *args, **kwargs):
         return await ensure_awaitable((await self.get_adapter()).read, *args, **kwargs)
