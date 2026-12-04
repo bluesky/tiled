@@ -464,3 +464,25 @@ def test_file_ahead_of_structure_serves_trimmed():
         result = client["streaming"].read()
     assert result.shape == (2, 2, 4)
     numpy.testing.assert_array_equal(result, data[:2])
+
+
+@pytest.mark.parametrize(
+    "route, params",
+    [
+        ("/api/v1/array/full/run/det", {}),
+        ("/api/v1/container/full/run", {"format": "application/x-hdf5"}),
+        ("/api/v1/node/full/run", {"format": "application/x-hdf5"}),
+    ],
+)
+def test_whole_node_export_ahead_of_data_returns_503(route, params):
+    # The array inside advertises more rows than are written, as during a
+    # streaming append. Every route that reads it, including whole-node
+    # exports, should answer with a retryable 503 and a Retry-After header.
+    written = numpy.zeros((5, 4))
+    advertised = ArrayStructure.from_array(numpy.zeros((10, 4)))
+    tree = MapAdapter({"run": MapAdapter({"det": ArrayAdapter(written, advertised)})})
+    app = build_app(tree)
+    with Context.from_app(app) as context:
+        response = context.http_client.get(route, params=params)
+    assert response.status_code == HTTP_503_SERVICE_UNAVAILABLE
+    assert "Retry-After" in response.headers

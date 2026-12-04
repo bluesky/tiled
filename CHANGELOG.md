@@ -3,6 +3,15 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Exporting a container or node whose arrays are not yet fully written (for
+  example during a streaming append) returns `503 Service Unavailable` with a
+  `Retry-After` header, as reading such an array directly already did, instead
+  of `500 Internal Server Error`.
+
 ## v0.2.23 (2026-11-25)
 
 ### Security
