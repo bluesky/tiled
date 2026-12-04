@@ -3,6 +3,15 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Compiling access tags failed once the tag definitions were large enough
+  (about 16,000 tags on PostgreSQL) that a single statement exceeded the
+  database's bind-parameter limit. The compiler now writes in batches,
+  still in one transaction. Compiling an empty tag set no longer fails.
+
 ## v0.2.23 (2026-11-25)
 
 ### Security
