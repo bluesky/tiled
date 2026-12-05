@@ -1,3 +1,4 @@
+import sqlite3
 import warnings
 from pathlib import Path
 from sys import intern
@@ -181,23 +182,48 @@ ASSIGNMENT_TABLES = [
 # 746 spells "tag" in digits.
 ACCESS_TAGS_COMPILER_LOCK_KEY = 746
 
-# Upper bound on the bind parameters in any one statement the compiler issues.
-# Databases cap parameters per statement: asyncpg (PostgreSQL) at 32767,
-# SQLite at 32766 (999 before 3.32). A statement built from the whole compiled
-# state -- a multi-row VALUES, an IN list -- grows with the number of tags
-# and fails past that cap (e.g. ~16k tags, at two parameters per upserted
-# tag), so such statements are issued in batches kept under this bound. All
-# batches run in the one compile transaction, so the update stays atomic.
-_MAX_BIND_PARAMS_PER_STATEMENT = 900
+# Databases cap the bind parameters in one statement. A statement built from
+# the whole compiled state -- a multi-row VALUES, an IN list -- grows with the
+# number of tags and fails past that cap (e.g. ~16k tags on PostgreSQL, at two
+# parameters per upserted tag), so such statements are issued in batches kept
+# under it. All batches run in the one compile transaction, so the update
+# stays atomic.
+#
+# Parameters a statement binds besides its batched items, such as the
+# is_public=False of the retained-tag update, must fit in this headroom.
+_FIXED_PARAMS_HEADROOM = 16
 
 
-def _batches(items, params_per_item):
+def _max_bind_params(dialect_name, sqlite_version_info=sqlite3.sqlite_version_info):
+    """
+    Return the most bind parameters one statement may carry on this backend.
+
+    asyncpg (PostgreSQL) allows 32767. SQLite's default is 32766 since 3.32
+    and 999 before (e.g. 3.26 on RHEL 8); a build may raise it (conda-forge
+    uses 250000) but rarely lowers it, so the version default is a safe floor.
+    aiosqlite runs on the standard library's sqlite3, so its version is the
+    one in use. As in _upsert, the catalog is either PostgreSQL or SQLite.
+    """
+    if dialect_name == "postgresql":
+        return 32767
+    if sqlite_version_info >= (3, 32, 0):
+        return 32766
+    return 999
+
+
+def _batches(items, params_per_item, max_params):
     """
     Split items into lists small enough that a statement binding
-    params_per_item parameters per item stays under the per-statement cap.
+    params_per_item parameters per item, plus up to _FIXED_PARAMS_HEADROOM
+    fixed parameters, stays within max_params.
     """
+    budget = max_params - _FIXED_PARAMS_HEADROOM
+    if not 1 <= params_per_item <= budget:
+        raise ValueError(
+            f"params_per_item must be between 1 and {budget}, got {params_per_item}"
+        )
     items = list(items)
-    size = max(1, _MAX_BIND_PARAMS_PER_STATEMENT // params_per_item)
+    size = budget // params_per_item
     for start in range(0, len(items), size):
         yield items[start : start + size]
 
@@ -237,6 +263,7 @@ async def update_access_tags_tables(engine, tags, owners, public_tags):
     whatever the reason for its absence.
     """
     upsert = _upsert(engine)
+    max_params = _max_bind_params(engine.dialect.name)
     tags_table = orm.AccessTag.__table__
     users_table = orm.AccessTagsPrincipal.__table__
     access_grants_table = orm.AccessGrant.__table__
@@ -259,7 +286,9 @@ async def update_access_tags_tables(engine, tags, owners, public_tags):
             )
 
         # push item names and metadata, preserving ids of existing names
-        for batch in _batches(all_tags.items(), params_per_item=2):
+        for batch in _batches(
+            all_tags.items(), params_per_item=2, max_params=max_params
+        ):
             tags_statement = upsert(tags_table).values(
                 [{"name": name, "is_public": is_public} for name, is_public in batch]
             )
@@ -269,7 +298,7 @@ async def update_access_tags_tables(engine, tags, owners, public_tags):
                     set_={"is_public": tags_statement.excluded.is_public},
                 )
             )
-        for batch in _batches(all_users, params_per_item=1):
+        for batch in _batches(all_users, params_per_item=1, max_params=max_params):
             await connection.execute(
                 upsert(users_table)
                 .values([{"name": name} for name in batch])
@@ -306,7 +335,9 @@ async def update_access_tags_tables(engine, tags, owners, public_tags):
             for assignment_table in ASSIGNMENT_TABLES:
                 if assignment_table.name not in existing_table_names:
                     continue
-                for batch in _batches(stale_tag_ids, params_per_item=1):
+                for batch in _batches(
+                    stale_tag_ids, params_per_item=1, max_params=max_params
+                ):
                     retained_tag_ids.update(
                         (
                             await connection.execute(
@@ -328,7 +359,9 @@ async def update_access_tags_tables(engine, tags, owners, public_tags):
                 f"are retained with all grants revoked: {retained_tag_names}",
                 UserWarning,
             )
-            for batch in _batches(retained_tag_ids, params_per_item=1):
+            for batch in _batches(
+                retained_tag_ids, params_per_item=1, max_params=max_params
+            ):
                 await connection.execute(
                     update(tags_table)
                     .where(tags_table.c.id.in_(batch))
@@ -339,7 +372,9 @@ async def update_access_tags_tables(engine, tags, owners, public_tags):
         deleted_tag_ids = [
             tag_id for tag_id in stale_tags.values() if tag_id not in retained_tag_ids
         ]
-        for batch in _batches(deleted_tag_ids, params_per_item=1):
+        for batch in _batches(
+            deleted_tag_ids, params_per_item=1, max_params=max_params
+        ):
             await connection.execute(
                 delete(tags_table).where(tags_table.c.id.in_(batch))
             )
@@ -351,7 +386,7 @@ async def update_access_tags_tables(engine, tags, owners, public_tags):
             )
             if name not in all_users
         ]
-        for batch in _batches(stale_user_ids, params_per_item=1):
+        for batch in _batches(stale_user_ids, params_per_item=1, max_params=max_params):
             await connection.execute(
                 delete(users_table).where(users_table.c.id.in_(batch))
             )
@@ -409,7 +444,9 @@ async def update_access_tags_tables(engine, tags, owners, public_tags):
                 ],
             )
         stale_tags_users_scopes = existing_tags_users_scopes - tags_users_scopes
-        for batch in _batches(stale_tags_users_scopes, params_per_item=3):
+        for batch in _batches(
+            stale_tags_users_scopes, params_per_item=3, max_params=max_params
+        ):
             await connection.execute(
                 delete(access_grants_table).where(
                     tuple_(
@@ -429,7 +466,9 @@ async def update_access_tags_tables(engine, tags, owners, public_tags):
                 ],
             )
         stale_tag_owners = existing_tag_owners - tag_owners
-        for batch in _batches(stale_tag_owners, params_per_item=2):
+        for batch in _batches(
+            stale_tag_owners, params_per_item=2, max_params=max_params
+        ):
             await connection.execute(
                 delete(tag_owners_table).where(
                     tuple_(

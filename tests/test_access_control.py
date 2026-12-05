@@ -2189,3 +2189,38 @@ async def test_update_access_tags_tables_beyond_bind_parameter_limit(backend, tm
         # Every tag dropped (none are assigned to data): all are deleted.
         await update_access_tags_tables(engine, {}, {}, set())
         assert set((await counts(engine)).values()) == {0}
+
+
+def test_batches_rejects_params_per_item_outside_budget():
+    from tiled.access_control.access_tags import _FIXED_PARAMS_HEADROOM, _batches
+
+    budget = 999 - _FIXED_PARAMS_HEADROOM
+    for params_per_item in (0, -1, budget + 1):
+        with pytest.raises(ValueError, match="params_per_item"):
+            list(_batches(range(10), params_per_item, max_params=999))
+    # At the edge of the budget, one item per batch.
+    assert list(_batches(range(3), budget, max_params=999)) == [[0], [1], [2]]
+
+
+def test_batches_stay_within_budget():
+    from tiled.access_control.access_tags import _FIXED_PARAMS_HEADROOM, _batches
+
+    batches = list(_batches(range(10_000), 3, max_params=999))
+    assert [item for batch in batches for item in batch] == list(range(10_000))
+    assert all(3 * len(b) + _FIXED_PARAMS_HEADROOM <= 999 for b in batches)
+
+
+@pytest.mark.parametrize(
+    "dialect_name, sqlite_version_info, expected",
+    [
+        ("postgresql", (3, 26, 0), 32767),
+        ("sqlite", (3, 26, 0), 999),
+        ("sqlite", (3, 31, 1), 999),
+        ("sqlite", (3, 32, 0), 32766),
+        ("sqlite", (3, 54, 1), 32766),
+    ],
+)
+def test_max_bind_params(dialect_name, sqlite_version_info, expected):
+    from tiled.access_control.access_tags import _max_bind_params
+
+    assert _max_bind_params(dialect_name, sqlite_version_info) == expected
