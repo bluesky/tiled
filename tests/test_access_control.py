@@ -2086,3 +2086,141 @@ def test_service_principal_access_control(
         sp_client[top].write_array(arr, key=data, access_tags=["physicists_tag"])
         assert data in sp_client[top]
         sp_client[top][data]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+async def test_update_access_tags_tables_beyond_bind_parameter_limit(backend, tmp_path):
+    """
+    A compiled state large enough that any single statement built from all of
+    it would exceed the per-statement bind-parameter cap (32767 for asyncpg,
+    32766 for SQLite) must still synchronize: the compiler batches such
+    statements. Exercises the upserts, the stale-grant / stale-owner /
+    stale-principal deletes, and the stale-tag delete at that scale.
+    """
+    from sqlalchemy import event, func, select
+
+    from tiled.access_control.access_tags import (
+        create_access_tags_tables,
+        update_access_tags_tables,
+    )
+    from tiled.catalog import orm
+
+    # 20k tags: 40k parameters for an unbatched tag upsert and 60k for an
+    # unbatched delete of 20k stale (tag, principal, scope) grants.
+    n_tags = 20_000
+    n_users = 50
+    tag_names = [f"tag_{i}" for i in range(n_tags)]
+
+    def state(user_prefix, scope):
+        tags = {
+            name: {f"{user_prefix}_{i % n_users}": {scope}}
+            for i, name in enumerate(tag_names)
+        }
+        owners = {
+            name: {f"{user_prefix}_{i % n_users}"} for i, name in enumerate(tag_names)
+        }
+        public_tags = set(tag_names[::2])
+        return tags, owners, public_tags
+
+    async def counts(engine):
+        async with engine.connect() as connection:
+            return {
+                table.name: await connection.scalar(
+                    select(func.count()).select_from(table)
+                )
+                for table in (
+                    orm.AccessTag.__table__,
+                    orm.AccessTagsPrincipal.__table__,
+                    orm.AccessGrant.__table__,
+                    orm.AccessTagOwnerAssociation.__table__,
+                )
+            }
+
+    async with contextlib.AsyncExitStack() as stack:
+        if backend == "sqlite":
+            uri = f"sqlite:///{tmp_path}/catalog.sqlite"
+        else:
+            if not TILED_TEST_POSTGRESQL_URI:
+                pytest.skip("No TILED_TEST_POSTGRESQL_URI configured")
+            uri = await stack.enter_async_context(
+                temp_postgres(TILED_TEST_POSTGRESQL_URI)
+            )
+        engine = create_async_engine(ensure_specified_sql_driver(uri))
+        stack.push_async_callback(engine.dispose)
+        await create_access_tags_tables(engine)
+
+        # The actual cap depends on the build (conda-forge SQLite allows
+        # 250000), so check every statement against the smallest real cap,
+        # asyncpg's, rather than relying on the database to reject it.
+        @event.listens_for(engine.sync_engine, "before_cursor_execute")
+        def check_params(conn, cursor, statement, parameters, context, many):
+            if not many and len(parameters or ()) > 32767:
+                raise AssertionError(
+                    f"{len(parameters)} bind parameters in: {statement[:80]}"
+                )
+
+        # Initial compile: everything is new.
+        await update_access_tags_tables(engine, *state("u", "read:metadata"))
+        assert await counts(engine) == {
+            "access_tags": n_tags,
+            "access_tags_principals": n_users,
+            "access_grants": n_tags,
+            "access_tag_owners_association": n_tags,
+        }
+
+        # Same tags, but every grant, owner and principal replaced: all
+        # n_tags grants and owners and all principals are stale.
+        await update_access_tags_tables(engine, *state("v", "read:data"))
+        assert await counts(engine) == {
+            "access_tags": n_tags,
+            "access_tags_principals": n_users,
+            "access_grants": n_tags,
+            "access_tag_owners_association": n_tags,
+        }
+        async with engine.connect() as connection:
+            scopes = (
+                await connection.scalars(
+                    select(orm.AccessGrant.__table__.c.scope).distinct()
+                )
+            ).all()
+        assert [str(getattr(s, "value", s)) for s in scopes] == ["read:data"]
+
+        # Every tag dropped (none are assigned to data): all are deleted.
+        await update_access_tags_tables(engine, {}, {}, set())
+        assert set((await counts(engine)).values()) == {0}
+
+
+def test_batches_rejects_params_per_item_outside_budget():
+    from tiled.access_control.access_tags import _FIXED_PARAMS_HEADROOM, _batches
+
+    budget = 999 - _FIXED_PARAMS_HEADROOM
+    for params_per_item in (0, -1, budget + 1):
+        with pytest.raises(ValueError, match="params_per_item"):
+            list(_batches(range(10), params_per_item, max_params=999))
+    # At the edge of the budget, one item per batch.
+    assert list(_batches(range(3), budget, max_params=999)) == [[0], [1], [2]]
+
+
+def test_batches_stay_within_budget():
+    from tiled.access_control.access_tags import _FIXED_PARAMS_HEADROOM, _batches
+
+    batches = list(_batches(range(10_000), 3, max_params=999))
+    assert [item for batch in batches for item in batch] == list(range(10_000))
+    assert all(3 * len(b) + _FIXED_PARAMS_HEADROOM <= 999 for b in batches)
+
+
+@pytest.mark.parametrize(
+    "dialect_name, sqlite_version_info, expected",
+    [
+        ("postgresql", (3, 26, 0), 32767),
+        ("sqlite", (3, 26, 0), 999),
+        ("sqlite", (3, 31, 1), 999),
+        ("sqlite", (3, 32, 0), 32766),
+        ("sqlite", (3, 54, 1), 32766),
+    ],
+)
+def test_max_bind_params(dialect_name, sqlite_version_info, expected):
+    from tiled.access_control.access_tags import _max_bind_params
+
+    assert _max_bind_params(dialect_name, sqlite_version_info) == expected
