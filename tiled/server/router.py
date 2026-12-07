@@ -97,6 +97,7 @@ from .authentication import (
 )
 from .connection_pool import get_database_session_factory
 from .core import (
+    ARRAY_RETRY_AFTER_SECONDS,
     DEPTH_LIMIT,
     NoEntry,
     UnsupportedMediaTypes,
@@ -137,7 +138,6 @@ T = TypeVar("T")
 # When an array read fails because the catalog structure is ahead of the data
 # actually present on disk (a streaming append in progress), the client is told
 # to retry after this many seconds.
-ARRAY_RETRY_AFTER_SECONDS = int(os.getenv("TILED_ARRAY_RETRY_AFTER", "1"))
 
 
 def _patch_route_signature(

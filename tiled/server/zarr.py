@@ -1,5 +1,4 @@
 import json
-import os
 import re
 
 import numcodecs
@@ -25,6 +24,7 @@ from .authentication import (
     get_current_scopes,
     get_session_state,
 )
+from .core import ARRAY_RETRY_AFTER_SECONDS
 from .dependencies import get_entry, get_root_tree
 from .schemas import Principal
 from .utils import record_timing
@@ -44,7 +44,6 @@ zarr_codec = numcodecs.get_codec(ZARR_CODEC_SPEC)
 # When an array read fails because the catalog structure is ahead of the data
 # actually present on disk (a streaming append in progress), the client is told
 # to retry after this many seconds.
-ARRAY_RETRY_AFTER_SECONDS = int(os.getenv("TILED_ARRAY_RETRY_AFTER", "1"))
 
 
 def convert_chunks_for_zarr(tiled_chunks: tuple[tuple[int]]):

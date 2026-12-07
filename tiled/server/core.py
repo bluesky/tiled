@@ -2,6 +2,7 @@ import collections.abc
 import dataclasses
 import inspect
 import operator
+import os
 import re
 import sys
 import uuid
@@ -17,11 +18,17 @@ import jmespath
 import msgpack
 from fastapi import HTTPException, Response, WebSocket
 from starlette.responses import JSONResponse, StreamingResponse
-from starlette.status import HTTP_200_OK, HTTP_304_NOT_MODIFIED, HTTP_400_BAD_REQUEST
+from starlette.status import (
+    HTTP_200_OK,
+    HTTP_304_NOT_MODIFIED,
+    HTTP_400_BAD_REQUEST,
+    HTTP_503_SERVICE_UNAVAILABLE,
+)
 
 # Some are not directly used, but they register things on import.
 from .. import queries
 from ..adapters.mapping import MapAdapter
+from ..adapters.utils import DataNotReadyError
 from ..links import links_for_node
 from ..queries import KeyLookup, QueryValueError
 from ..serialization import register_builtin_serializers
@@ -45,6 +52,8 @@ register_builtin_serializers()
 
 _FILTER_PARAM_PATTERN = re.compile(r"filter___(?P<name>.*)___(?P<field>[^\d\W][\w\d]+)")
 _LOCAL_TZINFO = dateutil.tz.gettz()
+
+ARRAY_RETRY_AFTER_SECONDS = int(os.getenv("TILED_ARRAY_RETRY_AFTER", "1"))
 
 # Pragmatic limit on how "wide" a node can be before the server refuses to
 # inline its contents.
@@ -514,6 +523,13 @@ async def construct_data_response(
             )
         else:
             content = await ensure_awaitable(serializer, media_type, payload, metadata)
+    except DataNotReadyError as err:
+        # Transient (e.g. streaming append in progress): tell the client to retry.
+        raise HTTPException(
+            status_code=HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(err),
+            headers={"Retry-After": str(ARRAY_RETRY_AFTER_SECONDS)},
+        )
     except UnsupportedShape as err:
         raise UnsupportedMediaTypes(
             f"The shape of this data {err.args[0]} is incompatible with the requested format ({media_type}). "
