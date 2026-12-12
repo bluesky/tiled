@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, quote, urlparse
 
 import entrypoints
 import httpx2 as httpx
-import orjson
+import meteorjson as orjson
 from packaging.version import Version
 
 from ..iterviews import ItemsView, KeysView, ValuesView

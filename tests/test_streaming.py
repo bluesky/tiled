@@ -1,9 +1,9 @@
 import asyncio
 import gc
 
+import meteorjson as orjson
 import msgpack
 import numpy as np
-import orjson
 import pytest
 from starlette.websockets import WebSocketDisconnect
 

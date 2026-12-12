@@ -3,6 +3,18 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Security
+
+- Replace the `orjson` dependency with `meteorjson`, the Trail of Bits fork
+  with the same API. All orjson releases through 3.13.0 have unpatched
+  critical vulnerabilities (CVE-2026-111182 and others, disclosed 2026-12-10)
+  that allow key-cache poisoning on `loads()` and heap corruption on
+  `dumps()`, with no fix from the orjson maintainer. Trail of Bits has
+  committed to security fixes for the fork through 2027-05-31; plan a
+  longer-term replacement before then.
+
 ## v0.2.23 (2026-11-25)
 
 ### Security

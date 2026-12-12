@@ -98,8 +98,8 @@ if modules_available("pandas", "pyarrow"):
             mimetype, to_dataframe(sparse_arr), metadata, preserve_index=False
         ),
     )
-    if modules_available("orjson"):
-        import orjson
+    if modules_available("meteorjson"):
+        import meteorjson as orjson
 
         def serialize_json(mimetype, sparse_arr, metadata):
             df = to_dataframe(sparse_arr)

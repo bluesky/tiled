@@ -5,8 +5,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import httpx2 as httpx
+import meteorjson as orjson
 import numpy as np
-import orjson
 import ragged
 
 from ..ndslice import NDSlice

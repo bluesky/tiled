@@ -110,13 +110,13 @@ if modules_available("openpyxl", "pandas"):
     )
     mimetypes.types_map.setdefault(".xlsx", XLSX_MIME_TYPE)
 
-if modules_available("orjson"):
-    import orjson
+if modules_available("meteorjson"):
+    import meteorjson as orjson
 
     def _series_to_json_safe(series):
         """Convert a pandas Series to a list of JSON-serializable Python values.
 
-        orjson is stricter than stdlib json: it rejects numpy scalars (float32,
+        meteorjson is stricter than stdlib json: it rejects numpy scalars (float32,
         int32, ...), pandas NA, and pandas NaT. Convert all of these to their
         Python-native equivalents, with missing values becoming None.
         """
@@ -138,7 +138,7 @@ if modules_available("orjson"):
             if isinstance(v, pandas.Timestamp):
                 return v.isoformat()
             if isinstance(v, bytes):
-                # orjson cannot serialize bytes. Decode to text, falling back to
+                # meteorjson cannot serialize bytes. Decode to text, falling back to
                 # latin-1 (which never raises) for non-UTF-8 byte strings.
                 try:
                     return v.decode("utf-8")
