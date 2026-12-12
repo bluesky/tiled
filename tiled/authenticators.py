@@ -400,6 +400,13 @@ properties:
       Optional mapping from identity-provider scopes to the list of Tiled
       scopes they grant. The effective `scopes` are the union of any
       explicitly-configured `scopes` and all Tiled scopes from this mapping.
+      A token without the `scopes_claim` claim gets no Tiled scopes.
+  scopes_claim:
+    type: string
+    description: |
+      The access token claim that holds the identity-provider scopes read by
+      `scopes_map`. Default "scp" (Microsoft Entra, Okta). Keycloak puts
+      them in "scope".
   device_flow_client_id:
     type: string
   confirmation_message:
@@ -415,6 +422,7 @@ properties:
         client_secret: str = "",
         scopes: list[str] | None = None,
         scopes_map: dict[str, list[str]] | None = None,
+        scopes_claim: str = "scp",
         confirmation_message: str = "",
         redirect_on_success: str | None = None,
         redirect_on_failure: str | None = None,
@@ -431,6 +439,7 @@ properties:
             user_id_claim=user_id_claim,
         )
         self._scopes_map = scopes_map if scopes_map is not None else {}
+        self._scopes_claim = scopes_claim
         self._scopes = scopes
         self.device_flow_client_id = device_flow_client_id
         self._oidc_bearer = OAuth2AuthorizationCodeBearer(
@@ -454,29 +463,22 @@ properties:
     def decode_token(self, access_token: str) -> dict[str, Any]:
         claims = super().decode_token(access_token)
         # Translate identity-provider scopes to Tiled scopes via scopes_map.
-        # The provider "scp" claim is present in access tokens but may be absent
-        # from id_tokens (e.g. during the authorization-code flow).  When absent,
-        # assume all mapped scopes were granted (the provider would not have
-        # issued the tokens if the user lacked the requested scopes).  When no
-        # scopes_map is configured, the token's native scopes are left untouched.
+        # A token without the scopes claim (for example an app-only token)
+        # gets no Tiled scopes.  When no scopes_map is configured, the token's
+        # native scopes are left untouched.
         if not self._scopes_map:
             return claims
-        scp_raw = claims.get("scp", "")
+        scp_raw = claims.get(self._scopes_claim) or ""
+        provider_scopes = scp_raw.split() if isinstance(scp_raw, str) else scp_raw
         tiled_scope_set: set[str] = set()
-        if scp_raw:
-            provider_scopes = scp_raw.split() if isinstance(scp_raw, str) else scp_raw
-            for scope in provider_scopes:
-                mapped_scopes = self._scopes_map.get(scope)
-                if mapped_scopes is None:
-                    logger.warning("Unmapped scope in 'scp': %s", scope)
-                    continue
-                tiled_scope_set.update(mapped_scopes)
-        else:
-            # No scp claim — grant all Tiled scopes from the map.
-            for mapped_scopes in self._scopes_map.values():
-                tiled_scope_set.update(mapped_scopes)
+        for scope in provider_scopes:
+            mapped_scopes = self._scopes_map.get(scope)
+            if mapped_scopes is None:
+                logger.warning("Unmapped scope in '%s': %s", self._scopes_claim, scope)
+                continue
+            tiled_scope_set.update(mapped_scopes)
         # Always set "scope" (even if empty) so downstream scope extraction does
-        # not fall back to the raw, unmapped provider "scp" claim.
+        # not fall back to the raw, unmapped provider scopes claim.
         claims["scope"] = " ".join(sorted(tiled_scope_set))
         return claims
 
@@ -490,11 +492,15 @@ class EntraAuthenticator(ProxiedOIDCAuthenticator):
         device_flow_client_id: str,
         extra_scopes: list[str] | None = None,
         scopes_map: dict[str, list[str]] | None = None,
+        app_scopes: dict[str, list[str]] | None = None,
         confirmation_message: str = "",
         client_secret: str = "",
         redirect_on_success: str | None = None,
     ):
         self.extra_scopes = extra_scopes or []
+        # Tiled scopes for app-only (client credentials) tokens, which have no
+        # "scp", keyed by the object ID ("oid") of the service principal.
+        self._app_scopes = app_scopes or {}
         super().__init__(
             audience,
             client_id,
@@ -509,9 +515,21 @@ class EntraAuthenticator(ProxiedOIDCAuthenticator):
         if client_secret:
             self._client_secret = Secret(client_secret)
 
+    @property
+    def scopes(self) -> list[str]:
+        combined = set(super().scopes)
+        for tiled_scopes in self._app_scopes.values():
+            combined.update(tiled_scopes)
+        return sorted(combined)
+
     def decode_token(self, access_token: str) -> dict[str, Any]:
         # Handle scope translation (scp -> Tiled scopes via scopes_map) in super()
-        return self._add_entra_identity(super().decode_token(access_token))
+        claims = super().decode_token(access_token)
+        app_only = not claims.get("scp")
+        if app_only and self._app_scopes:
+            app_scopes = self._app_scopes.get(claims.get("oid"), [])
+            claims["scope"] = " ".join(sorted(app_scopes))
+        return self._add_entra_identity(claims, app_only=app_only)
 
     def verify_login(
         self, id_token: str, access_token: str | None = None
@@ -519,7 +537,9 @@ class EntraAuthenticator(ProxiedOIDCAuthenticator):
         return self._add_entra_identity(super().verify_login(id_token, access_token))
 
     @staticmethod
-    def _add_entra_identity(claims: dict[str, Any]) -> dict[str, Any]:
+    def _add_entra_identity(
+        claims: dict[str, Any], app_only: bool = False
+    ) -> dict[str, Any]:
         # sub generated by Entra is an opaque string; generate a stable UUID
         # for Tiled based on "iss|sub" for uniqueness across tenants.
         # Preserve the original Entra sub separately so it can be used as a
@@ -552,6 +572,10 @@ class EntraAuthenticator(ProxiedOIDCAuthenticator):
                 user = user.rsplit("\\", 1)[-1]
             elif "@" in user:
                 user = user.split("@", 1)[0]
+        elif app_only and claims.get("oid"):
+            # An app-only token names a service principal, which has no user
+            # name: use its object ID, the key of app_scopes.
+            user = claims["oid"]
         else:
             # No human-readable claim was found.  Fall back to the original
             # Entra sub (opaque but at least stable and not a UUID5 hex).

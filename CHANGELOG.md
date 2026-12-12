@@ -3,6 +3,24 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Security
+
+- `ProxiedOIDCAuthenticator` and `EntraAuthenticator` with `scopes_map` no
+  longer give a token without a scopes claim every scope in the map; such a
+  token now gets none.
+
+### Added
+
+- `ProxiedOIDCAuthenticator` option `scopes_claim` (default `scp`): the access
+  token claim that `scopes_map` reads. Providers such as Keycloak that put
+  scopes in `scope` set `scopes_claim: scope`.
+- `EntraAuthenticator` option `app_scopes`: Tiled scopes for app-only (client
+  credentials) tokens, keyed by the object ID (`oid`) of the service principal.
+  An app-only token whose object ID is not listed gets no scopes. Such a token
+  is named by its object ID, which access policies can use to tag nodes.
+
 ## v0.2.24 (2026-12-12)
 
 ### Security

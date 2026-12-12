@@ -8,6 +8,11 @@ authentication:
       device_flow_client_id: tiled-cli
       well_known_uri: "http://localhost:8080/realms/master/.well-known/openid-configuration"
       confirmation_message: "You have logged in with Proxied OIDC as {id}."
+      # To translate Keycloak scopes into Tiled scopes, add scopes_map and
+      # tell Tiled which claim holds them (Keycloak uses "scope"):
+      # scopes_claim: scope
+      # scopes_map:
+      #   tiled.read: [read:metadata, read:data]
 
 access_control:
   access_policy: "tiled_policy.example_pdp:ExampleAuthorizationPolicy"
