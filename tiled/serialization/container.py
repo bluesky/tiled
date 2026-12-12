@@ -102,7 +102,7 @@ if modules_available("h5py"):
         StructureFamily.container, "application/x-hdf5", serialize_hdf5
     )
 
-if modules_available("orjson"):
+if modules_available("meteorjson"):
 
     async def serialize_json(mimetype, node, metadata, filter_for_access):
         "Export node to JSON, with each node having a 'contents' and 'metadata' sub-key."

@@ -30,7 +30,7 @@ default_serialization_registry.register(
     "application/octet-stream",
     as_buffer,
 )
-if modules_available("orjson"):
+if modules_available("meteorjson"):
     default_serialization_registry.register(
         "array",
         "application/json",

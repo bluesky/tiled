@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any, Protocol
 
 import cachetools
-import orjson
+import meteorjson as orjson
 from fastapi import WebSocketDisconnect
 from redis import asyncio as redis
 from redis.asyncio.sentinel import Sentinel

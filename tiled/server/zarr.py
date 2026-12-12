@@ -2,8 +2,8 @@ import json
 import os
 import re
 
+import meteorjson as orjson
 import numcodecs
-import orjson
 import pydantic_settings
 from fastapi import APIRouter, Depends, HTTPException, Request, Security
 from starlette.responses import Response

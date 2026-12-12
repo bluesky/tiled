@@ -23,8 +23,12 @@ dependencies = [
     "json-merge-patch",
     "jsonpatch",
     "jsonschema",
+    # Fork of orjson maintained by Trail of Bits while orjson has unpatched
+    # critical vulnerabilities (CVE-2026-111182 and others, disclosed
+    # 2026-12-10). Security fixes are committed through 2027-05-31; plan to
+    # move off the fork before then.
+    "meteorjson >=3.13.0,<4",
     "msgpack >=1.0.0",
-    "orjson",
     "platformdirs",
     "pydantic >=2, <3",
     "pydantic-settings >=2, <2.12.0",
@@ -354,6 +358,11 @@ version-file = "tiled/_version.py"
 # compromised release. uv.lock records the span, not a date, so the lockfile
 # does not go stale as time passes.
 exclude-newer = "3 days"
+# Exempt the reviewed meteorjson 3.13.0 release (published 2026-12-09) from
+# the 3-day window: it replaces orjson, which has unpatched critical
+# vulnerabilities. Remove the exemption once the release is older than the
+# window.
+exclude-newer-package = { meteorjson = "2026-12-12T00:00:00Z" }
 
 [tool.ruff]
 line-length = 88

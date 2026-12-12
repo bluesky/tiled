@@ -9,9 +9,19 @@ version = "0.2.2"
 requires-pixi = ">=0.83.0"
 # Ignore packages published in the last 3 days, matching exclude-newer in
 # [tool.uv] in pyproject.toml, to reduce the risk of picking up a broken or
-# compromised release. To let a reviewed release through sooner, exempt it:
-#   pixi workspace exclude-newer exempt <package>==<version>
+# compromised release. To let a reviewed release through sooner, override its
+# cutoff in the [exclude-newer] (conda) and [pypi-exclude-newer] (PyPI)
+# tables below.
 exclude-newer = "3d"
+
+# Reviewed release replacing orjson, which has unpatched critical
+# vulnerabilities (CVE-2026-111182 and others, disclosed 2026-12-10). Remove
+# these overrides once the release is older than the window.
+[exclude-newer]
+meteorjson = "0d"
+
+[pypi-exclude-newer]
+meteorjson = "0d"
 
 [tasks]
 
@@ -19,8 +29,8 @@ exclude-newer = "3d"
 json-merge-patch = "*"
 jsonpatch = "*"
 jsonschema = "*"
+meteorjson = ">=3.13.0,<4"
 msgpack-python = ">=1.0.0"
-orjson = "*"
 platformdirs = "*"
 pydantic = ">=2,<3"
 pydantic-settings = ">=2, <2.12.0"

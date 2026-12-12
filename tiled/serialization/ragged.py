@@ -4,8 +4,8 @@ import io
 import zipfile
 
 import awkward
+import meteorjson as orjson
 import numpy
-import orjson
 import ragged
 
 from ..media_type_registration import (

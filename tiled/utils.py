@@ -582,12 +582,12 @@ def prepend_to_sys_path(*paths: str | Path) -> Iterator[None]:
 
 def safe_json_dump(content, *, auto_json_types=None):
     """
-    Baes64-encode raw bytes, and provide a fallback if orjson numpy handling fails.
+    Baes64-encode raw bytes, and provide a fallback if meteorjson numpy handling fails.
 
     auto_json_types: list of types, optional
         Additional types with a `to_json()` method to try to serialize automatically.
     """
-    import orjson
+    import meteorjson as orjson
 
     def default(content):
         if isinstance(content, bytes):
@@ -611,7 +611,7 @@ def safe_json_dump(content, *, auto_json_types=None):
                 return content.decode("utf-8")
         raise TypeError
 
-    # Not all numpy dtypes are supported by orjson.
+    # Not all numpy dtypes are supported by meteorjson.
     # Fall back to converting to a (possibly nested) Python list.
     return orjson.dumps(content, option=orjson.OPT_SERIALIZE_NUMPY, default=default)
 
