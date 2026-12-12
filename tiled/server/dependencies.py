@@ -13,7 +13,7 @@ from ..adapters.protocols import AnyAdapter
 from ..ndslice import NDBlock, NDSlice
 from ..structures.core import StructureFamily
 from ..type_aliases import AccessTags, Scopes
-from ..utils import BrokenLink
+from ..utils import BrokenLink, ensure_awaitable
 from .core import NoEntry
 from .schemas import Principal
 from .utils import filter_for_access, record_timing
@@ -59,6 +59,14 @@ async def get_entry(
 
     session_state is an optional dictionary passed in the session token
     """
+    # Publish the authenticated session state for brokered operations through
+    # response serialization. The subprocess broker alone interprets its
+    # explicit OS-identity fields; the ASGI middleware resets this context after
+    # the complete request, including streaming responses.
+    from ..broker.policy import current_credentials
+
+    current_credentials.set(session_state or None)
+
     path_parts = [segment for segment in path.split("/") if segment]
     entry = root_tree
     # If the entry/adapter can take a session state, pass it in.
@@ -86,10 +94,12 @@ async def get_entry(
                 entry = await entry.lookup_adapter([segment])
             else:
                 # Old-style dict-like interface
-                # Traverse into sub-tree(s) to reach the desired entry
+                # Traverse into sub-tree(s) to reach the desired entry.
+                # `__getitem__` may be async (a brokered container's child
+                # lookup is a worker call), so accept either.
                 try:
-                    entry = entry[segment]
-                except (KeyError, TypeError):
+                    entry = await ensure_awaitable(entry.__getitem__, segment)
+                except (AttributeError, KeyError, TypeError):
                     raise NoEntry(path_parts)
 
             # filter and keep only what we are allowed to see from here

@@ -36,7 +36,8 @@ async def walk(node, filter_for_access, pre=None):
             for key in node.structure().columns:
                 yield (pre + [key], await ensure_awaitable(filtered.get, key))
         else:
-            for key, value in filtered.items():
+            # `items()` may be async (a brokered container).
+            for key, value in await ensure_awaitable(filtered.items):
                 async for d in walk(value, filter_for_access, pre + [key]):
                     yield d
     else:
@@ -71,7 +72,7 @@ if modules_available("h5py"):
                         except BrokenLink:
                             continue
                     else:
-                        node = node[key]
+                        node = await ensure_awaitable(node.__getitem__, key)
                     if key in group:
                         group = group[key]
                     else:
@@ -118,7 +119,7 @@ if modules_available("meteorjson"):
                     except BrokenLink:
                         continue
                 else:
-                    node = node[key]
+                    node = await ensure_awaitable(node.__getitem__, key)
                 if key not in d:
                     d[key] = {"contents": {}, "metadata": dict(node.metadata())}
                 d = d[key]["contents"]
