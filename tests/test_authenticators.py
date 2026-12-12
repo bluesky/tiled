@@ -794,6 +794,108 @@ def test_ProxiedOIDCAuthenticator_scopes_claim_default(mock_oidc_server, well_kn
     assert authenticator._scopes_claim == "scp"
 
 
+ENTRA_ISSUER = "https://login.microsoftonline.com/example-tenant/v2.0"
+APP_OID = "11111111-1111-1111-1111-111111111111"
+
+
+def entra_app_token(oid=APP_OID):
+    return {"iss": ENTRA_ISSUER, "sub": oid, "oid": oid, "idtyp": "app", "azp": "client-id"}
+
+
+@pytest.mark.parametrize(
+    "scopes_map, token_claims, expected_scope, expected_user",
+    [
+        # App-only token of a listed service principal.
+        ({}, entra_app_token(), "read:data read:metadata", APP_OID),
+        (
+            {"access_as_user": ["write:data"]},
+            entra_app_token(),
+            "read:data read:metadata",
+            APP_OID,
+        ),
+        # App-only token of a service principal that is not listed.
+        ({"access_as_user": ["write:data"]}, entra_app_token("other-oid"), "", "other-oid"),
+        # A person's token is mapped through scopes_map only, even if their oid
+        # were listed.
+        (
+            {"access_as_user": ["write:data"]},
+            {
+                "iss": ENTRA_ISSUER,
+                "sub": "opaque-sub",
+                "oid": APP_OID,
+                "preferred_username": "alice@example.org",
+                "scp": "access_as_user",
+            },
+            "write:data",
+            "alice",
+        ),
+    ],
+)
+def test_EntraAuthenticator_app_scopes(
+    monkeypatch, caplog, mock_oidc_server, well_known_url,
+    scopes_map, token_claims, expected_scope, expected_user,
+):
+    monkeypatch.setattr(
+        OIDCAuthenticator, "decode_token", lambda self, token: dict(token_claims)
+    )
+    authenticator = EntraAuthenticator(
+        "tiled", "tiled", well_known_url, device_flow_client_id="tiled-cli",
+        scopes_map=scopes_map,
+        app_scopes={APP_OID: ["read:metadata", "read:data"]},
+    )
+    caplog.set_level(logging.WARNING)
+    claims = authenticator.decode_token("access-token")
+    assert claims["scope"] == expected_scope
+    assert claims["user"] == expected_user
+    assert not any("username claim" in record.message for record in caplog.records)
+
+
+def test_EntraAuthenticator_app_token_without_app_scopes(
+    monkeypatch, mock_oidc_server, well_known_url
+):
+    monkeypatch.setattr(
+        OIDCAuthenticator, "decode_token", lambda self, token: entra_app_token()
+    )
+    authenticator = EntraAuthenticator(
+        "tiled", "tiled", well_known_url, device_flow_client_id="tiled-cli",
+        scopes_map={"access_as_user": ["write:data"]},
+    )
+    claims = authenticator.decode_token("access-token")
+    assert claims["scope"] == ""
+    assert claims["user"] == APP_OID
+
+
+def test_EntraAuthenticator_id_token_without_username_is_not_app_only(
+    monkeypatch, caplog, mock_oidc_server, well_known_url
+):
+    # ID tokens have no "scp" either; they must not be named by their oid.
+    monkeypatch.setattr(
+        OIDCAuthenticator,
+        "verify_login",
+        lambda self, id_token, access_token=None: {
+            "iss": ENTRA_ISSUER, "sub": "opaque-sub", "oid": APP_OID,
+        },
+    )
+    authenticator = EntraAuthenticator(
+        "tiled", "tiled", well_known_url, device_flow_client_id="tiled-cli",
+        app_scopes={APP_OID: ["read:metadata"]},
+    )
+    caplog.set_level(logging.WARNING)
+    claims = authenticator.verify_login("id-token")
+    assert claims["user"] == "opaque-sub"
+    assert "scope" not in claims
+    assert any("username claim" in record.message for record in caplog.records)
+
+
+def test_EntraAuthenticator_scopes_include_app_scopes(mock_oidc_server, well_known_url):
+    authenticator = EntraAuthenticator(
+        "tiled", "tiled", well_known_url, device_flow_client_id="tiled-cli",
+        scopes_map={"access_as_user": ["write:data"]},
+        app_scopes={APP_OID: ["read:metadata"]},
+    )
+    assert authenticator.scopes == ["read:metadata", "write:data"]
+
+
 def test_extract_scopes_empty_scope_is_empty_set():
     # An empty "scope" string must yield an empty set, not {""}.
     assert _extract_scopes({"scope": ""}, None) == set()
