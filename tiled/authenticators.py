@@ -400,6 +400,13 @@ properties:
       Optional mapping from identity-provider scopes to the list of Tiled
       scopes they grant. The effective `scopes` are the union of any
       explicitly-configured `scopes` and all Tiled scopes from this mapping.
+      A token without the `scopes_claim` claim gets no Tiled scopes.
+  scopes_claim:
+    type: string
+    description: |
+      The access token claim that holds the identity-provider scopes read by
+      `scopes_map`. Default "scp" (Microsoft Entra, Okta). Keycloak puts
+      them in "scope".
   device_flow_client_id:
     type: string
   confirmation_message:
@@ -415,6 +422,7 @@ properties:
         client_secret: str = "",
         scopes: list[str] | None = None,
         scopes_map: dict[str, list[str]] | None = None,
+        scopes_claim: str = "scp",
         confirmation_message: str = "",
         redirect_on_success: str | None = None,
         redirect_on_failure: str | None = None,
@@ -431,6 +439,7 @@ properties:
             user_id_claim=user_id_claim,
         )
         self._scopes_map = scopes_map if scopes_map is not None else {}
+        self._scopes_claim = scopes_claim
         self._scopes = scopes
         self.device_flow_client_id = device_flow_client_id
         self._oidc_bearer = OAuth2AuthorizationCodeBearer(
@@ -454,27 +463,20 @@ properties:
     def decode_token(self, access_token: str) -> dict[str, Any]:
         claims = super().decode_token(access_token)
         # Translate identity-provider scopes to Tiled scopes via scopes_map.
-        # The provider "scp" claim is present in access tokens but may be absent
-        # from id_tokens (e.g. during the authorization-code flow).  When absent,
-        # assume all mapped scopes were granted (the provider would not have
-        # issued the tokens if the user lacked the requested scopes).  When no
+        # A token without the scopes claim (for example an app-only token,
+        # which carries "roles" instead) gets no Tiled scopes.  When no
         # scopes_map is configured, the token's native scopes are left untouched.
         if not self._scopes_map:
             return claims
-        scp_raw = claims.get("scp", "")
+        scp_raw = claims.get(self._scopes_claim) or ""
+        provider_scopes = scp_raw.split() if isinstance(scp_raw, str) else scp_raw
         tiled_scope_set: set[str] = set()
-        if scp_raw:
-            provider_scopes = scp_raw.split() if isinstance(scp_raw, str) else scp_raw
-            for scope in provider_scopes:
-                mapped_scopes = self._scopes_map.get(scope)
-                if mapped_scopes is None:
-                    logger.warning("Unmapped scope in 'scp': %s", scope)
-                    continue
-                tiled_scope_set.update(mapped_scopes)
-        else:
-            # No scp claim — grant all Tiled scopes from the map.
-            for mapped_scopes in self._scopes_map.values():
-                tiled_scope_set.update(mapped_scopes)
+        for scope in provider_scopes:
+            mapped_scopes = self._scopes_map.get(scope)
+            if mapped_scopes is None:
+                logger.warning("Unmapped scope in '%s': %s", self._scopes_claim, scope)
+                continue
+            tiled_scope_set.update(mapped_scopes)
         # Always set "scope" (even if empty) so downstream scope extraction does
         # not fall back to the raw, unmapped provider "scp" claim.
         claims["scope"] = " ".join(sorted(tiled_scope_set))
