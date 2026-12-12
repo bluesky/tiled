@@ -463,9 +463,9 @@ properties:
     def decode_token(self, access_token: str) -> dict[str, Any]:
         claims = super().decode_token(access_token)
         # Translate identity-provider scopes to Tiled scopes via scopes_map.
-        # A token without the scopes claim (for example an app-only token,
-        # which carries "roles" instead) gets no Tiled scopes.  When no
-        # scopes_map is configured, the token's native scopes are left untouched.
+        # A token without the scopes claim (for example an app-only token)
+        # gets no Tiled scopes.  When no scopes_map is configured, the token's
+        # native scopes are left untouched.
         if not self._scopes_map:
             return claims
         scp_raw = claims.get(self._scopes_claim) or ""
@@ -478,7 +478,7 @@ properties:
                 continue
             tiled_scope_set.update(mapped_scopes)
         # Always set "scope" (even if empty) so downstream scope extraction does
-        # not fall back to the raw, unmapped provider "scp" claim.
+        # not fall back to the raw, unmapped provider scopes claim.
         claims["scope"] = " ".join(sorted(tiled_scope_set))
         return claims
 

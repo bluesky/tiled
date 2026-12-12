@@ -757,9 +757,10 @@ def test_ProxiedOIDCAuthenticator_decode_token_all_unmapped_empty_scope():
 @pytest.mark.parametrize(
     "scopes_claim, token_claims, expected",
     [
-        # No scopes claim (e.g. an app-only token): no Tiled scopes, not all.
+        # No scopes claim: no Tiled scopes, not all.
         ("scp", {}, ""),
-        ("scp", {"roles": ["provider.read", "provider.write"]}, ""),
+        # An Entra app-only (client credentials) token.
+        ("scp", {"idtyp": "app", "oid": "sp-object-id", "azp": "client-id"}, ""),
         ("scp", {"scope": "provider.read"}, ""),
         # Scopes read from the configured claim.
         ("scope", {"scope": "provider.read"}, "read:metadata"),
