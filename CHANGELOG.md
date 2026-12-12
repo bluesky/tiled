@@ -3,6 +3,20 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Security
+
+- `ProxiedOIDCAuthenticator` and `EntraAuthenticator` with `scopes_map` no
+  longer give a token without a scopes claim every scope in the map; such a
+  token now gets none.
+
+### Added
+
+- `ProxiedOIDCAuthenticator` option `scopes_claim` (default `scp`): the access
+  token claim that `scopes_map` reads. Providers such as Keycloak that put
+  scopes in `scope` set `scopes_claim: scope`.
+
 ## v0.2.24 (2026-12-12)
 
 ### Security

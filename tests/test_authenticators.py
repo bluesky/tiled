@@ -422,6 +422,7 @@ def test_entra_decoding_ignores_unmapped_scopes(caplog):
 
         authenticator = object.__new__(EntraAuthenticator)
         authenticator._scopes_map = {"known.scope": ["read:metadata"]}
+        authenticator._scopes_claim = "scp"
         claims = authenticator.decode_token("id-token")
 
         assert claims["entra_sub"] == "opaque-sub"
@@ -709,6 +710,7 @@ def test_ProxiedOIDCAuthenticator_decode_token_maps_scopes():
     try:
         authenticator = object.__new__(ProxiedOIDCAuthenticator)
         authenticator._scopes_map = {"provider.read": ["read:metadata"]}
+        authenticator._scopes_claim = "scp"
         claims = authenticator.decode_token("id-token")
         # Mapped scope is translated; unmapped provider scope is dropped.
         assert claims["scope"] == "read:metadata"
@@ -745,10 +747,51 @@ def test_ProxiedOIDCAuthenticator_decode_token_all_unmapped_empty_scope():
     try:
         authenticator = object.__new__(ProxiedOIDCAuthenticator)
         authenticator._scopes_map = {"provider.read": ["read:metadata"]}
+        authenticator._scopes_claim = "scp"
         claims = authenticator.decode_token("id-token")
         assert claims["scope"] == ""
     finally:
         OIDCAuthenticator.decode_token = original
+
+
+@pytest.mark.parametrize(
+    "scopes_claim, token_claims, expected",
+    [
+        # No scopes claim: no Tiled scopes, not all.
+        ("scp", {}, ""),
+        # An Entra app-only (client credentials) token.
+        ("scp", {"idtyp": "app", "oid": "sp-object-id", "azp": "client-id"}, ""),
+        ("scp", {"scope": "provider.read"}, ""),
+        # Scopes read from the configured claim.
+        ("scope", {"scope": "provider.read"}, "read:metadata"),
+        ("scope", {"scp": "provider.write"}, ""),
+        ("scope", {"scp": "provider.write", "scope": "provider.read"}, "read:metadata"),
+    ],
+)
+def test_ProxiedOIDCAuthenticator_decode_token_scopes_claim(
+    monkeypatch, scopes_claim, token_claims, expected
+):
+    monkeypatch.setattr(
+        OIDCAuthenticator,
+        "decode_token",
+        lambda self, token: {"sub": "abc", **token_claims},
+    )
+    authenticator = object.__new__(ProxiedOIDCAuthenticator)
+    authenticator._scopes_map = {
+        "provider.read": ["read:metadata"],
+        "provider.write": ["write:data"],
+    }
+    authenticator._scopes_claim = scopes_claim
+    claims = authenticator.decode_token("access-token")
+    assert claims["scope"] == expected
+    assert _extract_scopes(claims, authenticator) == set(expected.split())
+
+
+def test_ProxiedOIDCAuthenticator_scopes_claim_default(mock_oidc_server, well_known_url):
+    authenticator = ProxiedOIDCAuthenticator(
+        "tiled", "tiled", well_known_url, device_flow_client_id="tiled-cli",
+    )
+    assert authenticator._scopes_claim == "scp"
 
 
 def test_extract_scopes_empty_scope_is_empty_set():
