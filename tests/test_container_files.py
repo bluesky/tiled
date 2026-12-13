@@ -26,6 +26,22 @@ async def test_excel(tmpdir):
 
 
 @pytest.mark.asyncio
+async def test_excel_distinct(tmpdir):
+    # A registered Excel file is a container node backed by a data source, so
+    # distinct() is delegated to the underlying adapter (ExcelAdapter).
+    df = pandas.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
+    with pandas.ExcelWriter(tmpdir / "spreadsheet.xlsx") as writer:
+        df.to_excel(writer, sheet_name="Sheet1")
+        df.to_excel(writer, sheet_name="Sheet2")
+    catalog = in_memory(readable_storage=[tmpdir])
+    with Context.from_app(build_app(catalog)) as context:
+        client = from_context(context)
+        await register(client, tmpdir)
+        distinct = client["spreadsheet"].distinct(structure_families=True, counts=True)
+        assert distinct["structure_families"] == [{"value": "table", "count": 2}]
+
+
+@pytest.mark.asyncio
 async def test_zarr_array(tmpdir):
     z = zarr.open(
         str(tmpdir / "za.zarr"), mode="w", shape=(3,), chunks=(3,), dtype="i4"
