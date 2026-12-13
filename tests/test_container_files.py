@@ -37,9 +37,7 @@ async def test_excel_distinct(tmpdir):
     with Context.from_app(build_app(catalog)) as context:
         client = from_context(context)
         await register(client, tmpdir)
-        distinct = client["spreadsheet"].distinct(
-            structure_families=True, counts=True
-        )
+        distinct = client["spreadsheet"].distinct(structure_families=True, counts=True)
         assert distinct["structure_families"] == [{"value": "table", "count": 2}]
 
 
