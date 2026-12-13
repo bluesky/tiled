@@ -3,6 +3,14 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `distinct()` on a container node backed by a data source (e.g. a registered
+  Excel file) no longer fails with an `AttributeError` caused by a typo in the
+  delegated method name.
+
 ## v0.2.24 (2026-12-12)
 
 ### Security
