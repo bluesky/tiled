@@ -52,7 +52,7 @@ axiosInstance.interceptors.response.use(
 );
 
 type SearchResponse =
-  components["schemas"]["Response_List_tiled.server.router.Resource_NodeAttributes__dict__dict____PaginationLinks__dict_"];
+  components["schemas"]["Response_list_Resource_NodeAttributes__dict__dict___PaginationLinks_dict_"];
 
 export const search = async (
   apiURL: string,
@@ -108,7 +108,7 @@ export const metadata = async (
   signal: AbortSignal,
   fields: string[] = [],
 ): Promise<
-  components["schemas"]["Response_Resource_NodeAttributes__dict__dict___dict__dict_"]
+  components["schemas"]["Response_Resource_NodeAttributes__dict__dict__dict_dict_"]
 > => {
   const response = await axiosInstance.get(
     `${apiURL}/metadata/${segments.join("/")}?fields=${fields.join(

@@ -12,7 +12,8 @@
     "test:run": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test-watch": "vitest watch",
-    "type-check": "tsc --noEmit"
+    "type-check": "tsc --noEmit",
+    "generate-schema": "node scripts/generate-schema.mjs"
   },
   "dependencies": {
     "@base-ui-components/react": "^1.0.0-beta.2",

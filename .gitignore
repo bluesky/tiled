@@ -22,6 +22,7 @@ docs/source/getting-started/top_right_corner.png
 /web-frontend/dist
 
 /web-frontend/node_modules
+/web-frontend/scripts/codegen/node_modules
 
 # pytest
 .pytest_cache/

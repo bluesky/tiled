@@ -131,7 +131,7 @@ interface IProps {
   segments: string[];
   item: any;
   link: string;
-  structure: components["schemas"]["Structure"];
+  structure: components["schemas"]["ArrayStructure"];
 }
 
 const LIMIT = 1000; // largest number of 1D elements we will request and display at once

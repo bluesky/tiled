@@ -15,7 +15,7 @@ interface NodeContentsProps {
 const NodeContents: React.FunctionComponent<NodeContentsProps> = (props) => {
   const settings = useContext(SettingsContext);
   const [items, setItems] = useState<
-    components["schemas"]["Resource_NodeAttributes__dict__dict_"][]
+    components["schemas"]["Resource_NodeAttributes_dict_dict_"][]
   >([]);
   useEffect(() => {
     const controller = new AbortController();

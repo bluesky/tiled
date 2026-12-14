@@ -26,7 +26,7 @@ interface Spec {
 }
 
 interface IProps {
-  items: components["schemas"]["Resource_NodeAttributes__dict__dict_"][];
+  items: components["schemas"]["Resource_NodeAttributes_dict_dict_"][];
   specs: string[];
   columns: Column[];
   defaultColumns: string[];
@@ -63,7 +63,7 @@ const Contents: React.FunctionComponent<IProps> = (props) => {
   );
   const [pageSize, setPageSize] = React.useState<number>(DEFAULT_PAGE_SIZE);
   const rows = props.items.map(
-    (item: components["schemas"]["Resource_NodeAttributes__dict__dict_"]) => {
+    (item: components["schemas"]["Resource_NodeAttributes_dict_dict_"]) => {
       const row: { [key: string]: any } = {};
       row.id = item.id;
       props.columns.map((column) => {
@@ -76,7 +76,7 @@ const Contents: React.FunctionComponent<IProps> = (props) => {
   type IdToAncestors = { [key: string]: string[] };
   const idsToAncestors: IdToAncestors = {};
   props.items.map(
-    (item: components["schemas"]["Resource_NodeAttributes__dict__dict_"]) => {
+    (item: components["schemas"]["Resource_NodeAttributes_dict_dict_"]) => {
       idsToAncestors[item.id as string] = item.attributes.ancestors;
       return null;
     },

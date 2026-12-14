@@ -27,7 +27,7 @@ describe("DownloadArray", () => {
     name: "test-array",
     structureFamily: "array" as const,
     structure: { shape: [100, 50, 25] },
-    specs: ["json"],
+    specs: [{ name: "json" }],
     link: "/api/array/test",
   };
 

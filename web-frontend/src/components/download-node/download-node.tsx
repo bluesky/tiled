@@ -1,11 +1,12 @@
 import * as React from "react";
+import { components } from "../../openapi_schemas";
 
 import Alert from "@mui/material/Alert";
 
 interface DownloadNodeProps {
   name: string;
   structureFamily: string;
-  specs: string[];
+  specs: components["schemas"]["Spec-Output"][];
   link: string;
 }
 

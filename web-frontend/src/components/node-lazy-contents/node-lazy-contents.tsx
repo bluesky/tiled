@@ -161,12 +161,12 @@ const NodeLazyContents: React.FunctionComponent<NodeLazyContentsProps> = (
         const newItems = data.data!;
         const newIdsToAncestors: IdsToAncestors = {};
         newItems.forEach(
-          (item: components["schemas"]["Resource_NodeAttributes__dict__dict_"]) => {
+          (item: components["schemas"]["Resource_NodeAttributes_dict_dict_"]) => {
             newIdsToAncestors[item.id as string] = item.attributes.ancestors;
           },
         );
         const newRows = newItems.map(
-          (item: components["schemas"]["Resource_NodeAttributes__dict__dict_"]) => {
+          (item: components["schemas"]["Resource_NodeAttributes_dict_dict_"]) => {
             const row: { [key: string]: any } = { id: item.id };
             props.columns.forEach((column) => {
               row[column.field] = item.attributes!.metadata![column.field];

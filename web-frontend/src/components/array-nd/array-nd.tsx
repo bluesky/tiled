@@ -23,7 +23,7 @@ interface IProps {
   segments: string[];
   link: string;
   item: any;
-  structure: components["schemas"]["Structure"];
+  structure: components["schemas"]["ArrayStructure"];
 }
 
 /**
@@ -259,7 +259,7 @@ interface GrayscaleImageDisplayProps {
   link: string;
   cuts: number[];
   stride: number;
-  structure: components["schemas"]["Structure"];
+  structure: components["schemas"]["ArrayStructure"];
   colormap: ColormapName;
   logScale: boolean;
   onFirstLoad?: (settings: { logScale: boolean; colormap: ColormapName }) => void;
