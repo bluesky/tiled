@@ -235,8 +235,13 @@ jobs:
         load: true
         push: false
         tags: ${{ env.TEST_TAG }}
+        # Do not export the cache here. This build is amd64 only, and its
+        # export would replace the multi-arch cache written by the step
+        # above, so the next run would rebuild every arm64 layer.
         cache-from: type=gha
-        cache-to: type=gha,mode=max
+        # The same build args as above, so every layer comes from that build.
+        build-args: |
+          TILED_VERSION=${{ steps.version.outputs.TILED_VERSION }}
 
     - name: Validate container
       run: |

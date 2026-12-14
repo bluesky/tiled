@@ -3,6 +3,14 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Maintenance
+
+- The CI container build keeps its arm64 layers cached between runs. The
+  amd64-only test build overwrote the shared cache, so every run rebuilt
+  the arm64 image from scratch under emulation.
+
 ## v0.2.24 (2026-12-12)
 
 ### Security
