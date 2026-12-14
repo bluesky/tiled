@@ -2,6 +2,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import React from "react";
 import { vi, describe, expect, it, beforeEach } from "vitest";
 import ArrayND from "../array-nd/array-nd";
+import { components } from "../../openapi_schemas";
 
 vi.mock("@mui/material/useMediaQuery", () => ({
   default: () => false,
@@ -59,8 +60,10 @@ describe("ArrayND", () => {
     item: {},
     structure: {
       shape: [5, 4, 3, 2],
+      chunks: [[5], [4], [3], [2]],
+      resizable: false,
       data_type: { kind: "f", itemsize: 4, endianness: "little" },
-    },
+    } satisfies components["schemas"]["ArrayStructure"],
   };
 
   // -------------------------------------------------------------------------

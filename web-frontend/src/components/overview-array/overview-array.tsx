@@ -13,7 +13,7 @@ interface IProps {
   segments: string[];
   item: any;
   link: string;
-  structure: components["schemas"]["Structure"];
+  structure: components["schemas"]["ArrayStructure"];
 }
 
 const ArrayOverview: React.FunctionComponent<IProps> = (props) => {

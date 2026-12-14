@@ -3,6 +3,23 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `npm run generate-schema` in `web-frontend/` regenerates the web UI's
+  TypeScript types (`src/openapi_schemas.ts`) from the server's OpenAPI
+  specification, without a running server, using uv or pixi. CI fails if the
+  committed types are out of date.
+
+### Fixed
+
+- The web UI's TypeScript types were years out of date: they now cover every
+  structure family, including `awkward`, `sparse`, `ragged` and `bytes`, and
+  match the server's current models.
+- The pixi `server` environment lacked `stamina`, which the server imports, so
+  tiled's server code could not be imported in it.
+
 ## v0.2.24 (2026-12-12)
 
 ### Security

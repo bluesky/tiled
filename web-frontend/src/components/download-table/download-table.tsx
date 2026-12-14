@@ -1,4 +1,5 @@
 import * as React from "react";
+import { components } from "../../openapi_schemas";
 
 import { Download, Format } from "../download-core/download-core";
 
@@ -15,7 +16,7 @@ interface DownloadTableProps {
   name: string;
   structureFamily: string;
   structure: any;
-  specs: string[];
+  specs: components["schemas"]["Spec-Output"][];
   partition_link: string;
   full_link: string;
 }

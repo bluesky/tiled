@@ -1,0 +1,9 @@
+{
+  "name": "tiled-ui-codegen",
+  "private": true,
+  "description": "Pinned tools for generating src/openapi_schemas.ts. Kept apart from the UI's package.json because openapi-typescript needs TypeScript 5's compiler API, which TypeScript 7 does not provide.",
+  "devDependencies": {
+    "openapi-typescript": "7.13.0",
+    "typescript": "5.9.3"
+  }
+}

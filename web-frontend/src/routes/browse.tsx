@@ -158,7 +158,7 @@ interface IProps {
 interface DispatchProps {
   segments: string[];
   item:
-    | components["schemas"]["Response_Resource_NodeAttributes__dict__dict___dict__dict_"]
+    | components["schemas"]["Response_Resource_NodeAttributes__dict__dict__dict_dict_"]
     | undefined;
 }
 
@@ -176,7 +176,7 @@ export const DownloadDispatch: React.FunctionComponent<DispatchProps> = (
           <DownloadNode
             name={props.item.data!.id}
             structureFamily={structureFamily}
-            specs={attributes.specs as string[]}
+            specs={attributes.specs ?? []}
             link={props.item.data!.links!.full! as string}
           />
         );
@@ -186,7 +186,7 @@ export const DownloadDispatch: React.FunctionComponent<DispatchProps> = (
             name={props.item.data!.id}
             structureFamily={structureFamily}
             structure={attributes.structure!}
-            specs={attributes.specs as string[]}
+            specs={attributes.specs ?? []}
             link={props.item.data!.links!.full! as string}
           />
         );
@@ -196,7 +196,7 @@ export const DownloadDispatch: React.FunctionComponent<DispatchProps> = (
             name={props.item.data!.id}
             structureFamily={structureFamily}
             structure={attributes.structure!}
-            specs={attributes.specs as string[]}
+            specs={attributes.specs ?? []}
             full_link={props.item.data!.links!.full! as string}
             partition_link={props.item.data!.links!.partition! as string}
           />
@@ -257,7 +257,11 @@ export const OverviewDispatch: React.FunctionComponent<DispatchProps> = (
             segments={props.segments}
             item={props.item}
             link={props.item.data!.links!.full as string}
-            structure={props.item.data!.attributes!.structure!}
+            // The OpenAPI schema types `structure` as a union of every
+            // structure family's model; for an array it is ArrayStructure.
+            structure={
+              attributes.structure as components["schemas"]["ArrayStructure"]
+            }
           />
         );
       case "table":
@@ -296,7 +300,7 @@ export const NodeTabs: React.FunctionComponent<IProps> = (props) => {
   };
   const [item, setItem] =
     useState<
-      components["schemas"]["Response_Resource_NodeAttributes__dict__dict___dict__dict_"]
+      components["schemas"]["Response_Resource_NodeAttributes__dict__dict__dict_dict_"]
     >();
   useEffect(() => {
     setTabValue(0);
@@ -323,7 +327,7 @@ export const NodeTabs: React.FunctionComponent<IProps> = (props) => {
   }, [props.segments]);
   const [fullItem, setFullItem] =
     useState<
-      components["schemas"]["Response_Resource_NodeAttributes__dict__dict___dict__dict_"]
+      components["schemas"]["Response_Resource_NodeAttributes__dict__dict__dict_dict_"]
     >();
   useEffect(() => {
     const controller = new AbortController();
