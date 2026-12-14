@@ -3,6 +3,14 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Maintenance
+
+- CI runs pytest with one xdist worker per logical CPU instead of per
+  physical core, and the documentation build runs once per pull request
+  and cancels superseded runs.
+
 ## v0.2.24 (2026-12-12)
 
 ### Security
