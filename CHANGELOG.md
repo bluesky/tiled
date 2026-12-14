@@ -8,8 +8,7 @@ Write the date in place of the "Unreleased" in the case a new version is release
 ### Maintenance
 
 - Run the CI and documentation workflows on the `merge_group` event, so pull
-  requests can be merged through GitHub's merge queue. See the new
-  "Merge Queue" page under Explanations for why and how to enable it.
+  requests can be merged through GitHub's merge queue.
 
 ## v0.2.24 (2026-12-12)
 
