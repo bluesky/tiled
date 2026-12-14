@@ -201,7 +201,7 @@ jobs:
           - arch: amd64
             runner: ubuntu-latest
           - arch: arm64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
     - name: Checkout
@@ -210,10 +210,16 @@ jobs:
         fetch-depth: 0  # get full history for `git describe` to produce version
 
     - name: Install Container Canary
-      if: matrix.arch == 'amd64'
+      env:
+        CANARY_VERSION: v0.5.0
       run: |
-        curl -L https://github.com/NVIDIA/container-canary/releases/download/v0.2.1/canary_linux_amd64 > /usr/local/bin/canary
-        chmod +x /usr/local/bin/canary
+        cd "$RUNNER_TEMP"
+        asset=canary_linux_${{ matrix.arch }}
+        base=https://github.com/NVIDIA/container-canary/releases/download/$CANARY_VERSION
+        curl -fsSL "$base/$asset" -o "$asset"
+        curl -fsSL "$base/$asset.sha256sum" -o "$asset.sha256sum"
+        sha256sum --check --strict "$asset.sha256sum"
+        sudo install -m 0755 "$asset" /usr/local/bin/canary
 
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
@@ -233,9 +239,8 @@ jobs:
         context: .
         file: Containerfile
         platforms: linux/${{ matrix.arch }}
-        # Load the amd64 image into Docker for Container Canary, which
-        # publishes no linux/arm64 binary; arm64 is only built.
-        load: ${{ matrix.arch == 'amd64' }}
+        # Load the image into Docker so Container Canary can run it.
+        load: true
         push: false
         tags: ${{ env.TEST_TAG }}
         # One cache scope per platform, so the two jobs don't overwrite
@@ -246,6 +251,5 @@ jobs:
           TILED_VERSION=${{ steps.version.outputs.TILED_VERSION }}
 
     - name: Validate container
-      if: matrix.arch == 'amd64'
       run: |
         canary validate --file canary-validator.yml ${{ env.TEST_TAG }}
