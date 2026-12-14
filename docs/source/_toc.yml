@@ -69,6 +69,7 @@ subtrees:
             - file: explanations/lineage
             - file: explanations/storage-database
             - file: explanations/graphs
+            - file: explanations/merge-queue
   - entries:
       - file: reference/index
         subtrees:

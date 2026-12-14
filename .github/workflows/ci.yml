@@ -6,6 +6,9 @@ concurrency:
 
 on:
   pull_request:
+  # Run when a pull request enters the merge queue, so required checks report
+  # on the queue's temporary merge commit. See docs/source/explanations/merge-queue.md.
+  merge_group:
   push:
     branches:
     - main

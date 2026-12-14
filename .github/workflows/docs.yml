@@ -1,6 +1,13 @@
 name: Documentation
 
-on: [push, pull_request]
+on:
+  push:
+    # The merge queue pushes temporary gh-readonly-queue/* branches; the
+    # merge_group trigger below already covers them.
+    branches-ignore:
+    - 'gh-readonly-queue/**'
+  pull_request:
+  merge_group:
 
 jobs:
   build:
