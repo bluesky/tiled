@@ -114,6 +114,10 @@ jobs:
         set -vxeuo pipefail
         uv run pytest -v --durations=25 --cov=tiled --cov-report=term-missing --cov-report=xml:cov.xml
       env:
+        # Measure coverage with sys.monitoring (PEP 669), which is much cheaper
+        # than the default trace hook. coverage.py already does this by default
+        # on 3.14; sys.monitoring does not exist on 3.11, so keep ctrace there.
+        COVERAGE_CORE: ${{ matrix.python-version == '3.11' && 'ctrace' || 'sysmon' }}
         # Provide test suite with PostgreSQL and Redis databases to use.
         TILED_TEST_POSTGRESQL_URI: postgresql://postgres:secret@localhost:5432
         TILED_TEST_REDIS: redis://localhost:6379
