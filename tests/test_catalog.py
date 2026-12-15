@@ -1,7 +1,10 @@
 import asyncio
+import collections
 import os
 import random
 import string
+import subprocess
+import sys
 import time
 from contextlib import closing
 from dataclasses import asdict
@@ -21,7 +24,7 @@ import tifffile
 import xarray
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from sqlalchemy import event, text
+from sqlalchemy import event, insert, text
 from sqlalchemy.dialects import postgresql as postgresql_dialect
 from sqlalchemy.dialects import sqlite as sqlite_dialect
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -29,7 +32,12 @@ from sqlalchemy.pool import AsyncAdaptedQueuePool, QueuePool, StaticPool
 from starlette.status import HTTP_409_CONFLICT
 
 from tiled.access_control.access_policies import DummyAccessPolicy
-from tiled.access_control.protocols import ApprovedAccessTags
+from tiled.access_control.caching import CompiledTagsCache
+from tiled.access_control.protocols import (
+    ApprovedAccessTags,
+    compiled_tags_version,
+    mark_compiled_tags_changed,
+)
 from tiled.adapters.csv import CSVAdapter
 from tiled.adapters.dataframe import ArrayAdapter
 from tiled.adapters.tiff import TiffAdapter
@@ -40,16 +48,20 @@ from tiled.catalog.adapter import (
     CatalogContainerAdapter,
     WouldDeleteData,
     _access_tags_predicate,
+    _resolve_access_tags,
     is_unique_violation,
 )
+from tiled.catalog.core import access_tag_ids_by_name
 from tiled.catalog.explain import record_explanations
 from tiled.client import Context, from_context
 from tiled.client.register import register
 from tiled.client.utils import ClientError
 from tiled.client.xarray import write_xarray_dataset
+from tiled.graph.store import _resolve_access_tag_ids_for_write
 from tiled.queries import AccessTagsFilter, Eq, Key
 from tiled.server.app import build_app, build_app_from_config
 from tiled.server.schemas import Asset, DataSource, Management
+from tiled.server.utils import filter_for_access
 from tiled.storage import SQLStorage, get_storage, parse_storage, sanitize_uri
 from tiled.structures.array import ArrayStructure, BuiltinDtype
 from tiled.structures.core import StructureFamily
@@ -1670,3 +1682,295 @@ def test_access_predicate_uses_in_list_on_sqlite():
         )
     )
     assert "IN (1, 2)" in sql
+
+
+# ---- Resolved access-tag-id cache ----
+# Companion to the granted-tags cache tests in test_access_policy.py.
+
+
+class FakeTimer:
+    "A clock that only moves when told to."
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def record_access_tags_statements(adapter):
+    "Record (statement, parameters) of every query on access_tags from here on."
+    statements = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        if "access_tags" in statement:
+            statements.append((statement, parameters))
+
+    event.listen(adapter.context.engine.sync_engine, "before_cursor_execute", record)
+    return statements
+
+
+async def insert_access_tags(adapter, names):
+    async with adapter.context.session() as db:
+        await db.execute(
+            insert(catalog_orm.AccessTag.__table__),
+            [{"name": name, "is_public": False} for name in names],
+        )
+        await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_resolved_tag_ids_cached_per_catalog_context(tmpdir):
+    "Two catalogs with different id spaces must not share resolved ids."
+    # Distinct named in-memory databases: with the plain ':memory:' URI both
+    # adapters would share one pooled engine (and thus one database).
+    adapter_a = in_memory(
+        named_memory="acl_cache_a", writable_storage=str(tmpdir / "a")
+    )
+    adapter_b = in_memory(
+        named_memory="acl_cache_b", writable_storage=str(tmpdir / "b")
+    )
+    try:
+        for adapter, names in [
+            (adapter_a, ["tag_one", "tag_two"]),
+            (adapter_b, ["tag_two", "tag_one"]),  # reversed insert order: ids differ
+        ]:
+            await adapter.startup()
+            async with adapter.context.session() as db:
+                for name in names:
+                    await db.execute(
+                        insert(catalog_orm.AccessTag.__table__).values(
+                            name=name, is_public=False
+                        )
+                    )
+                await db.commit()
+        ids_a = await adapter_a.resolve_access_tag_ids(["tag_one"])
+        ids_b = await adapter_b.resolve_access_tag_ids(["tag_one"])
+        assert ids_a != ids_b  # different id spaces, correctly isolated
+        # Second resolution is a cache hit: the same (immutable) tuple.
+        assert await adapter_a.resolve_access_tag_ids(["tag_one"]) is ids_a
+        assert isinstance(ids_a, tuple)
+    finally:
+        await adapter_a.shutdown()
+        await adapter_b.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_resolved_tag_ids_cache_hit_issues_no_query(a):
+    await insert_access_tags(a, ["tag_one", "tag_two"])
+    statements = record_access_tags_statements(a)
+    ids = await a.resolve_access_tag_ids(["tag_one", "tag_two"])
+    assert len(ids) == 2
+    assert ids == tuple(sorted(ids))
+    assert len(statements) == 1
+    # The same names in another order (and repeated) are the same entry.
+    assert await a.resolve_access_tag_ids(["tag_two", "tag_one", "tag_two"]) is ids
+    assert len(statements) == 1
+    # Other names are not.
+    assert await a.resolve_access_tag_ids(["tag_one"]) != ids
+    assert len(statements) == 2
+    assert await a.resolve_access_tag_ids([]) == ()
+    assert len(statements) == 2
+
+
+@pytest.mark.asyncio
+async def test_resolved_tag_ids_cache_expires(a):
+    timer = FakeTimer()
+    a.context.access_tag_ids_cache = CompiledTagsCache(64, 60, timer=timer)
+    await insert_access_tags(a, ["tag_one"])
+    statements = record_access_tags_statements(a)
+    ids = await a.resolve_access_tag_ids(["tag_one"])
+    timer.now += 59
+    assert await a.resolve_access_tag_ids(["tag_one"]) is ids
+    assert len(statements) == 1  # still fresh
+    timer.now += 2  # past the 60 s window; a hit does NOT extend it
+    assert await a.resolve_access_tag_ids(["tag_one"]) == ids
+    assert len(statements) == 2
+
+
+@pytest.mark.asyncio
+async def test_resolved_tag_ids_cache_invalidated_by_version_change(a):
+    await insert_access_tags(a, ["tag_one"])
+    statements = record_access_tags_statements(a)
+    ids = await a.resolve_access_tag_ids(["tag_one"])
+    mark_compiled_tags_changed()
+    assert await a.resolve_access_tag_ids(["tag_one"]) == ids
+    assert len(statements) == 2
+
+
+@pytest.mark.asyncio
+async def test_resolved_tag_ids_cache_disabled_with_zero_ttl(a):
+    a.context.access_tag_ids_cache = CompiledTagsCache(64, 0)
+    await insert_access_tags(a, ["tag_one"])
+    statements = record_access_tags_statements(a)
+    ids = await a.resolve_access_tag_ids(["tag_one"])
+    assert len(ids) == 1
+    assert await a.resolve_access_tag_ids(["tag_one"]) == ids
+    assert len(statements) == 2
+    assert len(a.context.access_tag_ids_cache) == 0
+
+
+@pytest.mark.parametrize(
+    ("value", "accepted"),
+    [("0", True), ("2.5", True), ("-1", False), ("nan", False), ("soon", False)],
+)
+def test_access_tag_ids_cache_ttl_environment_variable(value, accepted):
+    "The TTL is read when the module is imported, so check it in a new process."
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from tiled.catalog import adapter; print(adapter.ACCESS_TAG_IDS_CACHE_TTL)",
+        ],
+        env={**os.environ, "TILED_ACCESS_TAG_IDS_CACHE_TTL": value},
+        capture_output=True,
+        text=True,
+    )
+    if accepted:
+        assert result.returncode == 0, result.stderr
+        assert float(result.stdout) == float(value)
+    else:
+        assert result.returncode != 0
+        assert "ValueError" in result.stderr
+
+
+@pytest.mark.asyncio
+async def test_resolved_tag_ids_not_cached_when_tags_change_during_lookup(
+    a, monkeypatch
+):
+    "Ids read just before a recompile finished must not be served after it."
+    await insert_access_tags(a, ["tag_one"])
+    lookups = []
+
+    async def lookup_during_recompile(connection, names):
+        result = await access_tag_ids_by_name(connection, names)
+        lookups.append(names)
+        if len(lookups) == 1:
+            mark_compiled_tags_changed()
+        return result
+
+    monkeypatch.setattr(
+        "tiled.catalog.adapter.access_tag_ids_by_name", lookup_during_recompile
+    )
+    ids = await a.resolve_access_tag_ids(["tag_one"])
+    assert await a.resolve_access_tag_ids(["tag_one"]) == ids
+    assert len(lookups) == 2  # the first result was not cached
+    assert await a.resolve_access_tag_ids(["tag_one"]) == ids
+    assert len(lookups) == 2  # the second was
+
+
+async def register_by_catalog_write(adapter, names):
+    async with adapter.context.session() as db:
+        await _resolve_access_tags(db, names)
+        await db.commit()
+
+
+async def register_by_graph_write(adapter, names):
+    async with adapter.context.engine.begin() as conn:
+        await _resolve_access_tag_ids_for_write(conn, names)
+
+
+@pytest.mark.parametrize(
+    "register_tags", [register_by_catalog_write, register_by_graph_write]
+)
+@pytest.mark.asyncio
+async def test_resolved_tag_ids_include_newly_registered_tag_at_once(a, register_tags):
+    """
+    A tag row registered by a write is used by the very next resolution.
+
+    A principal's tag has no row until the principal's first write (or the
+    next compiler run). Reads before that resolve the tag to nothing. If
+    that result were served from the cache after the write, the principal
+    could not see what they just wrote.
+    """
+    names = ["public", "user:dave"]
+    before = await a.resolve_access_tag_ids(names)
+    assert len(before) == 1  # only 'public' has a row
+
+    statements = record_access_tags_statements(a)
+    assert await a.resolve_access_tag_ids(names) is before
+    # The name that has an id was served from the cache; only the name
+    # without a row was looked up again.
+    ((_, parameters),) = statements
+    assert "user:dave" in repr(parameters)
+    assert "public" not in repr(parameters)
+
+    version = compiled_tags_version()
+    await register_tags(a, ["user:dave"])
+    after = await a.resolve_access_tag_ids(names)
+    assert len(after) == 2
+    assert set(before) < set(after)
+    # This needs no invalidation, so it works across server processes too.
+    assert compiled_tags_version() == version
+
+    # Every name has a row now: later calls are plain cache hits.
+    statements.clear()
+    assert await a.resolve_access_tag_ids(names) is after
+    assert statements == []
+
+
+@pytest.mark.asyncio
+async def test_resolved_tag_ids_ignore_rolled_back_registration(a):
+    names = ["public", "user:erin"]
+    before = await a.resolve_access_tag_ids(names)
+    async with a.context.session() as db:
+        await _resolve_access_tags(db, ["user:erin"])
+        await db.rollback()
+    assert await a.resolve_access_tag_ids(names) is before
+    # The name is still looked for, and found once a write commits.
+    await register_by_catalog_write(a, ["user:erin"])
+    assert len(await a.resolve_access_tag_ids(names)) == 2
+
+
+class OwnTagOnlyPolicy:
+    "Grants a principal only the nodes that carry the principal's own tag."
+
+    def __init__(self, tag):
+        self.tag = tag
+
+    async def allowed_scopes(self, node, principal, authn_access_tags, authn_scopes):
+        return {"read:metadata"}
+
+    async def filters(self, node, principal, authn_access_tags, authn_scopes, scopes):
+        return [AccessTagsFilter([self.tag])]
+
+
+@pytest.mark.asyncio
+async def test_first_write_visible_through_another_servers_cache(tmpdir):
+    """
+    A principal's first node is visible at once from every server process.
+
+    Two adapters on one database stand for two server processes, each with
+    its own cache. The principal reads through one (which caches that their
+    tag resolves to nothing), writes through the other (which registers the
+    tag), and then reads through the first again.
+    """
+    reader = in_memory(named_memory="acl_two_servers", writable_storage=str(tmpdir))
+    writer = in_memory(named_memory="acl_two_servers", writable_storage=str(tmpdir))
+    assert reader.context is not writer.context
+    assert (
+        reader.context.access_tag_ids_cache is not writer.context.access_tag_ids_cache
+    )
+    policy = OwnTagOnlyPolicy("user:frank")
+    metrics = collections.defaultdict(lambda: collections.defaultdict(float))
+
+    async def visible_to_frank(adapter, key):
+        filtered = await filter_for_access(
+            adapter, policy, None, None, set(), ["read:metadata"], metrics
+        )
+        return key in await filtered.keys_range(0, None)
+
+    try:
+        await reader.startup()
+        await writer.startup()
+        assert not await visible_to_frank(reader, "first_node")
+
+        await writer.create_node(
+            StructureFamily.container, {}, key="first_node", access_tags=["user:frank"]
+        )
+
+        assert await visible_to_frank(writer, "first_node")
+        assert await visible_to_frank(reader, "first_node")
+    finally:
+        await reader.shutdown()
+        await writer.shutdown()

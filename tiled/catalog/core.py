@@ -183,6 +183,26 @@ async def resolve_access_tag_ids(connection, names):
     return list(result.scalars().all())
 
 
+async def access_tag_ids_by_name(connection, names: Iterable[str]) -> dict[str, int]:
+    """
+    Map access-tag names to their integer IDs.
+
+    A name that has no row is left out of the result, which tells the caller
+    which of the names do not exist (yet).
+    """
+    names = list(names)
+    if not names:
+        return {}
+    from . import orm
+
+    result = await connection.execute(
+        select(orm.AccessTag.name, orm.AccessTag.id).where(
+            orm.AccessTag.name.in_(names)
+        )
+    )
+    return {name: tag_id for name, tag_id in result}
+
+
 async def check_catalog_database(engine: AsyncEngine):
     """
     Check that the catalog database at `engine` is usable by this server.

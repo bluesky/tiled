@@ -19,6 +19,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Literal,
+    NamedTuple,
     cast,
 )
 from urllib.parse import urlparse
@@ -75,7 +76,8 @@ from tiled.queries import (
     StructureFamilyQuery,
 )
 
-from ..access_control.protocols import normalize_access_tags
+from ..access_control.caching import CompiledTagsCache
+from ..access_control.protocols import compiled_tags_version, normalize_access_tags
 from ..adapters.utils import DataNotReadyError, IncompatibleShapeError
 from ..mimetypes import (
     APACHE_ARROW_FILE_MIME_TYPE,
@@ -135,6 +137,7 @@ from ..utils import (
 )
 from . import orm
 from .core import (
+    access_tag_ids_by_name,
     check_catalog_database,
     initialize_catalog_database,
     initialize_database,
@@ -209,6 +212,27 @@ def file_uris_outside_directories(data_uris, directories):
 # modified within this many seconds. This distinguishes an in-progress
 # streaming append from a write that was aborted and left at rest.
 ARRAY_NOT_READY_WINDOW = float(os.getenv("TILED_ARRAY_NOT_READY_WINDOW", "10.0"))
+
+# How long (in seconds) resolved access-tag ids (name -> id) are cached on the
+# context, and how many distinct tag sets to hold. 0 disables the cache. A
+# name keeps its id unless the access tags compiler removes the tag, so a
+# short TTL bounds the staleness while saving a database round trip per
+# request. See resolve_access_tag_ids.
+ACCESS_TAG_IDS_CACHE_TTL = float(os.getenv("TILED_ACCESS_TAG_IDS_CACHE_TTL", "60"))
+if not ACCESS_TAG_IDS_CACHE_TTL >= 0:  # written this way to reject NaN as well
+    raise ValueError(
+        "TILED_ACCESS_TAG_IDS_CACHE_TTL must be a non-negative number of seconds, "
+        f"not {ACCESS_TAG_IDS_CACHE_TTL!r}."
+    )
+ACCESS_TAG_IDS_CACHE_MAX_SIZE = 64
+
+
+class _ResolvedTagIds(NamedTuple):
+    "An entry of the context's resolved access-tag-ids cache."
+
+    ids: tuple[int, ...]  # sorted ids of the names that have a row
+    missing: frozenset[str]  # the names that had no row when this was resolved
+
 
 # work_mem granted (per transaction, PostgreSQL only) to the asset
 # garbage-collection query in delete_tree. Its hash joins cover the deleted
@@ -368,6 +392,11 @@ class Context:
         self._acquired_storage = []
 
         self.key_maker = key_maker
+        # Cache of resolved access-tag ids, shared by the adapters of this
+        # catalog: {frozenset(names): _ResolvedTagIds}.
+        self.access_tag_ids_cache: CompiledTagsCache[_ResolvedTagIds] = (
+            CompiledTagsCache(ACCESS_TAG_IDS_CACHE_MAX_SIZE, ACCESS_TAG_IDS_CACHE_TTL)
+        )
         adapters_by_mimetype = adapters_by_mimetype or {}
         # If adapters_by_mimetype comes from a configuration file,
         # objects are given as importable strings, like "package.module:Reader".
@@ -672,13 +701,48 @@ class CatalogNodeAdapter:
     async def resolve_access_tag_ids(self, names):
         """Resolve access-tag 'names' to their 'access_tags.id' values.
 
-        Returns a list of integer ids for the names that exist (order is not
-        significant; missing names are simply omitted). Used to build ACL
-        filters that reference 'tag_id' literals instead of joining
-        'access_tags' by name -- see 'access_tags_filter'.
+        Returns a sorted tuple of integer ids for the names that exist (missing
+        names are simply omitted). Used to build ACL filters that reference 'tag_id'
+        literals instead of joining 'access_tags' by name.
+
+        This is a tuple because the result is cached and shared between requests,
+        so it must be immutable. The result is cached on the context (i.e. per
+        catalog database) for ACCESS_TAG_IDS_CACHE_TTL seconds: the ACL filter of
+        a principal with many tags is resolved on every request (and several times
+        per request, once per path segment), while a name keeps its id unless
+        the access tags compiler removes the tag.
+
+        A name can gain a row at any moment, in any server process, because a
+        write registers the tag rows it needs (see register_tag_rows). The
+        names that had no row are therefore looked up again on every call,
+        which is a small query, and everything is resolved afresh as soon as
+        one of them exists. Without this, nodes written with a newly
+        registered tag would stay hidden from their owner until the cached
+        ids expire.
         """
+        if not names:
+            return ()
+        key = frozenset(names)
+        cache = self.context.access_tag_ids_cache
+        # Read the version before querying, so that ids resolved from tags
+        # that change in the meantime are not cached.
+        version = compiled_tags_version()
+        cached = cache.get(key)
+        if cached is not None:
+            if not cached.missing:
+                return cached.ids
+            async with self.context.session() as db:
+                registered_since = await resolve_access_tag_ids(db, cached.missing)
+            if not registered_since:
+                return cached.ids
         async with self.context.session() as db:
-            return await resolve_access_tag_ids(db, names)
+            ids_by_name = await access_tag_ids_by_name(db, key)
+        resolved = _ResolvedTagIds(
+            ids=tuple(sorted(ids_by_name.values())),
+            missing=key.difference(ids_by_name),
+        )
+        cache.put(key, resolved, version)
+        return resolved.ids
 
     async def exact_len(self):
         "Get the exact number of child (or, in deep mode, descendant) nodes."
