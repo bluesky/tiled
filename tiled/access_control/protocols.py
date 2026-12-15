@@ -10,14 +10,16 @@ from ..type_aliases import AccessTags, Filters, Scopes
 PRINCIPAL_TAG_PREFIXES = ("user:", "service:")
 
 # Version counter for the compiled-tag state in the database. Incremented
-# after every in-process change to the compiled tags (a compiler run, or
-# first-time registration of a principal tag row) so that caches of data
-# derived from the compiled tags (the policy's granted-tags cache, the
-# catalog context's resolved tag-id cache) are invalidated immediately
-# within this process.
+# after every compiler run in this process, so that caches of data derived
+# from the compiled tags (the policy's granted-tags cache, the catalog
+# context's resolved tag-id cache; see caching.CompiledTagsCache) are
+# invalidated immediately within this process.
 # Changes made by *other* processes are covered by those caches' TTLs
-# instead. This lives here (rather than in access_tags) because it is needed
-# by modules that cannot import access_tags without a circular import.
+# instead. Tag rows that a write registers (catalog.core.register_tag_rows)
+# are not a change in this sense: they grant nothing, and the tag-id cache
+# looks for them on every call.
+# This lives here (rather than in access_tags) because it is needed by
+# modules that cannot import access_tags without a circular import.
 _COMPILED_TAGS_VERSION = 0
 
 

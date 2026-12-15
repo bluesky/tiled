@@ -124,7 +124,7 @@ def initialize_catalog_database(uri: str) -> bool:
 
 async def register_tag_rows(
     connection: AsyncConnection, access_tag_names: Iterable[str]
-) -> bool:
+) -> None:
     """
     Auto-register bare access tag rows for access_tag_names: all of them for
     ApprovedAccessTags, else only principal tags, which can precede the
@@ -134,14 +134,6 @@ async def register_tag_rows(
     that the row is never observed unassigned and the compiler's retention
     rules will never delete it. (An AsyncSession caller can pass
     `await session.connection()`.)
-
-    Returns True if any new access-tag row was inserted (i.e. the name -> id
-    mapping changed). After the transaction COMMITS, the caller must then
-    invalidate compiled-tag caches with `mark_compiled_tags_changed()`;
-    invalidating before commit would let a concurrent request re-cache the
-    not-yet-visible state under the new version. With ON CONFLICT DO NOTHING,
-    RETURNING yields rows only for actual inserts, so the common case (the
-    rows already exist) changes nothing and must not disturb the caches.
     """
     from ..access_control.protocols import PRINCIPAL_TAG_PREFIXES, ApprovedAccessTags
     from . import orm
@@ -157,7 +149,7 @@ async def register_tag_rows(
     max_length = tags.c.name.type.length
     names = {name for name in access_tag_names if len(name) <= max_length}
     if not names:
-        return False
+        return
 
     # Insert only missing names: on PostgreSQL, ON CONFLICT DO NOTHING
     # consumes an id even when the row exists.
@@ -166,19 +158,17 @@ async def register_tag_rows(
     )
     names -= set(existing.scalars())
     if not names:
-        return False
+        return
 
     if connection.dialect.name == "postgresql":
         from sqlalchemy.dialects.postgresql import insert as upsert
     else:
         from sqlalchemy.dialects.sqlite import insert as upsert
-    result = await connection.execute(
+    await connection.execute(
         upsert(orm.AccessTag)
         .values([{"name": name, "is_public": False} for name in sorted(names)])
         .on_conflict_do_nothing(index_elements=["name"])
-        .returning(orm.AccessTag.__table__.c.id)
     )
-    return result.first() is not None
 
 
 async def resolve_access_tag_ids(connection, names):
@@ -191,6 +181,26 @@ async def resolve_access_tag_ids(connection, names):
         select(orm.AccessTag.id).where(orm.AccessTag.name.in_(list(names)))
     )
     return list(result.scalars().all())
+
+
+async def access_tag_ids_by_name(connection, names: Iterable[str]) -> dict[str, int]:
+    """
+    Map access-tag names to their integer IDs.
+
+    A name that has no row is left out of the result, which tells the caller
+    which of the names do not exist (yet).
+    """
+    names = list(names)
+    if not names:
+        return {}
+    from . import orm
+
+    result = await connection.execute(
+        select(orm.AccessTag.name, orm.AccessTag.id).where(
+            orm.AccessTag.name.in_(names)
+        )
+    )
+    return {name: tag_id for name, tag_id in result}
 
 
 async def check_catalog_database(engine: AsyncEngine):

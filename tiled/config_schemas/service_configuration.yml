@@ -442,9 +442,10 @@ properties:
           ```
 
           The catalog similarly caches the resolution of tag names to tag
-          ids, per catalog database, with the same semantics; its TTL is set
-          by the environment variable `TILED_ACCESS_TAG_IDS_CACHE_TTL`
-          (seconds, default 60).
+          ids, per catalog database, with the same semantics. Its TTL is set
+          separately, by the environment variable
+          `TILED_ACCESS_TAG_IDS_CACHE_TTL` (seconds, default 60, 0 to
+          disable). To turn off all caching of access tags, set both to 0.
       args:
         type: object
         additionalProperties: true
