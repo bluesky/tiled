@@ -7,6 +7,8 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 ### Maintenance
 
+- Run the CI and documentation workflows on the `merge_group` event, so pull
+  requests can be merged through GitHub's merge queue.
 - CI runs pytest with one xdist worker per logical CPU instead of per
   physical core, and the documentation build runs once per pull request
   and cancels superseded runs.
