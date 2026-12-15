@@ -10,6 +10,8 @@ Write the date in place of the "Unreleased" in the case a new version is release
 - CI runs pytest with one xdist worker per logical CPU instead of per
   physical core, and the documentation build runs once per pull request
   and cancels superseded runs.
+- Add a `.github/CODEOWNERS` file so that reviewers are requested
+  automatically for the parts of the codebase they maintain.
 
 ## v0.2.24 (2026-12-12)
 
