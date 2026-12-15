@@ -11,7 +11,10 @@ FROM --platform=$BUILDPLATFORM docker.io/node:26.13.0-alpine AS web_frontend_bui
 WORKDIR /src
 # Install deps from the lockfile alone so editing UI source does not re-run npm.
 COPY web-frontend/package.json web-frontend/package-lock.json ./
-RUN set -ex && npm ci
+# The cache mount keeps npm's download cache between builds on the same
+# builder, so a changed lockfile re-downloads only what changed.
+RUN --mount=type=cache,target=/root/.npm \
+    set -ex && npm ci
 COPY web-frontend .
 RUN set -ex && npm run build
 
@@ -62,7 +65,10 @@ WORKDIR /workspaces/tiled
 # application will run require rerunning this step.
 RUN mkdir src
 COPY pyproject.toml hatch_build.py README.md src
-RUN set -ex && \
+# The cache mount keeps uv's cache between builds on the same builder;
+# UV_LINK_MODE=copy above lets uv install from a separate mount.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    set -ex && \
     uv sync \
         --project src \
         --extra server \
@@ -80,7 +86,8 @@ COPY tiled src/tiled
 ##########################################################################
 
 FROM developer AS app_build
-RUN set -ex && \
+RUN --mount=type=cache,target=/root/.cache/uv \
+    set -ex && \
     uv sync \
         --project src \
         --extra server \
