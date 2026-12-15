@@ -11,6 +11,7 @@ with tables tagged with Spec("xdi", ...). The primary use case is:
 import collections
 import io
 import re
+import zipfile
 
 import pandas
 import pytest
@@ -107,6 +108,50 @@ def _build_tree():
             "plain_table": DataFrameAdapter.from_pandas(
                 XDI_DF.copy(),
                 npartitions=1,
+            ),
+            "xdi_collection": MapAdapter(
+                {
+                    "spectrum_1": DataFrameAdapter.from_pandas(
+                        XDI_DF.copy(),
+                        npartitions=1,
+                        metadata=XDI_METADATA,
+                        specs=[Spec("xdi", version="1.0")],
+                    ),
+                    "ion_chambers": DataFrameAdapter.from_pandas(
+                        XDI_DF[["i0"]].copy(),
+                        npartitions=1,
+                    ),
+                    "nested": MapAdapter(
+                        {
+                            "spectrum_2": DataFrameAdapter.from_pandas(
+                                XDI_DF[["energy", "mutrans"]].copy(),
+                                npartitions=1,
+                                metadata=XDI_METADATA_NO_COMMENTS,
+                                specs=[Spec("xdi", version="1.0")],
+                            ),
+                        }
+                    ),
+                },
+                specs=[Spec("xdi", version="1.0")],
+            ),
+            "xdi_collection_without_spectra": MapAdapter(
+                {
+                    "ion_chambers": DataFrameAdapter.from_pandas(
+                        XDI_DF[["i0"]].copy(),
+                        npartitions=1,
+                    ),
+                },
+                specs=[Spec("xdi", version="1.0")],
+            ),
+            "plain_collection": MapAdapter(
+                {
+                    "spectrum": DataFrameAdapter.from_pandas(
+                        XDI_DF.copy(),
+                        npartitions=1,
+                        metadata=XDI_METADATA,
+                        specs=[Spec("xdi", version="1.0")],
+                    ),
+                },
             ),
         }
     )
@@ -344,6 +389,139 @@ def test_xdi_format_alias(client):
     assert _export_to_string(client["xdi_table"], format="xdi") == _export_to_string(
         client["xdi_table"], format="application/x-xdi"
     )
+
+
+# ---------------------------------------------------------------------------
+# Tests: ZIP archive export for XDI-tagged containers
+# ---------------------------------------------------------------------------
+
+
+def test_xdi_container_exports_tagged_tables_as_zip(client):
+    """An XDI-tagged container exports only XDI-tagged table descendants."""
+    buffer = io.BytesIO()
+    client["xdi_collection"].export(buffer, format="application/x-xdi+zip")
+
+    buffer.seek(0)
+    with zipfile.ZipFile(buffer) as archive:
+        assert archive.namelist() == ["spectrum_1.xdi", "nested/spectrum_2.xdi"]
+        assert archive.read("spectrum_1.xdi").startswith(b"# XDI/1.0 GSE/1.0\n")
+        spectrum_2 = archive.read("nested/spectrum_2.xdi").decode()
+        assert spectrum_2.startswith("# XDI/1.0\n")
+        assert "# energy mutrans" in spectrum_2
+
+
+def test_xdi_zip_export_requires_tagged_descendant_table(client):
+    """An XDI-tagged container with no XDI tables fails with a clear error."""
+    with pytest.raises(ClientError, match="no descendant tables are tagged"):
+        _export_to_string(
+            client["xdi_collection_without_spectra"], format="application/x-xdi+zip"
+        )
+
+
+def test_untagged_container_cannot_export_xdi_zip(client):
+    """An untagged container cannot request the XDI ZIP media type."""
+    with pytest.raises(ClientError):
+        _export_to_string(client["plain_collection"], format="application/x-xdi+zip")
+
+
+def test_xdi_zip_filename_inference(client, tmp_path):
+    path = tmp_path / "spectra.xdi.zip"
+    client["xdi_collection"].export(path)
+    with zipfile.ZipFile(path) as archive:
+        assert archive.namelist() == ["spectrum_1.xdi", "nested/spectrum_2.xdi"]
+
+
+def test_xdi_zip_explicit_format_overrides_filename(client, tmp_path):
+    path = tmp_path / "spectra.zip"
+    client["xdi_collection"].export(path, format="application/x-xdi+zip")
+    assert zipfile.is_zipfile(path)
+
+
+def test_xdi_zip_accept_header(client):
+    response = client.context.http_client.get(
+        client["xdi_collection"].item["links"]["full"],
+        headers={"Accept": "application/x-xdi+zip"},
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/x-xdi+zip"
+    assert zipfile.is_zipfile(io.BytesIO(response.content))
+
+
+def test_xdi_container_does_not_claim_generic_zip(client, tmp_path):
+    with pytest.raises(ClientError):
+        client["xdi_collection"].export(tmp_path / "spectra.zip")
+
+
+def test_xdi_container_cannot_export_single_file(client):
+    with pytest.raises(ClientError, match="Single-file XDI export requires a table"):
+        _export_to_string(client["xdi_collection"], format="application/x-xdi")
+
+
+def test_xdi_table_cannot_export_zip(client):
+    with pytest.raises(ClientError, match="XDI ZIP export requires a container"):
+        _export_to_string(client["xdi_table"], format="application/x-xdi+zip")
+
+
+@pytest.mark.asyncio
+async def test_xdi_zip_requires_access_filter():
+    from tiled.serialization.xdi import serialize_xdi_zip
+    from tiled.utils import SerializationError
+
+    with pytest.raises(SerializationError, match="requires an access filter"):
+        await serialize_xdi_zip("application/x-xdi+zip", MapAdapter({}), {})
+
+
+@pytest.mark.parametrize(
+    "path, expected",
+    [
+        (("nested", "spectrum"), "nested/spectrum.xdi"),
+        (("..", ".", "a/b\\c"), "_../_./a_b_c.xdi"),
+    ],
+)
+def test_xdi_archive_names(path, expected):
+    from tiled.serialization.xdi import _archive_name
+
+    assert _archive_name(path) == expected
+
+
+@pytest.mark.asyncio
+async def test_xdi_zip_async_listing_and_access_filter():
+    """Exercise catalog-style listing and exclude inaccessible or non-table data."""
+    import numpy
+
+    from tiled.adapters.array import ArrayAdapter
+    from tiled.serialization.xdi import serialize_xdi, serialize_xdi_zip
+    from tiled.utils import ensure_awaitable
+
+    table = DataFrameAdapter.from_pandas(
+        XDI_DF.copy(), npartitions=1, metadata=XDI_METADATA, specs=[Spec("xdi")]
+    )
+
+    class CatalogContainer:
+        structure_family = "container"
+
+        async def items_range(self):
+            return [
+                ("spectrum", table),
+                ("image", ArrayAdapter.from_array(numpy.ones(3))),
+            ]
+
+    root = MapAdapter({"visible": MapAdapter({}), "hidden": MapAdapter({})})
+    visited = []
+
+    async def access_filter(node):
+        visited.append(node)
+        if node is root:
+            return MapAdapter({"visible": CatalogContainer()})
+        return node
+
+    result = await serialize_xdi_zip("application/x-xdi+zip", root, {}, access_filter)
+    with zipfile.ZipFile(io.BytesIO(result)) as archive:
+        assert archive.namelist() == ["visible/spectrum.xdi"]
+        assert archive.read("visible/spectrum.xdi") == serialize_xdi(
+            "application/x-xdi", await ensure_awaitable(table.read), table.metadata()
+        )
+    assert root["hidden"] not in visited
 
 
 # ---------------------------------------------------------------------------

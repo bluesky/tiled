@@ -4,12 +4,11 @@ from collections.abc import MutableMapping
 from copy import copy, deepcopy
 from dataclasses import asdict
 from pathlib import Path
-from typing import Dict, List, Union
 from urllib.parse import parse_qs, urlparse
 
 import json_merge_patch
 import jsonpatch
-import orjson
+import meteorjson as orjson
 from httpx2 import URL
 
 from tiled.client.context import Context
@@ -18,11 +17,17 @@ from ..structures.core import STRUCTURE_TYPES, Spec, StructureFamily
 from ..structures.data_source import DataSource
 from ..utils import UNCHANGED, DictView, ListView, patch_mimetypes, safe_json_dump
 from .metadata_update import apply_update_patch
-from .utils import MSGPACK_MIME_TYPE, handle_error, normalize_specs, retry_context
+from .utils import (
+    MSGPACK_MIME_TYPE,
+    handle_error,
+    normalize_specs,
+    retry_context,
+    should_retry_if_unprocessed,
+)
 
 # TODO: Duplicated from  tiled.type_aliases to prevent importing numpy
 # After #1407 replace AnyAdapter with the BaseClass and remove this redefinition
-JSON_ITEM = Union[str, int, float, bool, Dict[str, "JSON_ITEM"], List["JSON_ITEM"]]
+JSON_ITEM = str | int | float | bool | dict[str, "JSON_ITEM"] | list["JSON_ITEM"]
 
 
 class MetadataRevisions:
@@ -78,6 +83,8 @@ class MetadataRevisions:
                             },
                         )
                     ).json()
+            if not content["data"]:
+                raise IndexError(f"revision index {offset} out of range")
             (result,) = content["data"]
             return result
 
@@ -86,6 +93,7 @@ class MetadataRevisions:
             if offset is None:
                 offset = 0
             if item_.stop is None:
+                limit = None
                 params = f"?page[offset]={offset}"
             else:
                 limit = item_.stop - offset
@@ -105,9 +113,17 @@ class MetadataRevisions:
                     result = content.copy()
                 else:
                     result["data"].extend(content["data"])
+                if limit is not None and len(result["data"]) >= limit:
+                    # The limit caps only the first page, so stop here.
+                    break
                 next_page_url = content["links"]["next"]
 
-            return result["data"]
+            return result["data"][:limit]
+
+    def __iter__(self):
+        # Fetch all the revisions, one page at a time, rather than one request
+        # per revision as iteration over `__getitem__` would.
+        return iter(self[:])
 
     def delete_revision(self, n):
         for attempt in retry_context():
@@ -448,6 +464,7 @@ class BaseClient:
             ATTACHMENT_FILENAME_PLACEHOLDER,
             STREAMING_ACCEPT_ENCODING,
             download,
+            require_relative_path,
         )
 
         urls = []
@@ -474,6 +491,10 @@ class BaseClient:
                     )
                 if asset.is_directory:
                     relative_paths = asset_manifest[asset.id]
+                    # These come from the server and become the paths of the
+                    # downloaded files.
+                    for relative_path in relative_paths:
+                        require_relative_path(relative_path)
                     urls.extend(
                         [
                             URL(
@@ -828,7 +849,14 @@ class BaseClient:
         if drop_revision:
             params["drop_revision"] = True
 
-        for attempt in retry_context():
+        # A JSON Patch may hold operations that are not idempotent, such as
+        # appending to a list, so it is retried only when the server cannot
+        # have processed it. A merge patch sets values, so it can be repeated.
+        if content_type == patch_mimetypes.JSON_PATCH:
+            attempts = retry_context(on=should_retry_if_unprocessed)
+        else:
+            attempts = retry_context()
+        for attempt in attempts:
             with attempt:
                 content = handle_error(
                     self.context.http_client.patch(

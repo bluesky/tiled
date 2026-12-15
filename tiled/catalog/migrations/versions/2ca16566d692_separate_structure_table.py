@@ -8,7 +8,7 @@ Create Date: 2024-01-22 20:44:23.132801
 
 from datetime import datetime
 
-import orjson
+import meteorjson as orjson
 import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.sql import func

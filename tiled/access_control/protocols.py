@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Iterable, Optional, Tuple
+from collections.abc import Iterable
 
 from ..adapters.protocols import BaseAdapter
 from ..server.schemas import Principal
@@ -32,6 +32,10 @@ def mark_compiled_tags_changed():
     _COMPILED_TAGS_VERSION += 1
 
 
+class ApprovedAccessTags(frozenset[str]):
+    "Access tags an access policy approved; only these get new rows on write."
+
+
 def normalize_access_tags(tags: Iterable[str] = ()) -> AccessTags:
     """
     Validate tag names and normalize them to a frozenset.
@@ -43,6 +47,8 @@ def normalize_access_tags(tags: Iterable[str] = ()) -> AccessTags:
         raise TypeError(
             "access tags must be an iterable of strings, not a single string."
         )
+    if isinstance(tags, frozenset):
+        return tags  # keeps ApprovedAccessTags
     return frozenset(tags)
 
 
@@ -51,20 +57,20 @@ class AccessPolicy(ABC):
     async def init_node(
         self,
         principal: Principal,
-        authn_access_tags: Optional[AccessTags],
+        authn_access_tags: AccessTags | None,
         authn_scopes: Scopes,
-        access_tags: Optional[AccessTags] = None,
-    ) -> Tuple[bool, AccessTags]:
+        access_tags: AccessTags | None = None,
+    ) -> tuple[bool, AccessTags]:
         pass
 
     async def modify_node(
         self,
         node: BaseAdapter,
         principal: Principal,
-        authn_access_tags: Optional[AccessTags],
+        authn_access_tags: AccessTags | None,
         authn_scopes: Scopes,
-        access_tags: Optional[AccessTags],
-    ) -> Tuple[bool, AccessTags]:
+        access_tags: AccessTags | None,
+    ) -> tuple[bool, AccessTags]:
         return (False, access_tags or normalize_access_tags())
 
     @abstractmethod
@@ -72,7 +78,7 @@ class AccessPolicy(ABC):
         self,
         node: BaseAdapter,
         principal: Principal,
-        authn_access_tags: Optional[AccessTags],
+        authn_access_tags: AccessTags | None,
         authn_scopes: Scopes,
     ) -> Scopes:
         pass
@@ -82,7 +88,7 @@ class AccessPolicy(ABC):
         self,
         node: BaseAdapter,
         principal: Principal,
-        authn_access_tags: Optional[AccessTags],
+        authn_access_tags: AccessTags | None,
         authn_scopes: Scopes,
         scopes: Scopes,
     ) -> Filters:

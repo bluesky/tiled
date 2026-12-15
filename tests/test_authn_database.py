@@ -1,4 +1,5 @@
-from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import event
@@ -6,7 +7,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.future import select
 
 from tiled.authn_database import orm
-from tiled.authn_database.core import create_user, initialize_database, purge_expired
+from tiled.authn_database.core import (
+    create_user,
+    initialize_authn_database,
+    initialize_database,
+    purge_expired,
+)
+
+REPLICAS = 8
 
 
 @pytest.fixture
@@ -29,7 +37,7 @@ async def db_session():
 
 async def test_purge_expired_api_keys(db_session):
     principal = await create_user(db_session, "test", "alice")
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     expired = orm.APIKey(
         principal_id=principal.id,
         expiration_time=now - timedelta(seconds=10),
@@ -66,7 +74,7 @@ async def test_purge_expired_api_keys(db_session):
 
 async def test_purge_expired_sessions(db_session):
     principal = await create_user(db_session, "test", "alice")
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     expired = orm.Session(
         principal_id=principal.id,
         expiration_time=now - timedelta(seconds=10),
@@ -88,7 +96,7 @@ async def test_purge_expired_sessions(db_session):
 
 
 async def test_purge_expired_pending_sessions(db_session):
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     expired = orm.PendingSession(
         hashed_device_code=b"e" * 32,
         user_code="AAAABBBB",
@@ -118,7 +126,7 @@ async def test_purging_session_nulls_pending_session_reference(db_session):
     reference instead, returning the pending session to its unapproved state.
     """
     principal = await create_user(db_session, "test", "alice")
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     expired_session = orm.Session(
         principal_id=principal.id,
         expiration_time=now - timedelta(seconds=10),
@@ -148,3 +156,14 @@ async def test_purging_session_nulls_pending_session_reference(db_session):
         .all()
     )
     assert session_ids == [None]
+
+
+def test_concurrent_initialization(postgres_uri):
+    with ThreadPoolExecutor(REPLICAS) as executor:
+        results = list(
+            executor.map(
+                lambda _: initialize_authn_database(postgres_uri), range(REPLICAS)
+            )
+        )
+
+    assert results.count(True) == 1

@@ -1,10 +1,11 @@
 import enum
 import math
 import os
+import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, ClassVar, List, Optional, Tuple, Union
+from typing import Any, ClassVar, Self
 
 import numpy
 
@@ -13,11 +14,11 @@ from tiled.structures.root import Structure
 from ..type_aliases import Chunks
 
 # from dtype.descr
-FieldDescr = Union[Tuple[str, str], Tuple[str, str, Tuple[int, ...]]]
-NumpyDescr = List[FieldDescr]
+FieldDescr = tuple[str, str] | tuple[str, str, tuple[int, ...]]
+NumpyDescr = list[FieldDescr]
 
 
-class Endianness(str, enum.Enum):
+class Endianness(enum.StrEnum):
     """
     An enum of endian values: big, little, not_applicable.
     """
@@ -31,7 +32,7 @@ class ObjectArrayTypeDisabled(ValueError):
     pass
 
 
-class Kind(str, enum.Enum):
+class Kind(enum.StrEnum):
     """
     See https://numpy.org/devdocs/reference/arrays.interface.html#object.__array_interface__
 
@@ -81,12 +82,29 @@ class Kind(str, enum.Enum):
             )
 
 
+# The unit of a datetime or timedelta dtype, as numpy writes it: an optional
+# count and a unit code in brackets, such as "[ns]" or "[10m]".
+DT_UNITS_PATTERN = re.compile(r"^\[\d*(Y|M|W|D|h|m|s|ms|us|ns|ps|fs|as)\]$")
+
+
 @dataclass
 class BuiltinDtype:
     endianness: Endianness
     kind: Kind
     itemsize: int
-    dt_units: Optional[str] = None
+    dt_units: str | None = None
+
+    def __post_init__(self) -> None:
+        # dt_units goes into the dtype string, which can also come from a
+        # client, so it is held to what numpy writes there.
+        if self.dt_units is not None:
+            if self.kind not in (Kind.datetime, Kind.timedelta):
+                raise ValueError(
+                    f"dt_units is only valid for datetime and timedelta kinds, "
+                    f"not {self.kind.value!r}."
+                )
+            if not DT_UNITS_PATTERN.match(self.dt_units):
+                raise ValueError(f"Invalid dt_units {self.dt_units!r}.")
 
     _endianness_map: ClassVar[Mapping[str, str]] = {
         ">": "big",
@@ -149,8 +167,8 @@ class BuiltinDtype:
 @dataclass
 class Field:
     name: str
-    dtype: Union[BuiltinDtype, "StructDtype"]
-    shape: Optional[Tuple[int, ...]]
+    dtype: "BuiltinDtype | StructDtype"
+    shape: tuple[int, ...] | None
 
     @classmethod
     def from_numpy_descr(cls, field: FieldDescr) -> "Field":
@@ -194,7 +212,7 @@ class Field:
 @dataclass
 class StructDtype:
     itemsize: int
-    fields: List[Field]
+    fields: list[Field]
 
     @classmethod
     def from_numpy_dtype(cls, dtype: numpy.dtype) -> "StructDtype":
@@ -232,14 +250,14 @@ class StructDtype:
 
 @dataclass
 class ArrayStructure(Structure):
-    data_type: Union[BuiltinDtype, StructDtype]
+    data_type: BuiltinDtype | StructDtype
     chunks: Chunks  # tuple-of-tuples-of-ints like ((3,), (3,))
-    shape: Tuple[int, ...]  # tuple of ints like (3, 3)
-    dims: Optional[Tuple[str, ...]] = None  # None or tuple of names like ("x", "y")
-    resizable: Union[bool, Tuple[bool, ...]] = False
+    shape: tuple[int, ...]  # tuple of ints like (3, 3)
+    dims: tuple[str, ...] | None = None  # None or tuple of names like ("x", "y")
+    resizable: bool | tuple[bool, ...] = False
 
     @classmethod
-    def from_json(cls, structure: Mapping[str, Any]) -> "ArrayStructure":
+    def from_json(cls, structure: Mapping[str, Any]) -> Self:
         if "fields" in structure["data_type"]:
             data_type = StructDtype.from_json(structure["data_type"])
         else:
