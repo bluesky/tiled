@@ -67,6 +67,7 @@ class CatalogConfig(BaseSettings):
     readable_storage: list[str] | None = None
     init_if_not_exists: bool = False
     adapters_by_mimetype: dict[str, EntryPointString] | None = None
+    broker: str | EntryPointString | None = None
     top_level_access_tags: list[str] | None = None
     mount_node: str | list[str] | None = None
     catalog_pool_size: int = 5
