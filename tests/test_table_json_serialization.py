@@ -1,5 +1,5 @@
 """Tests for JSON serialization of tables containing numpy/pandas types that
-orjson cannot handle natively (numpy scalars, pd.NA, NaT, Timestamp).
+meteorjson cannot handle natively (numpy scalars, pd.NA, NaT, Timestamp).
 """
 
 import io
@@ -16,7 +16,7 @@ from tiled.server.app import build_app_from_config
 from tiled.structures.core import StructureFamily
 
 # DataFrame with every problematic type in one place:
-#   - numpy float32 / int32 (orjson rejects non-native numpy scalars)
+#   - numpy float32 / int32 (meteorjson rejects non-native numpy scalars)
 #   - pandas nullable Int64 with pd.NA
 #   - pandas nullable Float64 with pd.NA
 #   - datetime column with NaT
@@ -154,7 +154,7 @@ def test_timestamp_object(client, reader):
 def test_bytes_column(media_type):
     """A DataFrame column of genuine bytes must be decoded to str.
 
-    orjson cannot serialize bytes. The serializer is exercised directly here
+    meteorjson cannot serialize bytes. The serializer is exercised directly here
     rather than through an adapter, because adapters that round-trip data
     through Arrow decode bytes to str before the serializer ever sees them,
     leaving the decode branch uncovered. Includes a non-UTF-8 value to cover

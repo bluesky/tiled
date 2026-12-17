@@ -31,10 +31,11 @@ from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from typing import Any
+from urllib.parse import quote
 
 import httpx2 as httpx
 import jsonpatch
-import orjson
+import meteorjson as orjson
 from packaging.version import Version
 
 from ...structures.core import StructureFamily, structure_from_json
@@ -103,6 +104,14 @@ def draft_request_patch_metadata(
         params={"drop_revision": True} if drop_revision else {},
         headers={"Content-Type": "application/json"},
         content=safe_json_dump(body),
+        # A JSON Patch may hold operations that are not idempotent, such as
+        # appending to a list, so it is retried only when the server cannot
+        # have processed it. A merge patch sets values, so it can be repeated.
+        retry_policy=(
+            RetryPolicy.IF_UNPROCESSED
+            if content_type == patch_mimetypes.JSON_PATCH
+            else RetryPolicy.IDEMPOTENT
+        ),
     )
 
 
@@ -443,12 +452,15 @@ def draft_request_lookup_node(
 
     The path segments are appended to the container's own metadata link,
     "jumping" down the tree in a single request without fetching information
-    about intermediate parents.
+    about intermediate parents. Each segment is percent-encoded, so a key may
+    hold characters that have a meaning in a URL, such as "#" or "?".
     """
     params: dict[str, Any] = {}
     if include_data_sources:
         params["include_data_sources"] = True
-    link = self_link.rstrip("/") + "".join(f"/{key}" for key in key_segments)
+    link = self_link.rstrip("/") + "".join(
+        f"/{quote(key, safe='')}" for key in key_segments
+    )
     return draft_request_get_item(link, params)
 
 
@@ -459,9 +471,12 @@ def draft_request_delete_node(
     recursive: bool,
     external_only: bool,
 ) -> RequestDraft:
-    "Draft the request that deletes one child node, via `DELETE /metadata`."
+    """Draft the request that deletes one child node, via `DELETE /metadata`.
+
+    The key is percent-encoded as one path segment.
+    """
     return RequestDraft(
         "DELETE",
-        f"{self_link}/{key}",
+        f"{self_link}/{quote(key, safe='')}",
         params={"recursive": recursive, "external_only": external_only},
     )

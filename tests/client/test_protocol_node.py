@@ -9,8 +9,8 @@ import uuid
 from dataclasses import asdict
 
 import httpx2 as httpx
+import meteorjson as orjson
 import numpy
-import orjson
 import pytest
 
 from tiled.client._protocol.node import (
@@ -548,6 +548,43 @@ def test_draft_request_delete_node():
     assert draft.url == f"{SELF_LINK}/c"
     assert draft.params == {"recursive": True, "external_only": False}
     assert draft.content is None
+
+
+@pytest.mark.parametrize(
+    "key, encoded",
+    [("run#1", "run%231"), ("a?b=c", "a%3Fb%3Dc"), ("a b", "a%20b"), ("é", "%C3%A9")],
+)
+def test_node_keys_are_percent_encoded(key, encoded):
+    # A key may hold characters that have a meaning in a URL. Unencoded, "#"
+    # starts a fragment and "?" a query, and the request addresses another node.
+    lookup = draft_request_lookup_node(SELF_LINK, ("c", key))
+    assert lookup.url == f"{SELF_LINK}/c/{encoded}"
+    assert lookup.params == {}
+    delete = draft_request_delete_node(
+        SELF_LINK, key, recursive=False, external_only=True
+    )
+    assert delete.url == f"{SELF_LINK}/{encoded}"
+    assert delete.params == {"recursive": False, "external_only": True}
+
+
+@pytest.mark.parametrize(
+    "content_type, retry_policy",
+    [
+        # A JSON Patch may hold operations that are not idempotent.
+        (patch_mimetypes.JSON_PATCH, RetryPolicy.IF_UNPROCESSED),
+        # A merge patch sets values, so it can be repeated.
+        (patch_mimetypes.MERGE_PATCH, RetryPolicy.IDEMPOTENT),
+    ],
+)
+def test_draft_request_patch_metadata_retry_policy(content_type, retry_policy):
+    draft = draft_request_patch_metadata(
+        SELF_LINK,
+        content_type=content_type,
+        metadata_patch=[] if content_type == patch_mimetypes.JSON_PATCH else {},
+        specs_patch=None,
+        access_tags_patch=None,
+    )
+    assert draft.retry_policy is retry_policy
 
 
 def test_build_metadata_patches_metadata():

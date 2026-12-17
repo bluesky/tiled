@@ -4,7 +4,7 @@ These tests exercise read recipes, write-request builders, data-source
 builders, and response parsers as plain functions, with no server and no I/O.
 """
 
-import orjson
+import meteorjson as orjson
 import pandas
 import pandas.testing
 import pyarrow

@@ -239,12 +239,41 @@ def draft_request_read_referenced_array(uri: str) -> RequestDraft:
     return RequestDraft("GET", uri, headers={"Accept": OCTET_STREAM_MIMETYPE})
 
 
+def array_as_bytes(array: Any, dtype: DTypeLike, shape: tuple[int, ...]) -> bytes:
+    """The bytes of `array`, as the server reads them: `shape`, in `dtype`.
+
+    The server interprets the bytes it receives by the dtype and shape of
+    the structure, so the data has to be in that dtype and hold as many
+    elements as that shape. A value that can be cast within its kind, such
+    as a list of integers for a float array, is cast.
+    """
+    array = numpy.asarray(array)
+    dtype = numpy.dtype(dtype)
+    if array.dtype != dtype:
+        if not numpy.can_cast(array.dtype, dtype, casting="same_kind"):
+            raise ValueError(
+                f"Data has dtype {array.dtype}, which cannot be cast to the "
+                f"dtype of this array, {dtype}."
+            )
+        array = array.astype(dtype)
+    if array.size != math.prod(shape):
+        raise ValueError(
+            f"Data has {array.size} elements; this write expects "
+            f"{math.prod(shape)}, for the shape {tuple(shape)}."
+        )
+    return numpy.ascontiguousarray(array).tobytes()
+
+
 def draft_request_write_array_full(
-    link: str, array: Any, persist: bool = True
+    link: str, structure: ArrayStructure, array: Any, persist: bool = True
 ) -> RequestDraft:
-    "Draft the request that overwrites the full array, via `PUT /array/full`."
-    if not (hasattr(array, "shape") and hasattr(array, "dtype")):
-        array = numpy.asarray(array)
+    """Draft the request that overwrites the full array, via `PUT /array/full`.
+
+    The data must fit the dtype and shape of `structure`; see `array_as_bytes`.
+    """
+    content = array_as_bytes(
+        array, structure.data_type.to_numpy_dtype(), structure.shape
+    )
     params: dict[str, Any] = {}
     if persist is False:
         # Extend the query only for non-default behavior.
@@ -254,12 +283,13 @@ def draft_request_write_array_full(
         link,
         params=params,
         headers={"Content-Type": OCTET_STREAM_MIMETYPE},
-        content=array.tobytes(),
+        content=content,
     )
 
 
 def draft_request_write_array_block(
     link_template: str,
+    structure: ArrayStructure,
     block: tuple[int, ...],
     array: Any,
     slice: Any = ...,
@@ -268,11 +298,17 @@ def draft_request_write_array_block(
     """Draft the request that overwrites one block of the array, via `PUT /array/block`.
 
     The server provides the block link as a URL template with one positional
-    placeholder per dimension, filled in with the block index.
+    placeholder per dimension, filled in with the block index. The data must
+    fit the dtype of `structure` and the shape of the block, or of `slice`
+    within the block; see `array_as_bytes`.
     """
-    if not (hasattr(array, "shape") and hasattr(array, "dtype")):
-        array = numpy.asarray(array)
     url = fill_link_template(link_template, *block)
+    block_shape = NDBlock(block).shape_from_chunks(structure.chunks)
+    content = array_as_bytes(
+        array,
+        structure.data_type.to_numpy_dtype(),
+        NDSlice(slice).shape_after_slice(block_shape),
+    )
     params = params_from_slice(slice)
     if persist is False:
         # Extend the query only for non-default behavior.
@@ -282,7 +318,7 @@ def draft_request_write_array_block(
         url,
         params=params,
         headers={"Content-Type": OCTET_STREAM_MIMETYPE},
-        content=array.tobytes(),
+        content=content,
     )
 
 

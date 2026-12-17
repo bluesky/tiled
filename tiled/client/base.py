@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx2 as httpx
 import jsonpatch
-import orjson
+import meteorjson as orjson
 from httpx2 import URL
 
 from tiled.client.context import Context
@@ -120,9 +120,12 @@ class MetadataRevisions(LengthCacheMixin):
                     result = content.copy()
                 else:
                     result["data"].extend(content["data"])
+                if limit is not None and len(result["data"]) >= limit:
+                    # The limit caps only the first page, so stop here.
+                    break
                 next_page_url = content["links"]["next"]
 
-            return result["data"]
+            return result["data"][:limit]
 
     def __iter__(self):
         # Fetch all the revisions, one page at a time, rather than one request
@@ -653,6 +656,7 @@ class BaseClient(CommonBaseClient):
             ATTACHMENT_FILENAME_PLACEHOLDER,
             STREAMING_ACCEPT_ENCODING,
             download,
+            require_relative_path,
         )
 
         urls = []
@@ -677,6 +681,10 @@ class BaseClient(CommonBaseClient):
                     )
                 if asset.is_directory:
                     relative_paths = asset_manifest[asset.id]
+                    # These come from the server and become the paths of the
+                    # downloaded files.
+                    for relative_path in relative_paths:
+                        require_relative_path(relative_path)
                     urls.extend(
                         [
                             URL(

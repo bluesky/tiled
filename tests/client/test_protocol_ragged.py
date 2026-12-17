@@ -6,7 +6,7 @@ no server and no I/O.
 """
 
 import httpx2 as httpx
-import orjson
+import meteorjson as orjson
 import pytest
 import ragged
 

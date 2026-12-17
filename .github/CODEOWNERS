@@ -1,0 +1,44 @@
+# Code owners for Tiled.
+#
+# Code owners are automatically requested for review when a pull request
+# changes files they own. Each line is a file pattern followed by one or more
+# GitHub users or teams, who must have write access to the repository.
+#
+# Order matters: the LAST matching pattern takes precedence.
+#
+# Docs: https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+
+# Default owners for everything in the repository.
+*                           @danielballan @genematx
+
+# Server
+/tiled/server/              @danielballan @genematx
+
+# Python client
+/tiled/client/              @danielballan @genematx @ZohebShaikh
+
+# Adapters, structures and serialization formats
+/tiled/adapters/            @genematx @danielballan
+/tiled/structures/          @genematx @danielballan
+/tiled/serialization/       @genematx @danielballan
+
+# Catalog (SQL storage) and its database migrations
+/tiled/catalog/             @danielballan @nmaytan @genematx
+
+# Authentication, authorization and access control
+/tiled/authenticators.py    @danielballan @nmaytan @ZohebShaikh
+/tiled/server/authentication.py @danielballan @nmaytan @ZohebShaikh
+/tiled/authn_database/      @danielballan @nmaytan @ZohebShaikh
+/tiled/access_control/      @nmaytan @danielballan @ZohebShaikh
+
+# Web frontend
+/web-frontend/              @danielballan @genematx
+
+# Documentation
+/docs/                      @danielballan
+
+# CI, packaging and repository configuration
+/.github/                   @danielballan
+/pyproject.toml             @danielballan
+/pixi.toml                  @danielballan
+/pixi.lock                  @danielballan
