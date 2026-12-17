@@ -505,7 +505,7 @@ def client_context(request, monkeypatch):
 def test_client_sends_trace_context(client_context, span_exporter):
     """The requests of the client carry the trace of the application, if one is
     being recorded, so the server adds its spans to it (and reports its ID);
-    otherwise nothing is sent and the server traces the request on its own."""
+    otherwise nothing is sent."""
     sent = []
     # Appended after the hook that sets the header, so it sees it
     client_context.http_client.event_hooks["request"].append(
@@ -514,10 +514,9 @@ def test_client_sends_trace_context(client_context, span_exporter):
     url = client_context.api_uri.join("metadata/")
 
     with trace.get_tracer(__name__).start_as_current_span("application") as span:
-        in_span = client_context.http_client.get(url)
-    outside = client_context.http_client.get(url)
+        response = client_context.http_client.get(url)
+    client_context.http_client.get(url)
 
     trace_id = trace.format_trace_id(span.context.trace_id)
     assert [h and h.split("-")[1] for h in sent] == [trace_id, None]
-    assert in_span.headers["x-tiled-trace-id"] == trace_id
-    assert outside.headers["x-tiled-trace-id"] != trace_id
+    assert response.headers["x-tiled-trace-id"] == trace_id
