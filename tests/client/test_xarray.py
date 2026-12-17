@@ -1,6 +1,6 @@
 import dask.array
+import meteorjson as orjson
 import numpy
-import orjson
 import pandas
 import pytest
 import xarray

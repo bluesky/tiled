@@ -104,15 +104,15 @@ class CommonArrayClient:
         )
 
     def _draft_request_write(self, array, persist):
-        "Draft the request that overwrites the whole array."
+        "Draft the request that overwrites the whole array, checking that the data fits."
         return draft_request_write_array_full(
-            self.item["links"]["full"], array, persist
+            self.item["links"]["full"], self.structure(), array, persist
         )
 
     def _draft_request_write_block(self, array, block, slice, persist):
-        "Draft the request that overwrites one block of the array."
+        "Draft the request that overwrites one block, checking that the data fits."
         return draft_request_write_array_block(
-            self.item["links"]["block"], block, array, slice, persist
+            self.item["links"]["block"], self.structure(), block, array, slice, persist
         )
 
     def _draft_request_patch(self, array, offset, extend, persist):

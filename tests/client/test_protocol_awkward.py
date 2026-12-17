@@ -5,7 +5,7 @@ parsers as plain functions, with no server and no I/O.
 """
 
 import awkward
-import orjson
+import meteorjson as orjson
 import pytest
 
 from tiled.client._protocol.awkward import (

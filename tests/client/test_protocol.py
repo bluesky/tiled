@@ -7,7 +7,7 @@ predicates as plain functions, with no server and no I/O.
 import dataclasses
 
 import httpx2 as httpx
-import orjson
+import meteorjson as orjson
 import pytest
 
 from tiled.client._protocol.node import CreateNodeRecipe

@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar
 from urllib.parse import parse_qs, urlparse
 
-import orjson
+import meteorjson as orjson
 
 from ...mimetypes import JSON_MIMETYPE, MSGPACK_MIMETYPE
 

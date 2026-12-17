@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import awkward
-import orjson
+import meteorjson as orjson
 
 from ...mimetypes import JSON_MIMETYPE, ZIP_MIMETYPE
 from ...serialization.awkward import from_zipped_buffers, to_zipped_buffers

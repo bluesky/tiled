@@ -15,7 +15,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-import orjson
+import meteorjson as orjson
 import ragged
 
 from ...mimetypes import JSON_MIMETYPE, ZIP_MIMETYPE

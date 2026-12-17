@@ -94,8 +94,8 @@ async def serialize_dataset_excel(mimetype, node, metadata, filter_for_access):
     return serialize_excel(mimetype, (await as_dataset(node)).to_dataframe(), metadata)
 
 
-if modules_available("orjson"):
-    import orjson
+if modules_available("meteorjson"):
+    import meteorjson as orjson
 
     @default_serialization_registry.register("xarray_dataset", "application/json")
     async def serialize_json(mimetype, node, metadata, filter_for_access):

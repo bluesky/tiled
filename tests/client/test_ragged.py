@@ -4,8 +4,8 @@ from types import SimpleNamespace
 from typing import cast
 
 import awkward as ak
+import meteorjson as orjson
 import numpy as np
-import orjson
 import pyarrow.feather
 import pyarrow.parquet
 import pytest

@@ -11,6 +11,7 @@ import pytest
 
 from tiled.client._protocol.array import (
     ArrayReadRecipe,
+    array_as_bytes,
     data_source_from_array,
     draft_request_patch_array_full,
     draft_request_write_array_block,
@@ -240,7 +241,8 @@ def test_read_recipe_assemble(shape, chunks, bytesize_limit, expected_num_tiles)
 
 def test_draft_request_write_array_full():
     array = numpy.arange(6, dtype="float64")
-    draft = draft_request_write_array_full(FULL_LINK, array)
+    structure = make_structure(shape=(6,), chunks=((6,),), dtype="float64")
+    draft = draft_request_write_array_full(FULL_LINK, structure, array)
     assert draft.method == "PUT"
     assert draft.url == FULL_LINK
     assert draft.params == {}
@@ -248,14 +250,20 @@ def test_draft_request_write_array_full():
     assert draft.content == array.tobytes()
 
 
+# One block of six float64 elements, for builders that check the data's fit.
+SINGLE_BLOCK_STRUCTURE = make_structure(
+    shape=(2, 3), chunks=((2,), (3,)), dtype="float64"
+)
+
+
 @pytest.mark.parametrize(
     "build",
     [
         lambda array, persist: draft_request_write_array_full(
-            FULL_LINK, array, persist=persist
+            FULL_LINK, SINGLE_BLOCK_STRUCTURE, array, persist=persist
         ),
         lambda array, persist: draft_request_write_array_block(
-            BLOCK_LINK, (0, 0), array, persist=persist
+            BLOCK_LINK, SINGLE_BLOCK_STRUCTURE, (0, 0), array, persist=persist
         ),
         lambda array, persist: draft_request_patch_array_full(
             FULL_LINK, array, offset=0, persist=persist
@@ -264,19 +272,56 @@ def test_draft_request_write_array_full():
     ids=["write", "write_block", "patch"],
 )
 def test_persist_param_only_when_non_default(build):
-    array = numpy.arange(6, dtype="float64")
+    array = numpy.arange(6, dtype="float64").reshape(2, 3)
     assert "persist" not in build(array, True).params
     assert build(array, False).params["persist"] is False
 
 
 def test_draft_request_write_array_full_coerces_array_like():
-    draft = draft_request_write_array_full(FULL_LINK, [1, 2, 3])
-    assert draft.content == numpy.asarray([1, 2, 3]).tobytes()
+    structure = make_structure(shape=(3,), chunks=((3,),), dtype="int64")
+    draft = draft_request_write_array_full(FULL_LINK, structure, [1, 2, 3])
+    assert draft.content == numpy.asarray([1, 2, 3], dtype="int64").tobytes()
+
+
+@pytest.mark.parametrize(
+    "data, expected",
+    [
+        # A list of integers is cast within its kind to the array's dtype.
+        ([0, 1, 2, 3], numpy.arange(4, dtype="float64")),
+        (numpy.arange(4, dtype="float32"), numpy.arange(4, dtype="float64")),
+        # Any shape with the right number of elements is sent in C order.
+        (numpy.arange(4.0).reshape(2, 2).T, numpy.array([0.0, 2.0, 1.0, 3.0])),
+    ],
+    ids=["ints", "float32", "non-contiguous"],
+)
+def test_array_as_bytes_casts_within_kind(data, expected):
+    assert array_as_bytes(data, "float64", (4,)) == expected.tobytes()
+
+
+@pytest.mark.parametrize(
+    "data, message",
+    [
+        (numpy.array(["a", "b", "c", "d"]), "dtype"),
+        (numpy.ones(3), "elements"),
+        (numpy.ones((2, 3)), "elements"),
+    ],
+    ids=["strings", "too-few", "too-many"],
+)
+def test_array_as_bytes_rejects_data_that_does_not_fit(data, message):
+    with pytest.raises(ValueError, match=message):
+        array_as_bytes(data, "float64", (4,))
+
+
+SQUARE_BLOCKS_STRUCTURE = make_structure(
+    shape=(4, 4), chunks=((2, 2), (2, 2)), dtype="float64"
+)
 
 
 def test_draft_request_write_array_block():
     array = numpy.ones((2, 2), dtype="float64")
-    draft = draft_request_write_array_block(BLOCK_LINK, (1, 0), array)
+    draft = draft_request_write_array_block(
+        BLOCK_LINK, SQUARE_BLOCKS_STRUCTURE, (1, 0), array
+    )
     # The block index fills the URL template and is folded back into params.
     assert draft.method == "PUT"
     assert draft.url == BLOCK_LINK.format(1, 0)
@@ -288,9 +333,16 @@ def test_draft_request_write_array_block():
 def test_draft_request_write_array_block_with_slice():
     array = numpy.ones((2,), dtype="float64")
     draft = draft_request_write_array_block(
-        BLOCK_LINK, (0, 0), array, slice=(slice(0, 2), 1)
+        BLOCK_LINK, SQUARE_BLOCKS_STRUCTURE, (0, 0), array, slice=(slice(0, 2), 1)
     )
     assert draft.params == {"block": ["0,0"], "slice": ":2,1"}
+
+
+def test_draft_request_write_array_block_checks_the_block_shape():
+    with pytest.raises(ValueError, match="elements"):
+        draft_request_write_array_block(
+            BLOCK_LINK, SQUARE_BLOCKS_STRUCTURE, (0, 0), numpy.ones((3, 3))
+        )
 
 
 def test_draft_request_patch_array_full():
