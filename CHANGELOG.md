@@ -5,6 +5,13 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 ## Unreleased
 
+### Fixed
+
+- The server handles each request in a fresh context (uvicorn's
+  `reset_contextvars`, requiring uvicorn 0.45 or later). Previously, on a
+  keep-alive connection, a request could inherit the context of the previous
+  request, so that its trace was recorded as part of the previous one.
+
 ### Maintenance
 
 - Run the CI and documentation workflows on the `merge_group` event, so pull
