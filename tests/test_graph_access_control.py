@@ -1137,6 +1137,11 @@ query {
     links { predicate }
 }
 """
+UPDATE_ENTITY_MUTATION = """
+mutation($id: ID!, $input: UpdateEntityInput!) {
+    updateEntity(id: $id, input: $input) { id name properties }
+}
+"""
 MISSING_ID = "00000000-0000-4000-8000-000000000000"
 
 
@@ -1274,6 +1279,47 @@ class ReadOnlyTagPolicy(FakeTagPolicy):
 
     async def allowed_scopes(self, *args, **kwargs):
         return (await super().allowed_scopes(*args, **kwargs)) & {"read:metadata"}
+
+
+@pytest.mark.asyncio
+async def test_binding_an_entity_to_a_node_requires_write_access_to_it(store, policy):
+    """An entity bound to a node shows up for everyone who can read the node."""
+
+    await _insert_node(store, 1, ["alice_tag"])  # Not accessible to bob
+    bob_ctx = _context(store, policy, "bob", READ_WRITE)
+    read_only_ctx = _context(
+        store, ReadOnlyTagPolicy({"bob": {"alice_tag"}}), "bob", READ_WRITE
+    )
+    entity = {"entityType": "sample", "name": "bobs"}
+    created = await _execute(CREATE_ENTITY_MUTATION, bob_ctx, {"input": entity})
+    entity_id = created.data["createEntity"]["id"]
+
+    for context, path, message in (
+        # A node that bob can not read is reported like one that does not exist.
+        (bob_ctx, ["node"], "No catalog node found at path ['node']."),
+        (bob_ctx, ["no-such-node"], "No catalog node found at path ['no-such-node']."),
+        # A node that he can read, but not write to, can not be bound to either.
+        (read_only_ctx, ["node"], "Not permitted"),
+    ):
+        for mutation, variables in (
+            (CREATE_ENTITY_MUTATION, {"input": {**entity, "nodePathParts": path}}),
+            (
+                UPDATE_ENTITY_MUTATION,
+                {"id": entity_id, "input": {"nodePathParts": path}},
+            ),
+        ):
+            result = await _execute(mutation, context, variables)
+            assert [e.message for e in result.errors] == [message]
+    assert await store.list_entities(node_id=1) == []
+
+    alice_ctx = _context(store, policy, "alice", READ_WRITE)
+    allowed = await _execute(
+        CREATE_ENTITY_MUTATION,
+        alice_ctx,
+        {"input": {**entity, "nodePathParts": ["node"]}},
+    )
+    assert allowed.errors is None
+    assert len(await store.list_entities(node_id=1)) == 1
 
 
 @pytest.mark.asyncio

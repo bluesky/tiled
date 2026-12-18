@@ -84,16 +84,26 @@ async def _resolve_node_binding(
 
     The provided node path is resolved to the id of an internal node in the catalog
     (so clients never handle catalog integer ids). Returns None when node_path_parts
-    is None (an unbound, external entity). Raises if the path names no existing node.
+    is None (an unbound, external entity).
+
+    An entity bound to a node shows up alongside it for everyone who can read the
+    node, so the requester must be allowed to write to the node. Raises if they are
+    not, or if the path names no existing node; a node that the requester can not
+    read does not exist for them, as in the REST API.
     """
     if node_path_parts is None:
         return None
     resolved = await _store(info).resolve_node_id(node_path_parts)
-    if resolved is None:
+    node_tags = (
+        None if resolved is None else await _store(info).get_node_access_tags(resolved)
+    )
+    access_tags = normalize_access_tags(node_tags or ())
+    if node_tags is None or not await _is_allowed(info, access_tags, "read:metadata"):
         raise GraphQLError(
             f"No catalog node found at path {node_path_parts!r}.",
             extensions={"code": "NODE_NOT_FOUND"},
         )
+    await _assert_allowed(info, access_tags, "write:metadata")
     return resolved
 
 

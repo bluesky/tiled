@@ -20,6 +20,12 @@ Write the date in place of the "Unreleased" in the case a new version is release
   `updateLink` return null and `deleteEntity` and `deleteLink` return false
   (previously an error or, for a credential with `write:metadata` only, the
   updated record), and `createLink` reports such an entity as not found.
+- Binding an entity to a catalog node (`nodePathParts` in `createEntity` and
+  `updateEntity`) requires `write:metadata` on that node, and a node that the
+  requester may not read is reported as not found. Previously any credential
+  with the `write:metadata` scope could attach entities to any node, where
+  everyone who can read the node sees them, and could tell from the error
+  whether a catalog path exists.
 
 ### Maintenance
 
