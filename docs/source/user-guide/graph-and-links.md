@@ -106,6 +106,9 @@ query {
 }
 ```
 
+`limit` may be at most 1000 (the default is 100); use `offset` to page through
+more records.
+
 ## Query namespaces
 
 Namespaces are the CURIE prefix -> URI mappings used to expand and compact

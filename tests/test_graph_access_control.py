@@ -9,7 +9,7 @@ from tiled.access_control.protocols import normalize_access_tags
 from tiled.catalog import in_memory as catalog_in_memory
 from tiled.catalog.core import initialize_database
 from tiled.config import Authentication, Database
-from tiled.graph.schema import schema
+from tiled.graph.schema import MAX_PAGE_SIZE, schema
 from tiled.graph.store import (
     GraphSQLAlchemyStore,
     _access_tags,
@@ -1272,6 +1272,32 @@ async def test_mutations_of_existing_records_check_scopes_first(store):
     unchanged = await _execute(LISTING_QUERY, owner_ctx)
     assert {entity["name"] for entity in unchanged.data["entities"]} == {"S", "O"}
     assert unchanged.data["links"] == [{"predicate": "relates_to"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "page", ["limit: -1", f"limit: {MAX_PAGE_SIZE + 1}", "offset: -1"]
+)
+async def test_listings_reject_out_of_bounds_pages(store, page):
+    """A negative limit, which means no limit in SQLite, would return every record."""
+
+    owner_ctx = _context(store, None, "alice", READ_WRITE)
+    await _create_linked_pair(owner_ctx)
+
+    for field in (
+        f"entities({page}) {{ name }}",
+        f"links({page}) {{ id }}",
+        f"entities {{ outgoingLinks({page}) {{ id }} }}",
+        f"entities {{ incomingLinks({page}) {{ id }} }}",
+    ):
+        result = await _execute("query { " + field + " }", owner_ctx)
+        assert result.errors
+        assert {e.extensions["code"] for e in result.errors} == {"BAD_USER_INPUT"}
+
+    allowed = await _execute(
+        f"query {{ entities(limit: {MAX_PAGE_SIZE}) {{ name }} }}", owner_ctx
+    )
+    assert allowed.errors is None and len(allowed.data["entities"]) == 2
 
 
 class ReadOnlyTagPolicy(FakeTagPolicy):

@@ -57,6 +57,8 @@ logger = logging.getLogger(__name__)
 # deep and expensive resolution. Introspection queries are exempt (the limiter
 # ignores them by default), so the GraphiQL "Docs" panel is unaffected.
 MAX_QUERY_DEPTH = 10
+# The most records a listing returns at once; clients page with `offset`.
+MAX_PAGE_SIZE = 1000
 
 # ---------------------------------------------------------------------------
 # JSON scalar — pass arbitrary dicts / lists / primitives through GraphQL
@@ -165,6 +167,19 @@ async def _assert_link_endpoint(info: Info, id: strawberry.ID, role: str) -> Non
 def _assert_authn_scope(info: Info, scope: str) -> None:
     if scope not in info.context["authn_scopes"]:
         raise GraphQLError("Not permitted")
+
+
+def _check_page(limit: int, offset: int) -> None:
+    "Reject a page that is out of bounds, e.g. a negative `limit` (no limit in SQLite)."
+    if not 0 <= limit <= MAX_PAGE_SIZE:
+        raise GraphQLError(
+            f"limit must be between 0 and {MAX_PAGE_SIZE}; use offset to get more.",
+            extensions={"code": "BAD_USER_INPUT"},
+        )
+    if offset < 0:
+        raise GraphQLError(
+            "offset must not be negative.", extensions={"code": "BAD_USER_INPUT"}
+        )
 
 
 async def _policy_access_filters(info: Info, scope: str) -> object:
@@ -278,6 +293,7 @@ class Entity:
         limit: int = 100,
         offset: int = 0,
     ) -> list[Link]:
+        _check_page(limit, offset)
         access_filters = await _policy_access_filters(info, "read:metadata")
         if access_filters is NO_ACCESS:
             return []
@@ -300,6 +316,7 @@ class Entity:
         limit: int = 100,
         offset: int = 0,
     ) -> list[Link]:
+        _check_page(limit, offset)
         access_filters = await _policy_access_filters(info, "read:metadata")
         if access_filters is NO_ACCESS:
             return []
@@ -456,6 +473,7 @@ class Query:
         limit: int = 100,
         offset: int = 0,
     ) -> list[Entity]:
+        _check_page(limit, offset)
         access_filters = await _policy_access_filters(info, "read:metadata")
         if access_filters is NO_ACCESS:
             return []
@@ -496,6 +514,7 @@ class Query:
         limit: int = 100,
         offset: int = 0,
     ) -> list[Link]:
+        _check_page(limit, offset)
         access_filters = await _policy_access_filters(info, "read:metadata")
         if access_filters is NO_ACCESS:
             return []

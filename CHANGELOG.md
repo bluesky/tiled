@@ -26,6 +26,8 @@ Write the date in place of the "Unreleased" in the case a new version is release
   with the `write:metadata` scope could attach entities to any node, where
   everyone who can read the node sees them, and could tell from the error
   whether a catalog path exists.
+- The GraphQL list queries reject a `limit` that is negative (which meant no
+  limit on SQLite) or greater than 1000, and a negative `offset`.
 
 ### Maintenance
 
