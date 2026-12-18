@@ -7,7 +7,7 @@ import numpy as np
 import ragged
 
 from ..structures.core import structure_from_json
-from ..structures.ragged import RaggedCompatibleType, make_ragged_array
+from ..structures.ragged import RaggedCompatibleType
 from ._protocol.ragged import (
     RaggedReadRecipe,
     draft_request_patch_ragged_full,
@@ -19,10 +19,10 @@ from .utils import export_util, params_from_slice, translating_patch_conflicts
 
 
 class CommonRaggedClient:
-    """Pure ragged-array accessors and glue shared by the sync and async clients.
+    """Pure ragged-array accessors shared by the sync and async clients.
 
     A mixin over `CommonBaseClient`: everything here reads the cached
-    structure; nothing performs I/O.
+    structure. Nothing here builds or sends a request.
     """
 
     @property
@@ -78,50 +78,6 @@ class CommonRaggedClient:
             + ">"
         )
 
-    # Glue between instance state and the protocol layer.
-    # Pure methods that bind this client's state (item, structure) to the
-    # builders and parsers in `tiled.client._protocol`. The sync and async
-    # shells share them; only the sends in between differ.
-
-    def _draft_request_write(self, array, persist):
-        "Draft the request that overwrites the array in full."
-        return draft_request_write_ragged_full(
-            self.item["links"]["full"], array, persist
-        )
-
-    def _draft_request_write_block(self, array, block, persist):
-        "Draft the request that overwrites one block of the array."
-        return draft_request_write_ragged_block(
-            self.item["links"]["block"], block, array, persist
-        )
-
-    def _read_recipe(self, slice=None):
-        "A recipe that reads the whole array or a slice of it."
-        return RaggedReadRecipe.for_full(
-            self.item["links"]["full"], self.structure(), slice
-        )
-
-    def _draft_request_patch(self, array, offset, extend, persist):
-        "Draft the request that patches a slice of the array, after validation."
-        if not extend or not persist:
-            raise NotImplementedError(
-                "Only extend=True and persist=True are currently supported"
-            )
-        offset = (offset,) if isinstance(offset, int) else offset
-        if offset[0] != self.shape[0]:
-            raise NotImplementedError(
-                "Only appending to the end of the leftmost dimension is currently supported"
-            )
-        array = make_ragged_array(array)
-        if array.dtype != self.dtype:
-            raise ValueError(
-                f"Data given to patch has dtype {array.dtype} which does not "
-                f"match the dtype of this array {self.dtype}."
-            )
-        return draft_request_patch_ragged_full(
-            self.item["links"]["full"], array, offset, extend, persist
-        )
-
 
 class RaggedClient(CommonRaggedClient, BaseClient):
     def write(self, array: RaggedCompatibleType, persist=True):
@@ -136,7 +92,10 @@ class RaggedClient(CommonRaggedClient, BaseClient):
             Whether to persist the changes on server storage. If False, the update is still
             streamed to subscribed listeners, but the server may choose not to save the changes.
         """
-        self._send(self._draft_request_write(array, persist))
+        draft = draft_request_write_ragged_full(
+            self.item["links"]["full"], array, persist
+        )
+        self._send(draft)
 
     def write_block(
         self,
@@ -158,7 +117,10 @@ class RaggedClient(CommonRaggedClient, BaseClient):
             Whether to persist the changes on server storage. If False, the update is still
             streamed to subscribed listeners, but the server may choose not to save the changes.
         """
-        self._send(self._draft_request_write_block(array, block, persist))
+        draft = draft_request_write_ragged_block(
+            self.item["links"]["block"], block, array, persist
+        )
+        self._send(draft)
 
     def patch(
         self,
@@ -181,7 +143,9 @@ class RaggedClient(CommonRaggedClient, BaseClient):
             Persist the changes on server storage if True. [default behavior]
             If False, the update is still streamed to subscribed listeners.
         """
-        draft = self._draft_request_patch(array, offset, extend, persist)
+        draft = draft_request_patch_ragged_full(
+            self.item["links"]["full"], self.structure(), array, offset, extend, persist
+        )
         with translating_patch_conflicts():
             response = self._send(draft)
         # Update cached structure.
@@ -195,7 +159,9 @@ class RaggedClient(CommonRaggedClient, BaseClient):
         slice: Any, optional
             A numpy-style slice.
         """
-        recipe = self._read_recipe(slice)
+        recipe = RaggedReadRecipe.for_full(
+            self.item["links"]["full"], self.structure(), slice
+        )
         content = self._send(recipe.draft).read()
         return recipe.parse_response(content)
 

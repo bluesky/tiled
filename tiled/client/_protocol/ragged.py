@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import meteorjson as orjson
 import ragged
@@ -76,12 +76,16 @@ class RaggedReadRecipe:
         "Decode the response according to this recipe's content negotiation."
         if self.scalar:
             return ragged.array(orjson.loads(content))
-        return from_zipped_buffers(buffer=content, structure=self.structure)
+        array: ragged.array = from_zipped_buffers(
+            buffer=content, structure=self.structure
+        )
+        return array
 
 
 def _zipped_buffers_body(array: CanonicalRaggedArray) -> bytes:
     "Encode a ragged array as the zipped-buffers bytes of a request body."
-    return to_zipped_buffers(mimetype=ZIP_MIMETYPE, array=array, metadata={})
+    body: bytes = to_zipped_buffers(mimetype=ZIP_MIMETYPE, array=array, metadata={})
+    return body
 
 
 def draft_request_write_ragged_full(
@@ -129,30 +133,44 @@ def draft_request_write_ragged_block(
 
 def draft_request_patch_ragged_full(
     link: str,
-    array: CanonicalRaggedArray,
+    structure: RaggedStructure,
+    array: RaggedCompatibleType,
     offset: int | tuple[int, ...],
     extend: bool = False,
     persist: bool = True,
 ) -> RequestDraft:
     """Draft the request that writes into a slice of the array, via `PATCH /ragged/full`.
 
-    `shape` carries only the leading dimension: a ragged array grows along
-    dimension 0 and its inner dimensions are variable.
+    Only appending to the end of the leftmost dimension is supported, and the
+    data must have the dtype of `structure`. `shape` carries only the leading
+    dimension: a ragged array grows along dimension 0 and its inner
+    dimensions are variable.
     """
+    if not extend or not persist:
+        raise NotImplementedError(
+            "Only extend=True and persist=True are currently supported"
+        )
     if isinstance(offset, int):
         offset = (offset,)
-    params: dict[str, Any] = {
-        "shape": str(array.shape[0]),
-        "offset": ",".join(map(str, offset)),
-        "extend": bool(extend),
-    }
-    if persist is False:
-        # Extend the query only for non-default behavior.
-        params["persist"] = persist
+    if offset[0] != structure.shape[0]:
+        raise NotImplementedError(
+            "Only appending to the end of the leftmost dimension is currently supported"
+        )
+    array = make_ragged_array(array)
+    dtype = structure.data_type.to_numpy_dtype()
+    if array.dtype != dtype:
+        raise ValueError(
+            f"Data given to patch has dtype {array.dtype} which does not "
+            f"match the dtype of this array {dtype}."
+        )
     return RequestDraft(
         "PATCH",
         link,
-        params=params,
+        params={
+            "shape": str(array.shape[0]),
+            "offset": ",".join(map(str, offset)),
+            "extend": True,
+        },
         headers={"Content-Type": ZIP_MIMETYPE},
         content=_zipped_buffers_body(array),
     )
@@ -160,7 +178,7 @@ def draft_request_patch_ragged_full(
 
 def data_source_from_ragged(
     array: Any, dims: Sequence[str] | None, max_partition_bytes: int
-) -> DataSource:
+) -> DataSource[RaggedStructure]:
     """The data source that describes a ragged array upload.
 
     `array` must already be in canonical ragged form (`make_ragged_array`).
@@ -171,7 +189,13 @@ def data_source_from_ragged(
 
     chunks = make_ragged_chunks(array, max_partition_bytes)
     return DataSource(
-        structure=RaggedStructure.from_array(array, chunks=chunks, dims=dims),
+        structure=RaggedStructure.from_array(
+            array,
+            chunks=chunks,
+            # The structure declares a tuple. The caller's sequence is stored
+            # as given.
+            dims=cast("tuple[str, ...] | None", dims),
+        ),
         structure_family=StructureFamily.ragged,
         mimetype=RAGGED_SQL_MIMETYPE,
     )

@@ -2,6 +2,7 @@ import time
 from collections.abc import MutableMapping
 from copy import deepcopy
 from pathlib import Path
+from typing import Any, Self
 from urllib.parse import parse_qs, urlparse
 
 import httpx2 as httpx
@@ -14,6 +15,8 @@ from ..structures.data_source import DataSource
 from ..utils import UNCHANGED, DictView, ListView, patch_mimetypes
 from ._protocol.node import (
     build_metadata_patches,
+    draft_request_close_stream,
+    draft_request_delete_node,
     draft_request_patch_metadata,
     draft_request_read_asset_manifest,
     draft_request_refresh_node,
@@ -23,15 +26,12 @@ from ._protocol.node import (
 from ._protocol.request import (
     RequestDraft,
     asset_bytes_link,
-    asset_manifest_link,
     draft_request_delete,
     revisions_link,
-    stream_close_link,
 )
 from ._protocol.search import PaginatedCollectionBuilder
 from .utils import (
     apply_patch,
-    normalize_specs,
     normalize_specs_patch,
     send_request_draft,
 )
@@ -51,9 +51,10 @@ class LengthCacheMixin:
     Mutating operations invalidate it by setting `_cached_len = None`.
     """
 
-    _cached_len = None  # (length, monotonic deadline) or None
+    # (length, monotonic deadline) or None
+    _cached_len: "tuple[int, float] | None" = None
 
-    def _length_from_cache(self):
+    def _length_from_cache(self) -> "int | None":
         "The cached collection length, or None if it has expired or was never set."
         if self._cached_len is not None:
             length, deadline = self._cached_len
@@ -61,7 +62,7 @@ class LengthCacheMixin:
                 return length
         return None
 
-    def _cache_length(self, length):
+    def _cache_length(self, length: int) -> int:
         "Cache a collection length (with a TTL) and return it."
         self._cached_len = (length, time.monotonic() + LENGTH_CACHE_TTL)
         return length
@@ -140,8 +141,8 @@ class CommonBaseClient(LengthCacheMixin):
     Everything here is pure: it holds the item, parses its structure, and
     reads its attributes. All I/O lives in the subclasses (`BaseClient`
     and `tiled.client.aio.AsyncBaseClient`), which differ only in how they
-    send requests; what to send and how to interpret responses comes from
-    `tiled.client._protocol`.
+    send requests. Each of their methods builds its request with a function
+    from `tiled.client._protocol`, sends it, and interprets the response.
     """
 
     def __init__(
@@ -173,7 +174,7 @@ class CommonBaseClient(LengthCacheMixin):
 
         super().__init__()
 
-    def structure(self):
+    def structure(self) -> Any:
         """
         Return a dataclass describing the structure of the data.
         """
@@ -253,11 +254,11 @@ class CommonBaseClient(LengthCacheMixin):
 
     def new_variation(
         self,
-        structure_clients=UNCHANGED,
-        include_data_sources=UNCHANGED,
-        structure=UNCHANGED,
-        **kwargs,
-    ):
+        structure_clients: Any = UNCHANGED,
+        include_data_sources: Any = UNCHANGED,
+        structure: Any = UNCHANGED,
+        **kwargs: Any,
+    ) -> Self:
         """
         This is intended primarily for internal use and use by subclasses.
         """
@@ -289,7 +290,12 @@ class CommonBaseClient(LengthCacheMixin):
         )
         return sorted(formats)
 
-    def build_metadata_patches(self, metadata=None, specs=None, access_tags=None):
+    def build_metadata_patches(
+        self,
+        metadata: "dict[str, Any] | None" = None,
+        specs: "list[Any] | None" = None,
+        access_tags: "list[str] | None" = None,
+    ) -> "tuple[list[Any] | None, list[Any] | None, list[Any] | None]":
         """
         Build valid JSON Patches (RFC6902) for metadata and metadata validation
         specs accepted by `patch_metadata`.
@@ -361,16 +367,12 @@ class CommonBaseClient(LengthCacheMixin):
             self._item["attributes"], metadata, specs, access_tags
         )
 
-    # Glue between instance state and the protocol layer.
-    # Pure methods that bind this client's state (item, structure) to the
-    # builders and parsers in `tiled.client._protocol`. The sync and async
-    # shells share them; only the sends in between differ.
+    # The two merges below update this client's state from a response. They
+    # are pure, and the sync and async clients share them. Requests are built
+    # by the functions in `tiled.client._protocol`, which the methods of the
+    # subclasses call directly.
 
-    def _draft_request_refresh(self):
-        "Draft the request that refetches the item describing this node."
-        return draft_request_refresh_node(self.uri, self._include_data_sources)
-
-    def _merge_refreshed_item(self, content):
+    def _merge_refreshed_item(self, content: "dict[str, Any]") -> None:
         "Replace the local item (and cached structure) from a refresh response."
         self._item = content["data"]
         if self.structure_family != StructureFamily.container:
@@ -378,27 +380,14 @@ class CommonBaseClient(LengthCacheMixin):
                 self.structure_family, self._item["attributes"]["structure"]
             )
 
-    def _draft_request_patch_metadata(
-        self,
-        metadata_patch,
-        specs_patch,
-        access_tags_patch,
-        content_type,
-        drop_revision,
-    ):
-        "Draft the request that patches this node's metadata (specs normalized)."
-        return draft_request_patch_metadata(
-            self.item["links"]["self"],
-            content_type=content_type,
-            metadata_patch=metadata_patch,
-            specs_patch=normalize_specs_patch(specs_patch, content_type),
-            access_tags_patch=access_tags_patch,
-            drop_revision=drop_revision,
-        )
-
     def _merge_patched_metadata(
-        self, content, metadata_patch, specs_patch, access_tags_patch, content_type
-    ):
+        self,
+        content: "dict[str, Any]",
+        metadata_patch: Any,
+        specs_patch: Any,
+        access_tags_patch: Any,
+        content_type: str,
+    ) -> None:
         """Update the local item from a patch-metadata response.
 
         Metadata and access tags are taken from the response when it carries
@@ -428,45 +417,6 @@ class CommonBaseClient(LengthCacheMixin):
                     list(attributes["access_tags"] or []),
                     access_tags_patch,
                 ),
-            )
-        )
-
-    def _draft_request_replace_metadata(
-        self, metadata, specs, access_tags, drop_revision
-    ):
-        "Draft the request that replaces this node's metadata (specs normalized)."
-        return draft_request_replace_metadata(
-            self.item["links"]["self"],
-            metadata=metadata,
-            specs=normalize_specs(specs),
-            access_tags=access_tags,
-            drop_revision=drop_revision,
-        )
-
-    def _draft_request_delete(self, recursive, external_only):
-        "Draft the request that deletes this node (and, optionally, its contents)."
-        return draft_request_delete(
-            self.uri, params={"recursive": recursive, "external_only": external_only}
-        )
-
-    def _draft_request_close_stream(self):
-        "Draft the request that declares the end of a stream of writes to this node."
-        return draft_request_delete(stream_close_link(self.uri))
-
-    def _draft_request_read_asset_manifest(self, asset_id):
-        "Draft the request that fetches the manifest of one directory asset."
-        return draft_request_read_asset_manifest(
-            asset_manifest_link(self.item["links"]["self"]), asset_id
-        )
-
-    def _merge_replaced_metadata(self, content, metadata, specs, access_tags):
-        "Update the local item from a replace-metadata response (specs normalized)."
-        self._item["attributes"].update(
-            merge_mutated_attributes(
-                content,
-                metadata=metadata,
-                specs=normalize_specs(specs),
-                access_tags=access_tags,
             )
         )
 
@@ -528,7 +478,8 @@ class BaseClient(CommonBaseClient):
         self.context.logout()
 
     def refresh(self):
-        content = self._send(self._draft_request_refresh()).json()
+        draft = draft_request_refresh_node(self.uri, self._include_data_sources)
+        content = self._send(draft).json()
         self._merge_refreshed_item(content)
         return self
 
@@ -582,7 +533,7 @@ class BaseClient(CommonBaseClient):
         for data_source in data_sources:
             for asset in data_source.assets:
                 if asset.is_directory:
-                    draft = self._draft_request_read_asset_manifest(asset.id)
+                    draft = draft_request_read_asset_manifest(self.uri, asset.id)
                     manifest = self._send(draft).json()["manifest"]
                 else:
                     manifest = None
@@ -847,8 +798,13 @@ class BaseClient(CommonBaseClient):
         """
 
         self._cached_len = None
-        draft = self._draft_request_patch_metadata(
-            metadata_patch, specs_patch, access_tags_patch, content_type, drop_revision
+        draft = draft_request_patch_metadata(
+            self.uri,
+            content_type=content_type,
+            metadata_patch=metadata_patch,
+            specs_patch=specs_patch,
+            access_tags_patch=access_tags_patch,
+            drop_revision=drop_revision,
         )
         content = self._send(draft).json()
         self._merge_patched_metadata(
@@ -884,11 +840,19 @@ class BaseClient(CommonBaseClient):
         """
 
         self._cached_len = None
-        draft = self._draft_request_replace_metadata(
-            metadata, specs, access_tags, drop_revision
+        draft = draft_request_replace_metadata(
+            self.uri,
+            metadata=metadata,
+            specs=specs,
+            access_tags=access_tags,
+            drop_revision=drop_revision,
         )
         content = self._send(draft).json()
-        self._merge_replaced_metadata(content, metadata, specs, access_tags)
+        self._item["attributes"].update(
+            merge_mutated_attributes(
+                content, metadata=metadata, specs=specs, access_tags=access_tags
+            )
+        )
 
     @property
     def metadata_revisions(self):
@@ -911,11 +875,14 @@ class BaseClient(CommonBaseClient):
         """
 
         self._cached_len = None
-        self._send(self._draft_request_delete(recursive, external_only))
+        draft = draft_request_delete_node(
+            self.uri, recursive=recursive, external_only=external_only
+        )
+        self._send(draft)
 
     def close_stream(self):
         "Declare the end of a stream of writes to this node."
-        self._send(self._draft_request_close_stream())
+        self._send(draft_request_close_stream(self.uri))
 
     def __dask_tokenize__(self):
         return (type(self), self.uri)

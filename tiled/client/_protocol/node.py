@@ -48,14 +48,18 @@ from ..utils import (
     FailureKind,
     Specs,
     classify_failure,
+    http_status_code,
     normalize_specs,
+    normalize_specs_patch,
 )
 from .request import (
     RequestDraft,
     RetryPolicy,
+    asset_manifest_link,
     draft_request_delete,
     draft_request_get_item,
     register_link,
+    stream_close_link,
 )
 
 
@@ -69,31 +73,34 @@ def draft_request_refresh_node(
     return draft_request_get_item(self_link, params)
 
 
-def draft_request_read_asset_manifest(
-    manifest_link: str, asset_id: int
-) -> RequestDraft:
+def draft_request_read_asset_manifest(self_link: str, asset_id: int) -> RequestDraft:
     """Draft the request that fetches the manifest of one asset, via `/asset/manifest`.
 
     Only assets marked `is_directory` (backed by a collection of items
     addressed by relative paths) have manifests; the server answers with
     `{"manifest": [<relative paths>]}`.
     """
-    return RequestDraft("GET", manifest_link, params={"id": asset_id})
+    return RequestDraft("GET", asset_manifest_link(self_link), params={"id": asset_id})
+
+
+def draft_request_close_stream(self_link: str) -> RequestDraft:
+    "Draft the request that declares the end of a stream of writes to a node."
+    return draft_request_delete(stream_close_link(self_link))
 
 
 def draft_request_patch_metadata(
     self_link: str,
     *,
     content_type: str,
-    metadata_patch: list | None,
-    specs_patch: list | None,
-    access_tags_patch: list | None,
+    metadata_patch: list[Any] | dict[str, Any] | None,
+    specs_patch: list[Any] | None,
+    access_tags_patch: list[Any] | None,
     drop_revision: bool = False,
 ) -> RequestDraft:
     """Draft the request that patches a node's metadata, via `PATCH /metadata`.
 
-    `specs_patch` must already be normalized (see
-    `tiled.client.utils.normalize_specs_patch`).
+    Specs in `specs_patch` may be given as strings or `Spec` objects; they are
+    normalized here (see `tiled.client.utils.normalize_specs_patch`).
     The patch representation (`content_type`) travels in the JSON body; the
     HTTP `Content-Type` describes the body itself.
     """
@@ -101,7 +108,7 @@ def draft_request_patch_metadata(
     body = {
         "content-type": content_type,
         "metadata": metadata_patch,
-        "specs": specs_patch,
+        "specs": normalize_specs_patch(specs_patch, content_type),
         "access_tags": access_tags_patch,
     }
     return RequestDraft(
@@ -122,11 +129,11 @@ def draft_request_patch_metadata(
 
 
 def build_metadata_patches(
-    attributes: JSON,
+    attributes: dict[str, Any],
     metadata: JSON | None = None,
-    specs: list | None = None,
-    access_tags: list | None = None,
-) -> tuple[list | None, list | None, list | None]:
+    specs: list[Any] | None = None,
+    access_tags: list[str] | None = None,
+) -> tuple[list[Any] | None, list[Any] | None, list[Any] | None]:
     """Build JSON Patches (RFC 6902) that express updates against `attributes`.
 
     `metadata` is a `dict.update`-like specification (which may mark keys for
@@ -135,6 +142,9 @@ def build_metadata_patches(
     diffing the node's current `attributes` against the updated state; None
     means "do not touch this field".
     """
+    metadata_patch: list[Any] | None
+    specs_patch: list[Any] | None
+    access_tags_patch: list[Any] | None
     if metadata is None:
         metadata_patch = []
     else:
@@ -170,11 +180,11 @@ def build_metadata_patches(
 
 
 def merge_mutated_attributes(
-    content: JSON,
+    content: dict[str, Any],
     *,
     metadata: JSON | None = None,
-    specs: list | None = None,
-    access_tags: list | None = None,
+    specs: Specs | list[dict[str, Any]] = None,
+    access_tags: list[str] | None = None,
 ) -> dict[str, Any]:
     """The node attributes to consider current after a metadata mutation.
 
@@ -185,7 +195,7 @@ def merge_mutated_attributes(
     and from the local outcome otherwise. The response may carry a field
     that was not submitted: a validator can rewrite the metadata when only
     the specs change. Specs are always the local outcome: the normalized
-    submission is canonical.
+    submission is canonical (`specs` may hold strings or `Spec` objects).
     """
     updated: dict[str, Any] = {}
     if "metadata" in content:
@@ -193,7 +203,7 @@ def merge_mutated_attributes(
     elif metadata is not None:
         updated["metadata"] = metadata
     if specs is not None:
-        updated["specs"] = specs
+        updated["specs"] = normalize_specs(specs)
     if "access_tags" in content:
         updated["access_tags"] = content["access_tags"]
     elif access_tags is not None:
@@ -205,17 +215,18 @@ def draft_request_replace_metadata(
     self_link: str,
     *,
     metadata: JSON | None,
-    specs: list | None,
-    access_tags: list | None,
+    specs: Specs,
+    access_tags: list[str] | None,
     drop_revision: bool = False,
 ) -> RequestDraft:
     """Draft the request that replaces a node's metadata entirely, via `PUT /metadata`.
 
-    `specs` must already be normalized (`normalize_specs`).
+    `specs` may hold strings or `Spec` objects; they are normalized here
+    (`normalize_specs`).
     """
     body = {
         "metadata": metadata,
-        "specs": specs,
+        "specs": normalize_specs(specs),
         "access_tags": access_tags,
     }
     return RequestDraft(
@@ -260,21 +271,24 @@ class CreateNodeRecipe:
     """
 
     draft: RequestDraft
-    item: JSON
+    item: dict[str, Any]
     key: str
     structure_family: StructureFamily
-    specs: list[JSON]
-    data_sources: list[DataSource]
+    specs: list[dict[str, Any]]
+    data_sources: list[DataSource[Any]]
 
     @cached_property
-    def metadata(self) -> JSON:
+    def metadata(self) -> dict[str, Any]:
         """The submitted metadata, as plain JSON types.
 
         The request body normalizes numpy scalars, datetimes and the like.
         This reads the normalized form back from the body, on first use. It
         saves serializing the metadata a second time.
         """
-        return orjson.loads(self.draft.content)["metadata"]
+        body = self.draft.content
+        assert body is not None  # A create always has a body.
+        metadata: dict[str, Any] = orjson.loads(body)["metadata"]
+        return metadata
 
     @classmethod
     def for_new_node(
@@ -282,7 +296,7 @@ class CreateNodeRecipe:
         self_link: str,
         path_parts: list[str],
         structure_family: StructureFamily | str,
-        data_sources: list[DataSource],
+        data_sources: list[DataSource[Any]],
         *,
         key: str | None = None,
         metadata: JSON | None = None,
@@ -297,7 +311,7 @@ class CreateNodeRecipe:
         """
         metadata = metadata or {}
         structure_family = StructureFamily(structure_family)
-        normalized_specs = normalize_specs(specs or [])
+        normalized_specs = normalize_specs(specs or []) or []
 
         # Backompatibility: if the server is older than 0.2.4,
         # it can not accept the "properties" field in the data source.
@@ -353,7 +367,7 @@ class CreateNodeRecipe:
             data_sources=list(data_sources),
         )
 
-    def merge(self, content: JSON) -> JSON:
+    def merge(self, content: dict[str, Any]) -> dict[str, Any]:
         """Merge the server's create response `content` into the `item` skeleton.
 
         Both `self.item` and `content` are modified in place. The returned
@@ -399,7 +413,7 @@ class CreateNodeRecipe:
         item.update(content)
         return item
 
-    def matches_existing(self, existing_attrs: JSON) -> str | None:
+    def matches_existing(self, existing_attrs: dict[str, Any]) -> str | None:
         """Check whether an existing node matches the create it conflicted with.
 
         Returns None if the node's attributes match this recipe (same
@@ -452,12 +466,7 @@ class CreateNodeRecipe:
         pending the `matches_existing` check. A 409 is never itself a
         may-have-reached-server failure, so it cannot enable its own adoption.
         """
-        return (
-            may_have_reached_server
-            # Only an HTTP error response classifies as `REJECTED`.
-            and classify_failure(exc) is FailureKind.REJECTED
-            and exc.response.status_code == 409  # Conflict
-        )
+        return may_have_reached_server and http_status_code(exc) == 409  # Conflict
 
 
 def draft_request_lookup_node(
@@ -484,16 +493,19 @@ def draft_request_lookup_node(
 
 def draft_request_delete_node(
     self_link: str,
-    key: str,
+    key: str | None = None,
     *,
     recursive: bool,
     external_only: bool,
 ) -> RequestDraft:
-    """Draft the request that deletes one child node, via `DELETE /metadata`.
+    """Draft the request that deletes a node, via `DELETE /metadata`.
 
+    Deletes the node at `self_link`, or its child `key` when one is given.
     The key is percent-encoded as one path segment.
     """
+    link = self_link
+    if key is not None:
+        link = f"{self_link.rstrip('/')}/{quote(key, safe='')}"
     return draft_request_delete(
-        f"{self_link.rstrip('/')}/{quote(key, safe='')}",
-        params={"recursive": recursive, "external_only": external_only},
+        link, params={"recursive": recursive, "external_only": external_only}
     )

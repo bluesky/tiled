@@ -15,16 +15,29 @@ classification (`FailureKind`, `classify_failure`) lives in
 `tiled.client.utils`, next to the retry predicates built on it, and the
 create flow's predicates here consult it.
 
-The division of labor, in one sentence: this package describes what goes
-on the wire, as pure functions of explicit inputs; the `Common*` classes
-bind a client instance's state (its links, its structure) to these
-functions; the shells do the I/O. Each layer changes for its own reason:
-a change to the server API lands here, a change to client-side semantics
-(link selection, guards, defaults) lands in the `Common*` classes, and a
-change to transport behavior (retries, throttling, concurrency) lands in
-the shells. This is also why a builder stays here even when its only
-caller is one `Common*` method: here it is a function of a bare link,
-testable byte-for-byte without constructing a client.
+The division of labor: this package describes what goes on the wire, as
+pure functions of explicit inputs (a link, a structure, data). A client
+method (a "shell" method) builds its request by calling one of these
+functions with the client's own link and structure, sends it, and hands the
+response to the matching parser. For example, a read is three steps in one
+place:
+
+    recipe = SparseReadRecipe.for_full(link, structure, slice)   # build
+    content = self._send(recipe.draft).read()                    # send
+    return recipe.parse_response(content)                        # parse
+
+The synchronous and asynchronous clients differ only in the middle step.
+Checks that depend on the node's structure (e.g. that data fits the dtype
+and shape of an array) live in the builders, which take the structure as
+an argument, so both clients apply them. The `Common*` classes hold what
+the two clients share that is not a request: the item and its accessors
+(`shape`, `dtype`, ...), and the merges of a response into that state.
+
+Each layer changes for its own reason: a change to the server API lands
+here, and a change to transport behavior (retries, throttling,
+concurrency) lands in the shells. A builder is a function of plain values
+(a link, a structure, data), testable byte-for-byte without constructing a
+client.
 
 Three levels of description are used, by convention:
 

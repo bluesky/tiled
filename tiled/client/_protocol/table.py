@@ -25,6 +25,8 @@ from .request import RequestDraft, RetryPolicy, fill_link_template
 if TYPE_CHECKING:
     import pandas
 
+    from ...structures.table import TableStructure
+
 
 @dataclass(frozen=True)
 class TableReadRecipe:
@@ -118,11 +120,12 @@ def draft_request_write_table_partition(
 
 
 def draft_request_append_table_partition(
-    link_template: str, partition: int, dataframe: Any
+    link_template: str, npartitions: int, partition: int, dataframe: Any
 ) -> RequestDraft:
     """Draft the request that appends rows to one partition, via `PATCH /table/partition`.
 
-    The partition link is a URL template, as in
+    `partition` must be the index of one of the table's `npartitions`
+    partitions. The partition link is a URL template, as in
     `draft_request_write_table_partition`. Appending is not idempotent: if the
     server processed the request but the response was lost (e.g. a read timeout
     or a 5xx from a proxy), retrying would append the same rows a second time.
@@ -130,6 +133,11 @@ def draft_request_append_table_partition(
     request was never processed; other errors are raised to the caller, who can
     inspect the table before deciding to re-append.
     """
+    if not (0 <= partition < npartitions):
+        raise ValueError(
+            f"Partition {partition} is out of range: "
+            f"the table has {npartitions} partitions."
+        )
     url = fill_link_template(link_template, index=partition)
     return RequestDraft(
         "PATCH",
@@ -145,7 +153,7 @@ def draft_request_append_table_partition(
 # importing this module stays light.
 
 
-def data_source_from_table(data: Any) -> DataSource:
+def data_source_from_table(data: Any) -> DataSource[TableStructure]:
     """The data source that describes a table upload.
 
     `data` may be a dask or pandas DataFrame, or a dict of columns
@@ -166,7 +174,7 @@ def data_source_from_table(data: Any) -> DataSource:
 
 def data_source_for_appendable_table(
     schema: Any, npartitions: int, table_name: str | None = None
-) -> DataSource:
+) -> DataSource[TableStructure]:
     """The data source that describes an appendable (SQL-backed) table.
 
     `schema` is a `pyarrow.Schema`. `table_name` optionally names the SQL table

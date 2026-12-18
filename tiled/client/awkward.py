@@ -6,10 +6,10 @@ from .utils import export_util
 
 
 class CommonAwkwardClient:
-    """Pure awkward-array accessors and glue shared by the sync and async clients.
+    """The pure `__repr__` shared by the sync and async awkward-array clients.
 
-    A mixin over `CommonBaseClient`: everything here reads the cached
-    structure; nothing performs I/O.
+    A mixin over `CommonBaseClient`: it reads the cached structure. Nothing
+    here builds or sends a request.
     """
 
     def __repr__(self):
@@ -40,30 +40,21 @@ class CommonAwkwardClient:
 
         return f"<{type(self).__name__}>"
 
-    # Glue between instance state and the protocol layer.
-
-    def _draft_request_write(self, container):
-        "Draft the request that overwrites the array in full."
-        return draft_request_write_awkward_full(
-            self.item["links"]["full"], self.structure(), container
-        )
-
-    def _read_recipe(self, slice=...):
-        "A recipe that reads the buffers touched by `slice`."
-        return AwkwardReadRecipe.for_buffers(
-            self.item["links"]["buffers"], self.structure(), slice
-        )
-
 
 class AwkwardClient(CommonAwkwardClient, BaseClient):
     def write(self, container):
-        self._send(self._draft_request_write(container))
+        draft = draft_request_write_awkward_full(
+            self.item["links"]["full"], self.structure(), container
+        )
+        self._send(draft)
 
     def read(self, slice=...):
-        recipe = self._read_recipe(slice)
+        # Only the buffers that the slice touches are fetched.
+        recipe = AwkwardReadRecipe.for_buffers(
+            self.item["links"]["buffers"], self.structure(), slice
+        )
         content = self._send(recipe.draft).read()
-        projected_array = recipe.parse_response(content)
-        return projected_array[slice]
+        return recipe.parse_response(content)
 
     def __getitem__(self, slice):
         return self.read(slice=slice)

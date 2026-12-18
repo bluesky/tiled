@@ -5,11 +5,12 @@ import os
 import sys
 import uuid
 from collections import defaultdict
-from collections.abc import Hashable
+from collections.abc import Hashable, Iterable
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from threading import Lock
+from typing import Any
 from urllib.parse import parse_qs, quote
 from weakref import WeakValueDictionary
 
@@ -86,7 +87,7 @@ def raise_for_status(response) -> None:
     raise httpx.HTTPStatusError(message, request=request, response=response)
 
 
-def handle_error(response):
+def handle_error(response: httpx.Response) -> httpx.Response:
     if not response.is_error:
         return response
     try:
@@ -197,6 +198,13 @@ def classify_failure(exception: Exception) -> FailureKind:
     return FailureKind.OTHER
 
 
+def http_status_code(exception: Exception) -> "int | None":
+    "The status code of the response that an exception reports, if it reports one."
+    if isinstance(exception, httpx.HTTPStatusError):
+        return exception.response.status_code
+    return None
+
+
 def _retry_after_wait(response: httpx.Response) -> "bool | float":
     """Retry decision for a 429, honoring the Retry-After header.
 
@@ -277,7 +285,9 @@ class _LoggingAttempt:
 
     __slots__ = ("_attempt", "_context", "_standalone")
 
-    def __init__(self, attempt, context=None, standalone=None):
+    def __init__(
+        self, attempt: Any, context: Any = None, standalone: Any = None
+    ) -> None:
         self._attempt = attempt
         self._context = context
         self._standalone = standalone
@@ -453,7 +463,7 @@ def split_node_uri(uri: httpx.URL) -> "tuple[httpx.URL, list[str]]":
     return api_uri, node_path_parts
 
 
-def node_uri(api_uri: httpx.URL, node_path_parts) -> str:
+def node_uri(api_uri: httpx.URL, node_path_parts: Iterable[str]) -> str:
     """The URI of the item that describes the node at a path, via `/metadata`.
 
     `api_uri` ends with a slash. Each path segment is percent-encoded, so a
@@ -463,7 +473,7 @@ def node_uri(api_uri: httpx.URL, node_path_parts) -> str:
     return f"{api_uri}metadata/{path}"
 
 
-def collapse_key_segments(keys):
+def collapse_key_segments(keys: Iterable[str]) -> tuple[str, ...]:
     """Normalize a lookup of one or more keys into a tuple of path segments.
 
     Each key may itself contain slashes (`node["a/b", "c"]` is equivalent to
@@ -601,8 +611,12 @@ def export_util(file, format, context, link, params, *, repeated_param=None):
 
 
 def client_for_item(
-    context, structure_clients, item, structure=None, include_data_sources=False
-):
+    context: Any,
+    structure_clients: Any,
+    item: Any,
+    structure: Any = None,
+    include_data_sources: bool = False,
+) -> Any:
     """
     Create an instance of the appropriate client class for an item.
 
@@ -646,7 +660,7 @@ DEFAULT_TIMEOUT_PARAMS = {
 }
 
 
-def params_from_slice(slice):
+def params_from_slice(slice: Any) -> dict[str, Any]:
     "Generate URL query param ?slice=... from Python slice object."
     params = {}
     if (slice is not None) and (slice is not ...):
@@ -779,7 +793,9 @@ def chunks_repr(chunks: Chunks) -> str:
 Specs = list[str] | list[Spec] | str | None
 
 
-def normalize_specs(specs: Specs) -> list[dict[str, str]] | None:
+def normalize_specs(
+    specs: "Specs | list[dict[str, Any]]",
+) -> list[dict[str, Any]] | None:
     "Represent a list of Spec objects, strings, or dicts as a list of dicts."
 
     if specs is None:
@@ -829,7 +845,7 @@ def normalize_specs_patch(specs_patch: list | None, content_type: str) -> list |
     return normalized
 
 
-def slices_to_dask_chunks(slice_dict, shape):
+def slices_to_dask_chunks(slice_dict: Any, shape: tuple[int, ...]) -> Chunks:
     """Convert a dictionary mapping into Dask-style chunk representation
 
     For example, a dictionary in the form {index_tuple: list[NDSlice]} is

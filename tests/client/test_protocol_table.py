@@ -10,7 +10,7 @@ import pandas.testing
 import pyarrow
 import pytest
 
-from tiled.client._protocol.request import RequestDraft
+from tiled.client._protocol.request import RequestDraft, RetryPolicy
 from tiled.client._protocol.table import (
     TableReadRecipe,
     data_source_for_appendable_table,
@@ -19,7 +19,7 @@ from tiled.client._protocol.table import (
     draft_request_write_table_full,
     draft_request_write_table_partition,
 )
-from tiled.serialization.table import deserialize_arrow
+from tiled.serialization.table import deserialize_arrow, serialize_arrow
 from tiled.structures.core import StructureFamily
 from tiled.utils import APACHE_ARROW_FILE_MIME_TYPE
 
@@ -36,49 +36,40 @@ def make_dataframe(start=0, stop=3):
 
 
 @pytest.mark.parametrize(
-    "columns, expected_column_param",
+    "url_limit, columns, method, column_param, headers, content",
     [
         # Selected columns ride in the URL as a repeated `column` parameter.
-        (["A", "B"], {"column": ["A", "B"]}),
+        (2000, ["A", "B"], "GET", {"column": ["A", "B"]}, {}, None),
         # With no selection, no `column` parameter is sent.
-        (None, {}),
+        (2000, None, "GET", {}, {}, None),
+        # When the URL would be too long, the columns move to the body of a
+        # POST; `partition` stays a query parameter.
+        (
+            0,
+            ["A", "B"],
+            "POST",
+            {},
+            {"Content-Type": JSON_MIMETYPE},
+            orjson.dumps(["A", "B"]),
+        ),
+        # With no selection there is nothing to move to the body: the
+        # fallback POST carries no body and no `Content-Type` header.
+        (0, None, "POST", {}, {}, None),
     ],
+    ids=["get-columns", "get-all", "post-columns", "post-all"],
 )
-def test_read_partition_recipe_get(columns, expected_column_param):
+def test_read_partition_recipe(
+    monkeypatch, url_limit, columns, method, column_param, headers, content
+):
+    monkeypatch.setattr(RequestDraft, "URL_CHARACTER_LIMIT", url_limit)
     draft = TableReadRecipe.for_partition(PARTITION_LINK, 2, columns).draft
-    assert draft.method == "GET"
+    assert draft.method == method
     assert draft.url == PARTITION_LINK
     # The baked `partition` template in the link's query is overridden by the
     # actual partition index.
-    assert draft.params == {"partition": 2, **expected_column_param}
-    assert draft.headers == {"Accept": APACHE_ARROW_FILE_MIME_TYPE}
-    assert draft.content is None
-
-
-def test_read_partition_recipe_post(monkeypatch):
-    monkeypatch.setattr(RequestDraft, "URL_CHARACTER_LIMIT", 0)
-    columns = ["A", "B"]
-    draft = TableReadRecipe.for_partition(PARTITION_LINK, 1, columns).draft
-    assert draft.method == "POST"
-    assert draft.url == PARTITION_LINK
-    # The columns move to the body; `partition` stays a query parameter.
-    assert draft.params == {"partition": 1}
-    assert draft.headers == {
-        "Accept": APACHE_ARROW_FILE_MIME_TYPE,
-        "Content-Type": JSON_MIMETYPE,
-    }
-    assert draft.content == orjson.dumps(columns)
-
-
-def test_read_partition_recipe_post_without_columns(monkeypatch):
-    # With no column selection there is nothing to move to the body: the
-    # fallback POST carries no body and no `Content-Type` header.
-    monkeypatch.setattr(RequestDraft, "URL_CHARACTER_LIMIT", 0)
-    draft = TableReadRecipe.for_partition(PARTITION_LINK, 0, None).draft
-    assert draft.method == "POST"
-    assert draft.params == {"partition": 0}
-    assert draft.headers == {"Accept": APACHE_ARROW_FILE_MIME_TYPE}
-    assert draft.content is None
+    assert draft.params == {"partition": 2, **column_param}
+    assert draft.headers == {"Accept": APACHE_ARROW_FILE_MIME_TYPE, **headers}
+    assert draft.content == content
 
 
 def test_draft_request_write_table_full():
@@ -93,21 +84,43 @@ def test_draft_request_write_table_full():
 
 
 @pytest.mark.parametrize(
-    "builder, expected_method",
+    "build, expected_method, retry_policy",
     [
-        (draft_request_write_table_partition, "PUT"),
-        (draft_request_append_table_partition, "PATCH"),
+        (draft_request_write_table_partition, "PUT", RetryPolicy.IDEMPOTENT),
+        # Appending rows is not idempotent, so the builder declares the
+        # conservative policy and every sending shell honors it.
+        (
+            # The table has three partitions.
+            lambda link, partition, dataframe: draft_request_append_table_partition(
+                link, 3, partition, dataframe
+            ),
+            "PATCH",
+            RetryPolicy.IF_UNPROCESSED,
+        ),
     ],
+    ids=["write", "append"],
 )
-def test_draft_write_and_append_partition_requests(builder, expected_method):
+def test_draft_write_and_append_partition_requests(
+    build, expected_method, retry_policy
+):
     dataframe = make_dataframe()
-    draft = builder(PARTITION_LINK, 2, dataframe)
+    draft = build(PARTITION_LINK, 2, dataframe)
     # The partition index fills the URL template and is folded back into params.
     assert draft.method == expected_method
     assert draft.url == PARTITION_LINK.format(index=2)
     assert draft.params == {"partition": ["2"]}
     assert draft.headers == {"Content-Type": APACHE_ARROW_FILE_MIME_TYPE}
+    assert draft.retry_policy is retry_policy
     pandas.testing.assert_frame_equal(deserialize_arrow(draft.content), dataframe)
+
+
+@pytest.mark.parametrize("partition", [3, -1])
+def test_append_partition_checks_the_partition_index(partition):
+    # The table has three partitions: 0, 1 and 2.
+    with pytest.raises(ValueError, match="out of range"):
+        draft_request_append_table_partition(
+            PARTITION_LINK, 3, partition, make_dataframe()
+        )
 
 
 # Data sources submitted when creating table nodes
@@ -158,10 +171,6 @@ def test_wide_table_recipe():
 
 
 def test_read_recipe_parse_round_trip():
-    import pandas
-
-    from tiled.serialization.table import serialize_arrow
-
-    expected = pandas.DataFrame({"a": [1, 2, 3]})
+    expected = make_dataframe()
     content = bytes(serialize_arrow(APACHE_ARROW_FILE_MIME_TYPE, expected, {}))
     pandas.testing.assert_frame_equal(TableReadRecipe.parse_response(content), expected)
