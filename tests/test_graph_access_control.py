@@ -466,8 +466,13 @@ async def test_entity_update_and_delete_enforce_access_control(store, policy):
         bob_ctx,
         {"id": entity_id, "input": {"uri": "new-uri"}},
     )
-    assert denied_update.errors
-    assert "Not permitted" in denied_update.errors[0].message
+    # Bob can not read the entity, so it does not exist for him.
+    assert denied_update.errors is None
+    assert denied_update.data == {"updateEntity": None}
+    delete_mutation = "mutation($id: ID!) { deleteEntity(id: $id) }"
+    denied_delete = await _execute(delete_mutation, bob_ctx, {"id": entity_id})
+    assert denied_delete.errors is None
+    assert denied_delete.data == {"deleteEntity": False}
 
     allowed_update = await _execute(
         update_mutation,
@@ -480,7 +485,6 @@ async def test_entity_update_and_delete_enforce_access_control(store, policy):
     assert allowed_update.errors is None
     assert allowed_update.data["updateEntity"]["uri"] == "new-uri"
 
-    delete_mutation = "mutation($id: ID!) { deleteEntity(id: $id) }"
     allowed_delete_for_shared_tag = await _execute(
         delete_mutation, bob_ctx, {"id": entity_id}
     )
@@ -1133,6 +1137,7 @@ query {
     links { predicate }
 }
 """
+MISSING_ID = "00000000-0000-4000-8000-000000000000"
 
 
 async def _create_linked_pair(context, access_tags=None):
@@ -1218,3 +1223,86 @@ def test_graphql_http_listings_require_credentials():
 
         client.cookies.clear()
         assert post(query) == {"data": {"entities": [], "links": []}}
+
+
+@pytest.mark.asyncio
+async def test_mutations_of_existing_records_check_scopes_first(store):
+    """Without write:metadata a mutation is refused whether or not its target
+    exists; without read:metadata the target does not exist for the requester."""
+
+    owner_ctx = _context(store, None, "alice", READ_WRITE)
+    subject_id, _, link_id = await _create_linked_pair(owner_ctx)
+    # Mutation, the id of its target, and its result if the target does not exist
+    mutations = {
+        "deleteEntity": ("($id: ID!) { deleteEntity(id: $id) }", subject_id, False),
+        "updateEntity": (
+            '($id: ID!) { updateEntity(id: $id, input: {name: "new"}) { name } }',
+            subject_id,
+            None,
+        ),
+        "deleteLink": ("($id: ID!) { deleteLink(id: $id) }", link_id, False),
+        "updateLink": (
+            '($id: ID!) { updateLink(id: $id, input: {predicate: "new"}) { id } }',
+            link_id,
+            None,
+        ),
+    }
+
+    for name, (mutation, id_, if_missing) in mutations.items():
+        for scopes in (set(), {"read:metadata"}):
+            for target in (id_, MISSING_ID):
+                result = await _execute(
+                    "mutation" + mutation,
+                    _context(store, None, "bob", scopes),
+                    {"id": target},
+                )
+                assert [e.message for e in result.errors] == ["Not permitted"]
+        write_only = await _execute(
+            "mutation" + mutation,
+            _context(store, None, "bob", {"write:metadata"}),
+            {"id": id_},
+        )
+        assert (write_only.errors, write_only.data) == (None, {name: if_missing})
+
+    unchanged = await _execute(LISTING_QUERY, owner_ctx)
+    assert {entity["name"] for entity in unchanged.data["entities"]} == {"S", "O"}
+    assert unchanged.data["links"] == [{"predicate": "relates_to"}]
+
+
+class ReadOnlyTagPolicy(FakeTagPolicy):
+    "Grants only read:metadata on what FakeTagPolicy grants every scope on."
+
+    async def allowed_scopes(self, *args, **kwargs):
+        return (await super().allowed_scopes(*args, **kwargs)) & {"read:metadata"}
+
+
+@pytest.mark.asyncio
+async def test_linking_an_entity_requires_write_access_to_it(store, policy):
+    """An entity that the requester can not read is reported like a missing one."""
+
+    alice_ctx = _context(store, policy, "alice", READ_WRITE)
+    theirs, _, _ = await _create_linked_pair(alice_ctx, ["alice_tag"])
+    bob_ctx = _context(store, policy, "bob", READ_WRITE)
+    read_only_ctx = _context(
+        store, ReadOnlyTagPolicy({"bob": {"alice_tag"}}), "bob", READ_WRITE
+    )
+    entity = {"entityType": "sample", "name": "bobs"}
+    created = await _execute(CREATE_ENTITY_MUTATION, bob_ctx, {"input": entity})
+    own = created.data["createEntity"]["id"]
+
+    for context, subject_id, object_id, message in (
+        (bob_ctx, theirs, own, f"Subject entity '{theirs}' not found"),
+        (bob_ctx, MISSING_ID, own, f"Subject entity '{MISSING_ID}' not found"),
+        (bob_ctx, own, theirs, f"Object entity '{theirs}' not found"),
+        (bob_ctx, own, MISSING_ID, f"Object entity '{MISSING_ID}' not found"),
+        # An entity that he can read, but not write to, can not be linked either.
+        (read_only_ctx, theirs, own, "Not permitted"),
+    ):
+        link = {"subjectId": subject_id, "objectId": object_id}
+        result = await _execute(
+            CREATE_LINK_MUTATION,
+            context,
+            {"input": {**link, "predicate": "relates_to", "properties": {}}},
+        )
+        assert [e.message for e in result.errors] == [message]
+    assert len(await store.find_links()) == 1  # The one that alice created

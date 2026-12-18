@@ -13,6 +13,13 @@ Write the date in place of the "Unreleased" in the case a new version is release
   server that requires them. Without an access policy every record was
   returned; with one, the records that the policy's tags allow. Affects
   0.2.15 through 0.2.24. Reported by Zackary Loevseth.
+- The GraphQL mutations of existing records check the `write:metadata` scope
+  before looking up the record, so they no longer reveal whether it exists.
+  They also require `read:metadata`: as in the REST API, a record that the
+  requester may not read does not exist for them, so `updateEntity` and
+  `updateLink` return null and `deleteEntity` and `deleteLink` return false
+  (previously an error or, for a credential with `write:metadata` only, the
+  updated record), and `createLink` reports such an entity as not found.
 
 ### Maintenance
 

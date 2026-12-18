@@ -219,6 +219,10 @@ than being stored as a literal string.
 
 `updateEntity`, `deleteEntity`, `updateLink`, and `deleteLink` are also
 available; deleting an entity cascades to any links attached to it.
+These four mutations also require `read:metadata` scope: as in the REST API,
+a record that you may not read does not exist for you, so an update returns
+null and a delete returns false. Likewise, `createLink` requires `write:metadata`
+on both entities, and reports one that you may not read as not found.
 
 ## Tie entities to data: `nodePathParts` vs `uri`
 
