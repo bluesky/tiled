@@ -152,6 +152,10 @@ async def _policy_access_filters(info: Info, scope: str) -> object:
     page of results after the fact (which would return fewer than `limit`
     rows even when more visible rows exist).
     """
+    # Object-level policy filters must not replace credential scope checks.
+    if scope not in info.context["authn_scopes"]:
+        return NO_ACCESS
+
     policy = info.context.get("access_policy")
     if policy is None or not hasattr(policy, "filters"):
         return []

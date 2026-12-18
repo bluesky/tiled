@@ -5,6 +5,15 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 ## Unreleased
 
+### Security
+
+- The GraphQL list queries `entities` and `links`, and the `outgoingLinks` and
+  `incomingLinks` of an entity, returned graph records to requests without the
+  `read:metadata` scope, including requests with no credentials at all to a
+  server that requires them. Without an access policy every record was
+  returned; with one, the records that the policy's tags allow. Affects
+  0.2.15 through 0.2.24. Reported by Zackary Loevseth.
+
 ### Maintenance
 
 - Run the CI and documentation workflows on the `merge_group` event, so pull

@@ -8,7 +8,7 @@ from starlette.testclient import TestClient
 from tiled.access_control.protocols import normalize_access_tags
 from tiled.catalog import in_memory as catalog_in_memory
 from tiled.catalog.core import initialize_database
-from tiled.config import Database
+from tiled.config import Authentication, Database
 from tiled.graph.schema import schema
 from tiled.graph.store import (
     GraphSQLAlchemyStore,
@@ -1124,3 +1124,97 @@ def test_graphql_http_route_access_control_integration(policy):
         assert payload["data"]["link"]["id"] == link_id
 
     app.dependency_overrides.clear()
+
+
+READ_WRITE = {"read:metadata", "write:metadata"}
+LISTING_QUERY = """
+query {
+    entities { name outgoingLinks { id } incomingLinks { id } }
+    links { predicate }
+}
+"""
+
+
+async def _create_linked_pair(context, access_tags=None):
+    """Create entities "S" and "O" and a link from S to O; return their three ids."""
+    tags = {} if access_tags is None else {"accessTags": access_tags}
+    ids = []
+    for name in ("S", "O"):
+        created = await _execute(
+            CREATE_ENTITY_MUTATION,
+            context,
+            {"input": {"entityType": "sample", "name": name, "properties": {}, **tags}},
+        )
+        assert created.errors is None
+        ids.append(created.data["createEntity"]["id"])
+    link = await _execute(
+        CREATE_LINK_MUTATION,
+        context,
+        {
+            "input": {
+                "subjectId": ids[0],
+                "predicate": "relates_to",
+                "objectId": ids[1],
+                "properties": {},
+                **tags,
+            }
+        },
+    )
+    assert link.errors is None
+    return (*ids, link.data["createLink"]["id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scopes", [set(), {"write:metadata"}, {"read:data"}], ids=repr)
+@pytest.mark.parametrize("with_policy", [False, True])
+async def test_listings_require_read_metadata_scope(
+    store, filter_policy, with_policy, scopes
+):
+    """List queries require read:metadata, whether there is no access policy or one
+    whose filters would grant access: the scope is checked before they are consulted."""
+
+    policy = filter_policy if with_policy else None
+    owner_ctx = _context(store, policy, "alice", READ_WRITE)
+    await _create_linked_pair(owner_ctx, ["team"] if with_policy else None)
+
+    allowed = await _execute(LISTING_QUERY, owner_ctx)
+    assert allowed.errors is None
+    assert {
+        entity["name"]: (len(entity["outgoingLinks"]), len(entity["incomingLinks"]))
+        for entity in allowed.data["entities"]
+    } == {"S": (1, 0), "O": (0, 1)}
+    assert allowed.data["links"] == [{"predicate": "relates_to"}]
+
+    filter_calls = filter_policy.filter_calls
+    denied = await _execute(LISTING_QUERY, _context(store, policy, "alice", scopes))
+    assert denied.errors is None
+    assert denied.data == {"entities": [], "links": []}
+    assert filter_policy.filter_calls == filter_calls
+
+
+def test_graphql_http_listings_require_credentials():
+    """No dependency overrides: a server that requires an API key lists nothing without it."""
+
+    app = build_app(
+        catalog_in_memory(), authentication=Authentication(single_user_api_key="secret")
+    )
+    headers = {"Authorization": "Apikey secret"}
+    query = "query { entities { name } links { id } }"
+
+    with TestClient(app) as client:
+
+        def post(query, variables=None, **kwargs):
+            response = client.post(
+                "/api/graphql", json={"query": query, "variables": variables}, **kwargs
+            )
+            assert response.status_code == 200
+            return response.json()
+
+        entity = {"entityType": "sample", "name": "S", "properties": {}}
+        created = post(CREATE_ENTITY_MUTATION, {"input": entity}, headers=headers)
+        assert created.get("errors") is None
+        with_key = post(query, headers=headers)
+        assert with_key == {"data": {"entities": [{"name": "S"}], "links": []}}
+
+        client.cookies.clear()
+        assert post(query) == {"data": {"entities": [], "links": []}}
