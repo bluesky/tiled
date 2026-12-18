@@ -1,11 +1,14 @@
 """Write/read round trips run identically through the sync and async clients.
 
 Each test body is written once and parametrized over the two client
-flavors. The `call` helper awaits a result only when there is one to
-await, so the same lines drive `Container.write_array(...)` and
+flavors. The `call` fixture awaits the result of an async client's method,
+so the same lines drive `Container.write_array(...)` and
 `await AsyncContainer.write_array(...)` alike. Where the APIs
 deliberately diverge (`len(c)` vs `await c.len()`, iteration), small
 helpers below bridge the difference.
+
+The two flavors connect to separate servers (see conftest), so a key only
+has to be unique within this module.
 """
 
 import inspect
@@ -16,6 +19,7 @@ import pandas.testing
 import pytest
 
 from tiled.queries import Key
+from tiled.utils import Conflicts
 
 # The app fixture is shared per module, so every test must use the
 # module-scoped event loop (see conftest).
@@ -24,14 +28,6 @@ pytestmark = pytest.mark.asyncio(loop_scope="module")
 rng = numpy.random.default_rng(42)
 
 FLAVORS = ["sync", "aio"]
-
-
-async def call(fn, /, *args, **kwargs):
-    "Call a sync or async callable uniformly: await the result if awaitable."
-    result = fn(*args, **kwargs)
-    if inspect.isawaitable(result):
-        result = await result
-    return result
 
 
 async def to_list(iterable):
@@ -58,26 +54,72 @@ def client(flavor, sync_client, aclient):
     return {"sync": sync_client, "aio": aclient}[flavor]
 
 
-async def test_round_trip_array(flavor, client):
+@pytest.fixture
+def call(flavor):
+    """Call a method of either client and return its result.
+
+    A method that does I/O is a coroutine function in the async client and a
+    plain function in the sync client. The check below fails if a method of
+    the async client blocks instead of returning an awaitable.
+    """
+
+    async def call(fn, /, *args, **kwargs):
+        result = fn(*args, **kwargs)
+        assert inspect.isawaitable(result) == (flavor == "aio")
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+
+    return call
+
+
+async def test_round_trip_array(client, call):
     expected = rng.random((3, 4))
-    node = await call(
-        client.write_array, expected, key=f"arr-{flavor}", metadata={"n": 1}
-    )
+    node = await call(client.write_array, expected, key="arr", metadata={"n": 1})
     numpy.testing.assert_array_equal(await call(node.read), expected)
     numpy.testing.assert_array_equal(
         await call(node.read, numpy.s_[1:, :2]), expected[1:, :2]
     )
     assert node.metadata["n"] == 1
     assert node.shape == (3, 4)
+    assert node.dtype == expected.dtype
+    assert len(node) == 3  # like numpy, the size of the zeroth axis
     # Overwrite, and read back through a fresh lookup.
     await call(node.write, expected + 1)
-    again = await call(client.get, f"arr-{flavor}")
+    again = await call(client.get, "arr")
     numpy.testing.assert_array_equal(await call(again.read), expected + 1)
+    # Without a key, a unique one is generated client-side.
+    anonymous = await call(client.write_array, expected)
+    assert anonymous.item["id"]
+    numpy.testing.assert_array_equal(await call(anonymous.read), expected)
+    # Array-likes that are not numpy arrays are coerced.
+    coerced = await call(client.write_array, [1, 2, 3], key="coerced")
+    numpy.testing.assert_array_equal(await call(coerced.read), [1, 2, 3])
+    # Delete the node.
+    await call(again.delete, external_only=False)
+    assert await call(client.get, "arr") is None
 
 
-async def test_round_trip_table(flavor, client):
+async def test_round_trip_array_patch(client, call):
+    node = await call(client.write_array, numpy.ones((2, 2)), key="patched")
+    # Extend via patch; the cached structure is updated.
+    await call(node.patch, numpy.full((1, 2), 2.0), offset=(2,), extend=True)
+    assert node.shape == (3, 2)
+    numpy.testing.assert_array_equal((await call(node.read))[2], [2.0, 2.0])
+    # Patching beyond the extent without extend=True raises Conflicts
+    # (which subclasses ValueError).
+    with pytest.raises(Conflicts):
+        await call(node.patch, numpy.full((1, 2), 3.0), offset=(5,))
+    # A dtype mismatch is rejected client-side.
+    with pytest.raises(ValueError, match="dtype"):
+        await call(
+            node.patch, numpy.ones((1, 2), dtype="int32"), offset=(3,), extend=True
+        )
+
+
+async def test_round_trip_table(client, call):
     expected = pandas.DataFrame({"a": [1, 2, 3], "b": [4.0, 5.0, 6.0]})
-    node = await call(client.write_table, expected, key=f"table-{flavor}")
+    node = await call(client.write_table, expected, key="table")
     pandas.testing.assert_frame_equal(await call(node.read), expected)
     pandas.testing.assert_frame_equal(await call(node.read_partition, 0), expected)
     pandas.testing.assert_frame_equal(await call(node.read, ["a"]), expected[["a"]])
@@ -87,15 +129,16 @@ async def test_round_trip_table(flavor, client):
         await call(node.read_partition, 99)
 
 
-async def test_round_trip_appendable_table(flavor, client):
+async def test_round_trip_appendable_table(client, call):
     import pyarrow
 
     expected = pyarrow.Table.from_pydict({"a": [1, 2, 3], "b": [4.0, 5.0, 6.0]})
-    node = await call(
-        client.create_appendable_table, expected.schema, key=f"appendable-{flavor}"
-    )
+    node = await call(client.create_appendable_table, expected.schema, key="appendable")
     await call(node.append_partition, 0, expected)
     await call(node.append_partition, 0, expected)
+    # The partition comes first; the data in its place is rejected.
+    with pytest.raises(TypeError):
+        await call(node.append_partition, expected, 0)
     actual = await call(node.read)
     assert len(actual) == 2 * expected.num_rows
     pandas.testing.assert_frame_equal(
@@ -105,7 +148,7 @@ async def test_round_trip_appendable_table(flavor, client):
     )
 
 
-async def test_round_trip_sparse(flavor, client):
+async def test_round_trip_sparse(client, call):
     import sparse
 
     coo = sparse.COO(
@@ -116,7 +159,7 @@ async def test_round_trip_sparse(flavor, client):
         coords=coo.coords,
         data=coo.data,
         shape=coo.shape,
-        key=f"sparse-{flavor}",
+        key="sparse",
     )
     actual = await call(node.read)
     numpy.testing.assert_array_equal(actual.todense(), coo.todense())
@@ -124,11 +167,11 @@ async def test_round_trip_sparse(flavor, client):
     assert node.shape == (10,)
 
 
-async def test_round_trip_awkward(flavor, client):
+async def test_round_trip_awkward(client, call):
     import awkward
 
     expected = awkward.Array([[1, 2, 3], [], [4, 5]])
-    node = await call(client.write_awkward, expected, key=f"awkward-{flavor}")
+    node = await call(client.write_awkward, expected, key="awkward")
     actual = await call(node.read)
     assert actual.tolist() == expected.tolist()
     sliced = await call(node.read, numpy.s_[0])
@@ -136,11 +179,11 @@ async def test_round_trip_awkward(flavor, client):
 
 
 @pytest.mark.parametrize("max_partition_bytes", [None, 64])
-async def test_round_trip_ragged(flavor, client, max_partition_bytes):
-    # With a tiny max_partition_bytes the upload is split into blocks
-    # (sequential in the sync client, concurrent in the async one).
+async def test_round_trip_ragged(client, call, max_partition_bytes):
+    # With a tiny max_partition_bytes the upload is split into blocks,
+    # which both clients write one after another.
     expected = [[1.0, 2.0], [3.0], [4.0, 5.0, 6.0], [7.0]]
-    key = f"ragged-{flavor}-{max_partition_bytes}"
+    key = f"ragged-{max_partition_bytes}"
     node = await call(
         client.write_ragged,
         expected,
@@ -154,19 +197,23 @@ async def test_round_trip_ragged(flavor, client, max_partition_bytes):
     assert node.shape[0] == 5
 
 
-async def test_round_trip_container(flavor, client):
-    parent = await call(
-        client.create_container, f"cont-{flavor}", metadata={"title": "parent"}
-    )
+async def test_round_trip_container(client, call):
+    parent = await call(client.create_container, "cont", metadata={"title": "parent"})
+    assert parent.item["id"] == "cont"
+    assert dict(parent.metadata) == {"title": "parent"}
     await call(parent.write_array, numpy.arange(2), key="r", metadata={"color": "red"})
     await call(parent.write_array, numpy.arange(3), key="b", metadata={"color": "blue"})
     assert await length_of(parent) == 2
     assert await to_list(parent.keys()) == ["r", "b"]
 
-    # Metadata mutation.
-    await call(parent.update_metadata, {"title": "updated"})
-    await call(parent.refresh)
+    # Metadata mutation. The change is persistent, not only local.
+    await call(parent.update_metadata, {"title": "updated", "count": 3})
     assert parent.metadata["title"] == "updated"
+    await call(parent.refresh)
+    assert dict(parent.metadata) == {"title": "updated", "count": 3}
+    await call(parent.replace_metadata, {"only": "this"})
+    await call(parent.refresh)
+    assert dict(parent.metadata) == {"only": "this"}
 
     # search() and sort() are shared (pure) and honored by both clients.
     reds = parent.search(Key("color") == "red")
@@ -187,19 +234,14 @@ async def test_round_trip_container(flavor, client):
     assert await to_list(parent.keys()) == ["b"]
 
 
-async def test_round_trip_search_deep(flavor, client):
-    parent = await call(client.create_container, f"deep-{flavor}")
+async def test_round_trip_search_deep(client, call):
+    parent = await call(client.create_container, "deep")
     inner = await call(parent.create_container, "inner")
+    await call(inner.write_array, numpy.arange(3), key="target", metadata={"tag": "x"})
     await call(
-        inner.write_array, numpy.arange(3), key="target", metadata={"deep_tag": flavor}
+        parent.write_array, numpy.arange(2), key="shallow", metadata={"tag": "x"}
     )
-    await call(
-        parent.write_array,
-        numpy.arange(2),
-        key="shallow",
-        metadata={"deep_tag": flavor},
-    )
-    results = parent.search_deep(Key("deep_tag") == flavor)
+    results = parent.search_deep(Key("tag") == "x")
     assert await length_of(results) == 2
     keys = await to_list(results.keys())
     assert set(keys) == {("inner", "target"), ("shallow",)}
@@ -208,7 +250,7 @@ async def test_round_trip_search_deep(flavor, client):
     numpy.testing.assert_array_equal(await call(found.read), numpy.arange(3))
     assert await call(results.get, ("no", "such", "key")) is None
     # Narrower search: limit the depth.
-    shallow_only = parent.search_deep(Key("deep_tag") == flavor, max_depth=1)
+    shallow_only = parent.search_deep(Key("tag") == "x", max_depth=1)
     assert await to_list(shallow_only.keys()) == [("shallow",)]
     # At least one query is required.
     with pytest.raises(TypeError):
