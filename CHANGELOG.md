@@ -42,6 +42,12 @@ Write the date in place of the "Unreleased" in the case a new version is release
 - `ArrayClient.fetch_count` and `DaskArrayClient.fetch_count`, which existed
   to compute progress-bar totals. Totals are now derived from the chunking of
   the lazy (dask) read, which is one chunk per HTTP request.
+- `write_partition` and `append_partition` no longer accept the data before
+  the partition index. That order has raised a `DeprecationWarning` since
+  v0.1.0; it now raises a `TypeError` that names the order to use,
+  `(partition, dataframe)`. The `TiledWriter` that bluesky 1.15.1 and
+  earlier ship in `bluesky.callbacks.tiled_writer` uses the old order;
+  bluesky 1.16.0 and `bluesky-tiled-plugins` use the current one.
 
 ### Fixed
 
@@ -79,6 +85,8 @@ Write the date in place of the "Unreleased" in the case a new version is release
 - `CompositeClient.read` works when a selected variable is a scalar.
 - `append_partition` rejects a partition index that is out of range. The
   index one past the last partition, and negative indexes, were accepted.
+  `write_partition` and `append_partition` accept any integer as the index,
+  such as a numpy integer.
 - `update_metadata` and `patch_metadata` accept `Spec` instances in a specs
   patch and keep the local `specs` readable. `patch_metadata` leaves the
   caller's patch unmodified.

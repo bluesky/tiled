@@ -11,6 +11,7 @@ response content back through the parsers.
 
 from __future__ import annotations
 
+import operator
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -102,6 +103,23 @@ def draft_request_write_table_full(link: str, dataframe: Any) -> RequestDraft:
     )
 
 
+def _partition_index(partition: Any) -> int:
+    """Check that a partition is given as an integer index, and return it.
+
+    The write methods take `(partition, dataframe)`. Data in the place of the
+    index is a likely mistake, so the error names the order to use.
+    """
+    try:
+        if isinstance(partition, bool):
+            raise TypeError
+        return operator.index(partition)
+    except TypeError:
+        raise TypeError(
+            "The partition must be an integer index, given before the data: "
+            f"(partition, dataframe). Got {type(partition).__name__}."
+        ) from None
+
+
 def draft_request_write_table_partition(
     link_template: str, partition: int, dataframe: Any
 ) -> RequestDraft:
@@ -110,7 +128,7 @@ def draft_request_write_table_partition(
     The server provides the partition link as a URL template with an `index`
     placeholder, filled in with the partition index.
     """
-    url = fill_link_template(link_template, index=partition)
+    url = fill_link_template(link_template, index=_partition_index(partition))
     return RequestDraft(
         "PUT",
         url,
@@ -133,6 +151,7 @@ def draft_request_append_table_partition(
     request was never processed; other errors are raised to the caller, who can
     inspect the table before deciding to re-append.
     """
+    partition = _partition_index(partition)
     if not (0 <= partition < npartitions):
         raise ValueError(
             f"Partition {partition} is out of range: "

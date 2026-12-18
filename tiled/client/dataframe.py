@@ -1,6 +1,5 @@
 import concurrent.futures
 import functools
-import warnings
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse
 
@@ -210,28 +209,12 @@ class _DaskDataFrameClient(CommonDataFrameClient, BaseClient):
         self._send(draft)
 
     def write_partition(self, partition, dataframe):
-        # The order of arguments has changed; check that the user input is correct
-        if not isinstance(partition, int):
-            warnings.warn(
-                "The order of arguments has changed: please use write_partition(partition, dataframe).",  # noqa: E501
-                DeprecationWarning,
-                stacklevel=2,
-            )
-            partition, dataframe = dataframe, partition
         draft = draft_request_write_table_partition(
             self.item["links"]["partition"], partition, dataframe
         )
         self._send(draft)
 
     def append_partition(self, partition, dataframe):
-        # The order of arguments has changed; check that the user input is correct
-        if not isinstance(partition, int):
-            warnings.warn(
-                "The order of arguments has changed: please use append_partition(partition, dataframe).",  # noqa: E501
-                DeprecationWarning,
-                stacklevel=2,
-            )
-            partition, dataframe = dataframe, partition
         # The draft's retry policy is conservative because appending is not
         # idempotent; see `draft_request_append_table_partition`.
         draft = draft_request_append_table_partition(

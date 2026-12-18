@@ -5,6 +5,7 @@ builders, and response parsers as plain functions, with no server and no I/O.
 """
 
 import meteorjson as orjson
+import numpy
 import pandas
 import pandas.testing
 import pyarrow
@@ -112,6 +113,31 @@ def test_draft_write_and_append_partition_requests(
     assert draft.headers == {"Content-Type": APACHE_ARROW_FILE_MIME_TYPE}
     assert draft.retry_policy is retry_policy
     pandas.testing.assert_frame_equal(deserialize_arrow(draft.content), dataframe)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        draft_request_write_table_partition,
+        lambda link, partition, dataframe: draft_request_append_table_partition(
+            link, 3, partition, dataframe
+        ),
+    ],
+    ids=["write", "append"],
+)
+def test_data_before_partition_is_rejected(build):
+    # The data in the place of the partition index is reported with the
+    # order to use, before anything is sent.
+    with pytest.raises(TypeError, match=r"\(partition, dataframe\)"):
+        build(PARTITION_LINK, make_dataframe(), 2)
+    # Only an integer is an index.
+    for not_an_index in (2.0, "2", True, None):
+        with pytest.raises(TypeError, match=r"\(partition, dataframe\)"):
+            build(PARTITION_LINK, not_an_index, make_dataframe())
+    # Any integer is an index, e.g. a numpy integer.
+    assert build(PARTITION_LINK, numpy.int64(2), make_dataframe()).params == {
+        "partition": ["2"]
+    }
 
 
 @pytest.mark.parametrize("partition", [3, -1])
