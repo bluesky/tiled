@@ -20,7 +20,11 @@ import httpx2 as httpx
 import stamina
 
 from ...structures.core import StructureFamily
-from .._protocol.node import draft_request_delete_node, draft_request_lookup_node
+from .._protocol.node import (
+    CreateNodeRecipe,
+    draft_request_delete_node,
+    draft_request_lookup_node,
+)
 from ..container import CommonContainer, CommonDeepSearchResults
 from ..utils import (
     TILED_RETRY_ATTEMPTS,
@@ -235,13 +239,16 @@ class AsyncContainer(CommonContainer, AsyncBaseClient):
         create_container
         """
         self._cached_len = None
-        create_recipe = self._create_node_recipe(
+        create_recipe = CreateNodeRecipe.for_new_node(
+            self.uri,
+            self.path_parts,
             structure_family,
             data_sources,
             key=key,
             metadata=metadata,
             specs=specs,
             access_tags=access_tags,
+            library_version=self.context.server_info.library_version,
         )
 
         # All failure semantics live in the recipe's predicates; this loop is

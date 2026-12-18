@@ -49,10 +49,10 @@ logger = logging.getLogger("tiled.client")
 
 
 class CommonContainer(CommonBaseClient):
-    """Pure container state and glue shared by the sync and async clients.
+    """Pure container state shared by the sync and async clients.
 
     Holds the active queries and sorting (and the search builder they
-    define) and binds instance state to the protocol layer. No I/O; see
+    define), and decides whether a conflicting node is adoptable. No I/O; see
     `Container` and `tiled.client.aio.AsyncContainer`.
     """
 
@@ -89,13 +89,9 @@ class CommonContainer(CommonBaseClient):
         self._children_search_builder = ChildrenSearchBuilder.from_queries(
             item["links"]["search"], self._queries, self._sorting
         )
-        # Expose the encoded parameters as plain attributes; subclasses
-        # (e.g. `composite.py`) read them directly.
+        # Expose the encoded queries as a plain attribute; `composite.py`
+        # reads it directly.
         self._queries_as_params = self._children_search_builder.fixed_params
-        self._sorting_params = self._children_search_builder.sorting_params
-        self._reversed_sorting_params = (
-            self._children_search_builder.reversed_sorting_params
-        )
 
         super().__init__(
             context=context,
@@ -155,23 +151,7 @@ class CommonContainer(CommonBaseClient):
         """
         return self.new_variation(sorting=sorting)
 
-    def _create_node_recipe(
-        self, structure_family, data_sources, *, key, metadata, specs, access_tags
-    ):
-        "A recipe that creates a new node under this container."
-        return CreateNodeRecipe.for_new_node(
-            self.uri,
-            self.path_parts,
-            structure_family,
-            data_sources,
-            key=key,
-            metadata=metadata,
-            specs=specs,
-            access_tags=access_tags,
-            library_version=self.context.server_info.library_version,
-        )
-
-    def _adopt_if_matching(self, create_recipe, existing):
+    def _adopt_if_matching(self, create_recipe: CreateNodeRecipe, existing: Any) -> Any:
         """Decide whether an existing node is adoptable as the result of a create.
 
         `existing` is the client fetched for the conflicting key, or None if
@@ -678,13 +658,16 @@ class Container(CommonContainer, BaseClient, collections.abc.Mapping, IndexersMi
         """
 
         self._cached_len = None
-        create_recipe = self._create_node_recipe(
+        create_recipe = CreateNodeRecipe.for_new_node(
+            self.uri,
+            self.path_parts,
             structure_family,
             data_sources,
             key=key,
             metadata=metadata,
             specs=specs,
             access_tags=access_tags,
+            library_version=self.context.server_info.library_version,
         )
 
         # All failure semantics live in the recipe's predicates; this loop is
@@ -1362,18 +1345,17 @@ class CommonDeepSearchResults(LengthCacheMixin):
     def __init__(
         self,
         *,
-        context,
-        link,
-        structure_clients,
-        queries,
-        max_depth=None,
-        include_data_sources=False,
-        root_path_parts=(),
-    ):
+        context: Any,
+        link: str,
+        structure_clients: Any,
+        queries: Iterable[Any],
+        max_depth: int | None = None,
+        include_data_sources: bool = False,
+        root_path_parts: Iterable[str] = (),
+    ) -> None:
         self.context = context
         self.structure_clients = structure_clients
         self._queries = list(queries)
-        self._max_depth = max_depth
         self._include_data_sources = include_data_sources
         self._root_path_parts = tuple(root_path_parts)
         self._pages_builder = DeepSearchBuilder.from_queries(
@@ -1383,7 +1365,7 @@ class CommonDeepSearchResults(LengthCacheMixin):
             include_data_sources=include_data_sources,
         )
 
-    def _result_key(self, item):
+    def _result_key(self, item: dict[str, Any]) -> tuple[str, ...]:
         """The result's key: path segments relative to the searched node.
 
         The server reports `ancestors` relative to the true root, like every

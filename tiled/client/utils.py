@@ -5,12 +5,13 @@ import os
 import sys
 import uuid
 from collections import defaultdict
-from collections.abc import Hashable
+from collections.abc import Hashable, Iterable
 from contextlib import contextmanager
-from copy import copy
 from dataclasses import asdict
 from pathlib import Path
 from threading import Lock
+from typing import Any
+from urllib.parse import parse_qs, quote
 from weakref import WeakValueDictionary
 
 import httpx2 as httpx
@@ -86,7 +87,7 @@ def raise_for_status(response) -> None:
     raise httpx.HTTPStatusError(message, request=request, response=response)
 
 
-def handle_error(response):
+def handle_error(response: httpx.Response) -> httpx.Response:
     if not response.is_error:
         return response
     try:
@@ -197,6 +198,13 @@ def classify_failure(exception: Exception) -> FailureKind:
     return FailureKind.OTHER
 
 
+def http_status_code(exception: Exception) -> "int | None":
+    "The status code of the response that an exception reports, if it reports one."
+    if isinstance(exception, httpx.HTTPStatusError):
+        return exception.response.status_code
+    return None
+
+
 def _retry_after_wait(response: httpx.Response) -> "bool | float":
     """Retry decision for a 429, honoring the Retry-After header.
 
@@ -277,7 +285,9 @@ class _LoggingAttempt:
 
     __slots__ = ("_attempt", "_context", "_standalone")
 
-    def __init__(self, attempt, context=None, standalone=None):
+    def __init__(
+        self, attempt: Any, context: Any = None, standalone: Any = None
+    ) -> None:
         self._attempt = attempt
         self._context = context
         self._standalone = standalone
@@ -369,8 +379,8 @@ def patch_conflict_exception(status_code, body):
 
     A 409 (Conflict) maps to `Conflicts`; a 400 (Bad Request) maps to
     `ValueError`. The server's `detail` message is surfaced as-is: the server
-    phrases it in interface-neutral terms (NB servers older than 0.2.21
-    phrased it in terms of URL query parameters).
+    phrases it in interface-neutral terms (NB servers up to 0.2.24 phrase it
+    in terms of URL query parameters).
     """
     exception_type = Conflicts if status_code == httpx.codes.CONFLICT else ValueError
     return exception_type(body.get("detail", "Array parameters conflict."))
@@ -392,7 +402,78 @@ def translating_patch_conflicts():
         raise
 
 
-def collapse_key_segments(keys):
+def resolve_api_key(uri: httpx.URL, api_key: "str | None") -> "str | None":
+    """The API key to connect with: the one given, or one found elsewhere.
+
+    The key is given explicitly or in the query of the URI (`?api_key=...`,
+    so that a URI can be pasted as a whole). Giving it both ways is an error.
+    When it is given neither way, the environment variable `TILED_API_KEY` is
+    used, if it is set. The caller sends the key in a header and drops the
+    URI's query: the server would accept the key in the query, but a header
+    is a little more secure (e.g. not logged).
+    """
+    parsed_params = parse_qs(uri.query.decode())
+    api_key_list = parsed_params.pop("api_key", None)
+    if api_key_list is not None:
+        if api_key is not None:
+            raise ValueError(
+                "api_key was provided as query parameter in URI and as keyword argument. Pick one."
+            )
+        if len(api_key_list) != 1:
+            raise ValueError("Cannot handle two api_key query parameters")
+        (api_key,) = api_key_list
+    if api_key is None:
+        # Check for an API key from the environment.
+        api_key = os.getenv("TILED_API_KEY")
+    return api_key
+
+
+def split_node_uri(uri: httpx.URL) -> "tuple[httpx.URL, list[str]]":
+    """Split the URI of a node into the URI of the API root and the node's path.
+
+    For example, "https://example.com/api/v1/metadata/a/b/c" splits into
+    "https://example.com/api/v1" and ["a", "b", "c"]. A URI that stops short
+    of the API root is completed: "https://example.com" and
+    "https://example.com/api" both give "https://example.com/api/v1".
+    The query of the URI (e.g. `?api_key=...`) is kept.
+    """
+    node_path_parts: list[str] = []
+    if "/metadata" in uri.path:
+        api_path, _, node_path = uri.path.partition("/metadata")
+        api_uri = uri.copy_with(path=api_path)
+        node_path_parts.extend([segment for segment in node_path.split("/") if segment])
+    # Below we handle the case where we are given *less* than the full URI
+    # to the root endpoint. Here we are taking some care to plan for the case
+    # where tiled is served at a sub-path, even though that is not yet supported
+    # on the server side.
+    elif "/api" not in uri.path:
+        # Looks like we were given the root path (to the HTML landing page).
+        path = uri.path
+        if path.endswith("/"):
+            path = path[:-1]
+        api_uri = uri.copy_with(path=f"{path}/api/v1")
+    elif "/v1" not in uri.path:
+        # Looks like we were given the /api but no version.
+        path = uri.path
+        if path.endswith("/"):
+            path = path[:-1]
+        api_uri = uri.copy_with(path=f"{path}/v1")
+    else:
+        api_uri = uri
+    return api_uri, node_path_parts
+
+
+def node_uri(api_uri: httpx.URL, node_path_parts: Iterable[str]) -> str:
+    """The URI of the item that describes the node at a path, via `/metadata`.
+
+    `api_uri` ends with a slash. Each path segment is percent-encoded, so a
+    key may hold characters that have a meaning in a URL, such as "#" or "?".
+    """
+    path = "/".join(quote(segment, safe="") for segment in node_path_parts)
+    return f"{api_uri}metadata/{path}"
+
+
+def collapse_key_segments(keys: Iterable[str]) -> tuple[str, ...]:
     """Normalize a lookup of one or more keys into a tuple of path segments.
 
     Each key may itself contain slashes (`node["a/b", "c"]` is equivalent to
@@ -530,8 +611,12 @@ def export_util(file, format, context, link, params, *, repeated_param=None):
 
 
 def client_for_item(
-    context, structure_clients, item, structure=None, include_data_sources=False
-):
+    context: Any,
+    structure_clients: Any,
+    item: Any,
+    structure: Any = None,
+    include_data_sources: bool = False,
+) -> Any:
     """
     Create an instance of the appropriate client class for an item.
 
@@ -575,7 +660,7 @@ DEFAULT_TIMEOUT_PARAMS = {
 }
 
 
-def params_from_slice(slice):
+def params_from_slice(slice: Any) -> dict[str, Any]:
     "Generate URL query param ?slice=... from Python slice object."
     params = {}
     if (slice is not None) and (slice is not ...):
@@ -708,7 +793,9 @@ def chunks_repr(chunks: Chunks) -> str:
 Specs = list[str] | list[Spec] | str | None
 
 
-def normalize_specs(specs: Specs) -> list[dict[str, str]] | None:
+def normalize_specs(
+    specs: "Specs | list[dict[str, Any]]",
+) -> list[dict[str, Any]] | None:
     "Represent a list of Spec objects, strings, or dicts as a list of dicts."
 
     if specs is None:
@@ -740,22 +827,25 @@ def normalize_specs_patch(specs_patch: list | None, content_type: str) -> list |
 
     The two patch representations carry specs differently: a merge patch
     lists the specs themselves (normalized by `normalize_specs`), while a
-    JSON patch wraps each spec in an operation's `value`.
+    JSON patch wraps each spec in an operation's `value`. A spec may be given
+    as a string or as a `Spec`. The caller's patch is left as it is.
     """
     if specs_patch is None:
         return None
     if content_type == patch_mimetypes.MERGE_PATCH:
         return normalize_specs(specs_patch)
     normalized: list = []
-    for spec_patch in copy(specs_patch):
+    for spec_patch in specs_patch:
         value = spec_patch.get("value", None)
         if isinstance(value, str):
-            spec_patch["value"] = asdict(Spec(value))
+            value = Spec(value)
+        if isinstance(value, Spec):
+            spec_patch = {**spec_patch, "value": asdict(value)}
         normalized.append(spec_patch)
     return normalized
 
 
-def slices_to_dask_chunks(slice_dict, shape):
+def slices_to_dask_chunks(slice_dict: Any, shape: tuple[int, ...]) -> Chunks:
     """Convert a dictionary mapping into Dask-style chunk representation
 
     For example, a dictionary in the form {index_tuple: list[NDSlice]} is

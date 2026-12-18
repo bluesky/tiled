@@ -40,18 +40,23 @@ class AwkwardReadRecipe:
         draft to interpret them.
     length : int
         Top-level length of the array.
+    slice : Any
+        The slice that is read. The response holds whole buffers, not sliced
+        ones, so the slice is applied to the decoded array.
     """
 
     draft: RequestDraft
     form: awkward.forms.Form
     length: int
+    slice: Any = ...
 
     def parse_response(self, content: bytes) -> awkward.Array:
-        "Decode a zipped-buffers response into an awkward array with the projected form."
+        "Decode a zipped-buffers response into the slice of the array that was read."
         container = from_zipped_buffers(content, self.form, self.length)
-        return awkward.from_buffers(
+        projected_array = awkward.from_buffers(
             self.form, self.length, container, allow_noncanonical_form=True
         )
+        return projected_array[self.slice]
 
     @classmethod
     def for_buffers(
@@ -77,7 +82,7 @@ class AwkwardReadRecipe:
             headers={"Accept": ZIP_MIMETYPE, "Content-Type": JSON_MIMETYPE},
             content=orjson.dumps(form_keys),
         )
-        return cls(draft, projected_form, structure.length)
+        return cls(draft, projected_form, structure.length, slice)
 
 
 def draft_request_write_awkward_full(

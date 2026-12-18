@@ -28,11 +28,22 @@ if TYPE_CHECKING:
     from .stream import ArraySubscription
 
 
+def count_fetches(lazy_array):
+    """The number of HTTP requests that computing a lazy (dask) read makes.
+
+    The lazy read is chunked by sub-fetch, so there is one request per chunk.
+    A zero-size array is constructed locally, with no requests at all.
+    """
+    if lazy_array.size == 0:
+        return 0
+    return math.prod(len(c) for c in lazy_array.chunks)
+
+
 class CommonArrayClient:
     """Pure array accessors shared by the synchronous and asynchronous clients.
 
     A mixin over `CommonBaseClient`: everything here reads the cached
-    structure; nothing performs I/O.
+    structure. Nothing here builds or sends a request.
     """
 
     # The limit on the expected size of the response body (before compression).
@@ -87,43 +98,6 @@ class CommonArrayClient:
             f"<{type(self).__name__}"
             + "".join(f" {k}={v}" for k, v in attrs.items())
             + ">"
-        )
-
-    # -- Glue between instance state and the protocol layer ------------------
-    # Pure methods that bind this client's state (item, structure) to the
-    # builders and parsers in `tiled.client._protocol`. The sync and async
-    # shells share them; only the sends in between differ.
-
-    def _read_recipe(self, slice):
-        "A recipe that reads the whole array or a slice of it."
-        return ArrayReadRecipe.for_full(
-            self.item["links"]["full"],
-            self.structure(),
-            NDSlice(slice),
-            self.RESPONSE_BYTESIZE_LIMIT,
-        )
-
-    def _draft_request_write(self, array, persist):
-        "Draft the request that overwrites the whole array, checking that the data fits."
-        return draft_request_write_array_full(
-            self.item["links"]["full"], self.structure(), array, persist
-        )
-
-    def _draft_request_write_block(self, array, block, slice, persist):
-        "Draft the request that overwrites one block, checking that the data fits."
-        return draft_request_write_array_block(
-            self.item["links"]["block"], self.structure(), block, array, slice, persist
-        )
-
-    def _draft_request_patch(self, array, offset, extend, persist):
-        "Draft the request that patches a slice of the array, checking the dtype."
-        if array.dtype != self.dtype:
-            raise ValueError(
-                f"Data given to patch has dtype {array.dtype} which does not "
-                f"match the dtype of this array {self.dtype}."
-            )
-        return draft_request_patch_array_full(
-            self.item["links"]["full"], array, offset, extend, persist
         )
 
 
@@ -208,7 +182,12 @@ class _DaskArrayClient(CommonArrayClient, BaseClient):
 
         The array will be internally chunked with dask.
         """
-        recipe = self._read_recipe(slice)
+        recipe = ArrayReadRecipe.for_full(
+            self.item["links"]["full"],
+            self.structure(),
+            NDSlice(slice),
+            self.RESPONSE_BYTESIZE_LIMIT,
+        )
 
         # An array with 0 as one of its dimensions never contains data, so
         # it is constructed locally without contacting the service.
@@ -246,10 +225,16 @@ class _DaskArrayClient(CommonArrayClient, BaseClient):
         return dask_array
 
     def write(self, array, persist=True):
-        self._send(self._draft_request_write(array, persist))
+        draft = draft_request_write_array_full(
+            self.item["links"]["full"], self.structure(), array, persist
+        )
+        self._send(draft)
 
     def write_block(self, array, block, slice=..., persist=True):
-        self._send(self._draft_request_write_block(array, block, slice, persist))
+        draft = draft_request_write_array_block(
+            self.item["links"]["block"], self.structure(), block, array, slice, persist
+        )
+        self._send(draft)
 
     def patch(
         self,
@@ -312,7 +297,9 @@ class _DaskArrayClient(CommonArrayClient, BaseClient):
                    [[0., 0.],
                     [0., 0.]]])
         """
-        draft = self._draft_request_patch(array, offset, extend, persist)
+        draft = draft_request_patch_array_full(
+            self.item["links"]["full"], self.structure(), array, offset, extend, persist
+        )
         with translating_patch_conflicts():
             response = self._send(draft)
         # Update cached structure.
@@ -404,10 +391,7 @@ class DaskArrayClient(_DaskArrayClient):
     def compute(self):
         "Alias to client.read().compute()"
         dask_arr = self.read()
-        # One fetch per chunk: the lazy array is chunked by sub-fetch.
-        # A zero-size array is constructed locally, with no fetches at all.
-        n = 0 if dask_arr.size == 0 else math.prod(len(c) for c in dask_arr.chunks)
-        with self.context.tracking_progress(total=n):
+        with self.context.tracking_progress(total=count_fetches(dask_arr)):
             return dask_arr.compute()
 
 
@@ -419,10 +403,7 @@ class ArrayClient(DaskArrayClient):
         Access the entire array or a slice.
         """
         dask_arr = super().read(slice)
-        # One fetch per chunk: the lazy array is chunked by sub-fetch.
-        # A zero-size array is constructed locally, with no fetches at all.
-        n = 0 if dask_arr.size == 0 else math.prod(len(c) for c in dask_arr.chunks)
-        with self.context.tracking_progress(total=n):
+        with self.context.tracking_progress(total=count_fetches(dask_arr)):
             return dask_arr.compute()
 
     def read_block(self, block, slice=None):

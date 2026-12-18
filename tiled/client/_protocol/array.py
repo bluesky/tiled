@@ -113,14 +113,13 @@ class ArrayReadRecipe:
         """
         dtype = structure.data_type.to_numpy_dtype()
         storage_chunks = structure.chunks
-        # Determine the expected shape of the resulting array after slicing
-        expected_shape: tuple[int, ...] = ()
         # Expand the block to convert for URL
         block = block.expand_for_shape(tuple(len(dim) for dim in storage_chunks))
-        if shape := block.shape_from_chunks(storage_chunks):
-            expected_shape = (
-                block_slice.shape_after_slice(shape) if block_slice else shape
-            )
+        # Determine the expected shape of the resulting array after slicing.
+        # A slice that does not fit the block (e.g. any index into the block
+        # of a zero-dimensional array) raises `IndexError` here.
+        shape = block.shape_from_chunks(storage_chunks)
+        expected_shape = block_slice.shape_after_slice(shape) if block_slice else shape
         single_tile = tuple((size,) for size in expected_shape)
         if 0 in expected_shape:
             return cls({}, dtype, single_tile)
@@ -171,7 +170,7 @@ class ArrayReadRecipe:
             # (falsy) whole-array slice, which is sent unexpanded when small.
             array_slice.expand_for_shape(structure.shape),
             max_size=bytesize_limit // dtype.itemsize,
-            pref_splits=chunk_bounds,
+            pref_splits=[list(bounds) for bounds in chunk_bounds],
         )
         drafts = {
             index: cls._draft_request_read_full(
@@ -212,10 +211,10 @@ class ArrayReadRecipe:
     ) -> NDArray[Any]:
         """Convert a raw `octet-stream` response body into a numpy array.
 
-        A staticmethod, unlike the sibling recipes' `parse_response`: the decode
-        parameters are passed as arguments so that dask tasks can carry
-        primitives and reference this function by qualified name, without
-        embedding the recipe.
+        This is a staticmethod that takes the decode parameters as arguments.
+        A dask task can then carry primitives and reference this function by
+        its qualified name, without embedding the recipe. (The sparse, awkward
+        and ragged recipes read their decode parameters from the instance.)
         """
         return numpy.frombuffer(content, dtype=dtype).reshape(shape)
 
@@ -261,7 +260,8 @@ def array_as_bytes(array: Any, dtype: DTypeLike, shape: tuple[int, ...]) -> byte
             f"Data has {array.size} elements; this write expects "
             f"{math.prod(shape)}, for the shape {tuple(shape)}."
         )
-    return numpy.ascontiguousarray(array).tobytes()
+    content: bytes = numpy.ascontiguousarray(array).tobytes()
+    return content
 
 
 def draft_request_write_array_full(
@@ -303,7 +303,7 @@ def draft_request_write_array_block(
     within the block; see `array_as_bytes`.
     """
     url = fill_link_template(link_template, *block)
-    block_shape = NDBlock(block).shape_from_chunks(structure.chunks)
+    block_shape = NDBlock(*block).shape_from_chunks(structure.chunks)
     content = array_as_bytes(
         array,
         structure.data_type.to_numpy_dtype(),
@@ -324,12 +324,22 @@ def draft_request_write_array_block(
 
 def draft_request_patch_array_full(
     link: str,
+    structure: ArrayStructure,
     array: NDArray[Any],
     offset: int | tuple[int, ...],
     extend: bool = False,
     persist: bool = True,
 ) -> RequestDraft:
-    "Draft the request that writes into a slice of the array, via `PATCH /array/full`."
+    """Draft the request that writes into a slice of the array, via `PATCH /array/full`.
+
+    The data must have the dtype of `structure`.
+    """
+    dtype = structure.data_type.to_numpy_dtype()
+    if array.dtype != dtype:
+        raise ValueError(
+            f"Data given to patch has dtype {array.dtype} which does not "
+            f"match the dtype of this array {dtype}."
+        )
     array_ = numpy.ascontiguousarray(array)
     if isinstance(offset, int):
         offset = (offset,)
@@ -352,7 +362,7 @@ def draft_request_patch_array_full(
 
 def data_source_from_array(
     array: Any, dims: Sequence[str] | None, max_chunk_bytes: int
-) -> DataSource:
+) -> DataSource[ArrayStructure]:
     """The data source that describes an array upload.
 
     Chunks are chosen such that each chunk is not too large to upload

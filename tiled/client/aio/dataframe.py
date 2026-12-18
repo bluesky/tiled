@@ -11,6 +11,12 @@ from __future__ import annotations
 
 import asyncio
 
+from .._protocol.table import (
+    TableReadRecipe,
+    draft_request_append_table_partition,
+    draft_request_write_table_full,
+    draft_request_write_table_partition,
+)
 from ..dataframe import CommonDataFrameClient
 from .base import AsyncBaseClient
 
@@ -18,7 +24,9 @@ from .base import AsyncBaseClient
 class AsyncDataFrameClient(CommonDataFrameClient, AsyncBaseClient):
     async def _fetch_partition(self, partition, columns):
         "Fetch and decode the data for one partition."
-        recipe = self._read_partition_recipe(partition, columns)
+        recipe = TableReadRecipe.for_partition(
+            self.item["links"]["partition"], partition, columns
+        )
         content = (await self.context.send(recipe.draft)).read()
         return recipe.parse_response(content)
 
@@ -47,14 +55,22 @@ class AsyncDataFrameClient(CommonDataFrameClient, AsyncBaseClient):
         return pandas.concat(partitions)
 
     async def write(self, dataframe) -> None:
-        await self.context.send(self._draft_request_write(dataframe))
+        draft = draft_request_write_table_full(self.item["links"]["full"], dataframe)
+        await self.context.send(draft)
 
     async def write_partition(self, partition, dataframe) -> None:
-        await self.context.send(
-            self._draft_request_write_partition(partition, dataframe)
+        draft = draft_request_write_table_partition(
+            self.item["links"]["partition"], partition, dataframe
         )
+        await self.context.send(draft)
 
     async def append_partition(self, partition, dataframe) -> None:
-        await self.context.send(
-            self._draft_request_append_partition(partition, dataframe)
+        # The draft's retry policy is conservative because appending is not
+        # idempotent; see `draft_request_append_table_partition`.
+        draft = draft_request_append_table_partition(
+            self.item["links"]["partition"],
+            self.structure().npartitions,
+            partition,
+            dataframe,
         )
+        await self.context.send(draft)

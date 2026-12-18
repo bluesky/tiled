@@ -1,11 +1,12 @@
 """Unit tests for the node protocol layer (`tiled.client._protocol.node`).
 
 These tests exercise the node-operation request builders, the create
-recipe, response parsers/mergers, and the create-failure classification as
+recipe, response parsers/mergers, and the create-failure predicates as
 plain functions and dataclasses, with no server and no I/O.
 """
 
 import uuid
+from copy import deepcopy
 from dataclasses import asdict
 
 import httpx2 as httpx
@@ -16,6 +17,7 @@ import pytest
 from tiled.client._protocol.node import (
     CreateNodeRecipe,
     build_metadata_patches,
+    draft_request_close_stream,
     draft_request_delete_node,
     draft_request_lookup_node,
     draft_request_patch_metadata,
@@ -25,6 +27,7 @@ from tiled.client._protocol.node import (
     merge_mutated_attributes,
 )
 from tiled.client._protocol.request import RetryPolicy
+from tiled.client.metadata_update import DELETE_KEY
 from tiled.client.utils import (
     ClientError,
     apply_patch,
@@ -35,6 +38,8 @@ from tiled.structures.array import ArrayStructure, BuiltinDtype
 from tiled.structures.core import Spec, StructureFamily
 from tiled.structures.data_source import Asset, DataSource
 from tiled.utils import patch_mimetypes
+
+from ..utils import http_status_error as _http_status_error
 
 SELF_LINK = "http://localhost:8000/api/v1/metadata/a/b"
 MSGPACK_MIMETYPE = "application/x-msgpack"
@@ -56,13 +61,19 @@ def test_draft_request_refresh_node(include_data_sources, expected_params):
 
 
 def test_draft_request_read_asset_manifest():
-    manifest_link = SELF_LINK.replace("/metadata", "/asset/manifest", 1)
-    draft = draft_request_read_asset_manifest(manifest_link, 7)
+    draft = draft_request_read_asset_manifest(SELF_LINK, 7)
     assert draft.method == "GET"
-    assert draft.url == manifest_link
+    assert draft.url == "http://localhost:8000/api/v1/asset/manifest/a/b"
     assert draft.params == {"id": 7}
     # The asset endpoints respond in plain JSON; no Accept header is sent.
     assert draft.headers == {}
+
+
+def test_draft_request_close_stream():
+    draft = draft_request_close_stream(SELF_LINK)
+    assert draft.method == "DELETE"
+    assert draft.url == "http://localhost:8000/api/v1/stream/close/a/b"
+    assert draft.params == {}
 
 
 @pytest.mark.parametrize(
@@ -80,6 +91,12 @@ def test_draft_request_read_asset_manifest():
             [{"op": "remove", "path": "/0"}],
             [{"op": "remove", "path": "/0"}],
         ),
+        # A `Spec` is normalized like a string.
+        (
+            patch_mimetypes.JSON_PATCH,
+            [{"op": "add", "path": "/0", "value": Spec("spec1", version="2")}],
+            [{"op": "add", "path": "/0", "value": {"name": "spec1", "version": "2"}}],
+        ),
         (
             patch_mimetypes.MERGE_PATCH,
             ["spec1"],
@@ -88,8 +105,11 @@ def test_draft_request_read_asset_manifest():
     ],
 )
 def test_normalize_specs_patch(content_type, specs_patch, expected):
+    original = deepcopy(specs_patch)
     normalized = normalize_specs_patch(specs_patch, content_type)
     assert normalized == expected
+    # The caller's patch is left as it is.
+    assert specs_patch == original
     # Idempotent: callers may normalize independently without coordinating.
     assert normalize_specs_patch(normalized, content_type) == expected
 
@@ -99,13 +119,42 @@ def test_apply_patch_rejects_unknown_content_type():
         apply_patch({}, {}, "application/x-unknown-patch")
 
 
-def test_draft_request_patch_metadata():
-    metadata_patch = [{"op": "add", "path": "/color", "value": "red"}]
+@pytest.mark.parametrize(
+    "content_type, specs_patch, expected_specs, retry_policy",
+    [
+        # A JSON Patch may hold operations that are not idempotent, so it is
+        # retried only if the server cannot have processed it.
+        (patch_mimetypes.JSON_PATCH, None, None, RetryPolicy.IF_UNPROCESSED),
+        # Specs given as strings are normalized in the body.
+        (
+            patch_mimetypes.JSON_PATCH,
+            [{"op": "add", "path": "/0", "value": "spec1"}],
+            [{"op": "add", "path": "/0", "value": {"name": "spec1", "version": None}}],
+            RetryPolicy.IF_UNPROCESSED,
+        ),
+        # A merge patch sets values, so it can be repeated.
+        (
+            patch_mimetypes.MERGE_PATCH,
+            ["spec1"],
+            [{"name": "spec1", "version": None}],
+            RetryPolicy.IDEMPOTENT,
+        ),
+    ],
+    ids=["json-patch", "json-patch-specs", "merge-patch-specs"],
+)
+def test_draft_request_patch_metadata(
+    content_type, specs_patch, expected_specs, retry_policy
+):
+    metadata_patch = (
+        [{"op": "add", "path": "/color", "value": "red"}]
+        if content_type == patch_mimetypes.JSON_PATCH
+        else {"color": "red"}
+    )
     draft = draft_request_patch_metadata(
         SELF_LINK,
-        content_type=patch_mimetypes.JSON_PATCH,
+        content_type=content_type,
         metadata_patch=metadata_patch,
-        specs_patch=None,
+        specs_patch=specs_patch,
         access_tags_patch=None,
         drop_revision=True,
     )
@@ -113,13 +162,13 @@ def test_draft_request_patch_metadata():
     assert draft.url == SELF_LINK
     assert draft.params == {"drop_revision": True}
     assert draft.headers == {"Content-Type": JSON_MIMETYPE}
-    body = orjson.loads(draft.content)
-    assert body == {
-        "content-type": patch_mimetypes.JSON_PATCH,
+    assert orjson.loads(draft.content) == {
+        "content-type": content_type,
         "metadata": metadata_patch,
-        "specs": None,
+        "specs": expected_specs,
         "access_tags": None,
     }
+    assert draft.retry_policy is retry_policy
 
 
 def test_apply_patch():
@@ -141,10 +190,10 @@ LOCAL_OUTCOMES = {
 
 
 @pytest.mark.parametrize(
-    "content, expected",
+    "content, submitted, expected",
     [
         # The server's response echoes nothing: the local outcomes stand.
-        ({}, LOCAL_OUTCOMES),
+        ({}, LOCAL_OUTCOMES, LOCAL_OUTCOMES),
         # A server-side validator modified the metadata and access tags: the
         # response's values are canonical. Specs are always the local outcome.
         (
@@ -153,6 +202,21 @@ LOCAL_OUTCOMES = {
                 "specs": [{"name": "rewritten", "version": None}],
                 "access_tags": ["granted"],
             },
+            LOCAL_OUTCOMES,
+            {
+                "metadata": {"validated": True},
+                "specs": [{"name": "spec1", "version": None}],
+                "access_tags": ["granted"],
+            },
+        ),
+        # Fields that were neither submitted nor returned are absent.
+        ({}, {}, {}),
+        # The response may carry a field that was not submitted: a validator
+        # can rewrite the metadata when only the specs are submitted. Specs
+        # given as strings are normalized.
+        (
+            {"metadata": {"validated": True}, "access_tags": ["granted"]},
+            {"specs": ["spec1"]},
             {
                 "metadata": {"validated": True},
                 "specs": [{"name": "spec1", "version": None}],
@@ -160,21 +224,17 @@ LOCAL_OUTCOMES = {
             },
         ),
     ],
-    ids=["local-outcomes", "server-values"],
+    ids=["local-outcomes", "server-values", "untouched", "unsubmitted-from-server"],
 )
-def test_merge_mutated_attributes(content, expected):
-    assert merge_mutated_attributes(content, **LOCAL_OUTCOMES) == expected
-
-
-def test_merge_mutated_attributes_untouched_fields_are_absent():
-    assert merge_mutated_attributes({"metadata": {"validated": True}}) == {}
+def test_merge_mutated_attributes(content, submitted, expected):
+    assert merge_mutated_attributes(content, **submitted) == expected
 
 
 def test_draft_request_replace_metadata():
     draft = draft_request_replace_metadata(
         SELF_LINK,
         metadata={"color": "red"},
-        specs=[{"name": "spec1", "version": None}],
+        specs=["spec1"],  # normalized in the body
         access_tags=["tag1"],
     )
     assert draft.method == "PUT"
@@ -266,24 +326,23 @@ def test_for_new_node_generates_key():
     assert make_create_recipe(key=None).key != recipe.key
 
 
-def test_for_new_node_defaults_metadata_to_empty():
-    recipe = make_create_recipe(metadata=None)
-    assert orjson.loads(recipe.draft.content)["metadata"] == {}
-    assert recipe.item["attributes"]["metadata"] == {}
-    assert recipe.metadata == {}
-
-
-def test_for_new_node_normalizes_numpy_metadata():
-    # `safe_json_dump` normalizes numpy scalars and arrays to JSON types,
-    # both in the request body and in the recipe's stored metadata.
-    recipe = make_create_recipe(
-        metadata={"count": numpy.int64(3), "vals": numpy.arange(2)}
-    )
-    assert orjson.loads(recipe.draft.content)["metadata"] == {
-        "count": 3,
-        "vals": [0, 1],
-    }
-    assert recipe.metadata == {"count": 3, "vals": [0, 1]}
+@pytest.mark.parametrize(
+    "metadata, expected",
+    [
+        (None, {}),
+        # `safe_json_dump` normalizes numpy scalars and arrays to JSON types.
+        (
+            {"count": numpy.int64(3), "vals": numpy.arange(2)},
+            {"count": 3, "vals": [0, 1]},
+        ),
+    ],
+    ids=["default-empty", "numpy-normalized"],
+)
+def test_for_new_node_metadata(metadata, expected):
+    # The request body and the recipe's own copy agree.
+    recipe = make_create_recipe(metadata=metadata)
+    assert orjson.loads(recipe.draft.content)["metadata"] == expected
+    assert recipe.metadata == expected
 
 
 @pytest.mark.parametrize(
@@ -331,43 +390,13 @@ def test_for_new_node_properties_backcompat(library_version, properties_sent):
     assert ("properties" in data_source) is properties_sent
 
 
-def _http_status_error(status_code, cls=httpx.HTTPStatusError):
-    request = httpx.Request("POST", "http://example.com/api/v1/metadata/")
-    response = httpx.Response(status_code, request=request)
-    return cls(f"{status_code}", request=request, response=response)
-
-
-@pytest.mark.parametrize(
-    "exc, reached",
-    [
-        # Response lost after the request was sent: it may have been received.
-        (httpx.ReadTimeout("x"), True),
-        (httpx.WriteError("x"), True),
-        (httpx.RemoteProtocolError("x"), True),
-        # 5xx: the server/an intermediary may have processed the request.
-        (_http_status_error(500), True),
-        (_http_status_error(502), True),
-        # Request never sent.
-        (httpx.ConnectError("x"), False),
-        (httpx.ConnectTimeout("x"), False),
-        # Processed and rejected -- the response arrived. In particular a 409
-        # is NOT a may-have-reached-server failure: it cannot enable its own
-        # adoption (only an *earlier* attempt's failure can).
-        (_http_status_error(409), False),
-        (_http_status_error(400), False),
-        # Failures unrelated to HTTP.
-        (ValueError("x"), False),
-    ],
-)
-def test_request_may_have_reached_server(exc, reached):
-    assert CreateNodeRecipe.request_may_have_reached_server(exc) is reached
-
-
 @pytest.mark.parametrize(
     "exc, may_have_reached_server, expected",
     [
         # Only a 409 after a possibly-received attempt offers adoption,
         # including for the ClientError subclass that handle_error raises.
+        # (Which failures count as "possibly received" is covered by the
+        # failure-taxonomy matrix in `test_protocol.py`.)
         (_http_status_error(409), True, True),
         (_http_status_error(409, ClientError), True, True),
         # A clean 409 (no attempt may have reached the server) does not.
@@ -448,66 +477,63 @@ def test_matches_existing(overrides, existing, expected_mismatch):
         assert expected_mismatch in mismatch
 
 
-def test_merge_container_defaults():
-    # With nothing relevant in the response, the structure is the container
-    # default and the submitted metadata is replaced by the recipe's
-    # JSON-normalized copy.
+@pytest.mark.parametrize(
+    "response_extras, expected_metadata, expected_data_sources, expected_access_tags",
+    [
+        # With nothing relevant in the response, the submitted metadata is
+        # replaced by the recipe's JSON-normalized copy.
+        ({}, {"count": 3}, [], None),
+        # Metadata, data sources, and access tags returned by the server (e.g.
+        # filled in by a validator) replace the submitted copies.
+        (
+            {
+                "metadata": {"count": 3, "server_added": 1},
+                "data_sources": [{"id": 7}],
+                "access_tags": ["tag"],
+            },
+            {"count": 3, "server_added": 1},
+            [{"id": 7}],
+            ["tag"],
+        ),
+    ],
+    ids=["defaults", "server-overrides"],
+)
+def test_merge_container(
+    response_extras, expected_metadata, expected_data_sources, expected_access_tags
+):
     recipe = make_create_recipe(
         structure_family="container",
         metadata={"count": numpy.int64(3)},
         specs=None,
     )
-    content = {"id": "x", "links": {"self": SELF_LINK + "/x"}}
+    content = {"id": "x", "links": {"self": SELF_LINK + "/x"}, **response_extras}
     item = recipe.merge(content)
     assert item is recipe.item  # merged in place
-    assert item["attributes"]["structure"] == {"contents": None, "count": None}
-    assert item["attributes"]["metadata"] == {"count": 3}
     assert item["id"] == "x"
     assert item["links"] == {"self": SELF_LINK + "/x"}
-
-
-def test_merge_server_overrides():
-    # Metadata, data sources, and access tags returned by the server (e.g.
-    # filled in by a validator) replace the submitted copies. (The create
-    # response never includes a structure; see `PostMetadataResponse`.)
-    recipe = make_create_recipe(structure_family="container")
-    content = {
-        "id": "x",
-        "links": {"self": SELF_LINK + "/x"},
-        "metadata": {"color": "blue", "server_added": 1},
-        "data_sources": [{"id": 7}],
-        "access_tags": ["tag"],
-    }
-    item = recipe.merge(content)
     attributes = item["attributes"]
-    assert attributes["metadata"] == {"color": "blue", "server_added": 1}
+    # The create response never includes a structure (see
+    # `PostMetadataResponse`): a container gets the local placeholder.
     assert attributes["structure"] == {"contents": None, "count": None}
-    assert attributes["data_sources"] == [{"id": 7}]
-    assert attributes["access_tags"] == ["tag"]
+    assert attributes["metadata"] == expected_metadata
+    assert attributes["data_sources"] == expected_data_sources
+    assert attributes["access_tags"] == expected_access_tags
 
 
-def test_merge_coerces_structure_dataclass():
+@pytest.mark.parametrize("as_dict", [True, False], ids=["dict", "dataclass"])
+def test_merge_array_structure_is_a_dataclass(as_dict):
     # A data source may carry its structure as a dict; the structure used
-    # for client dispatch is coerced to the matching dataclass.
-    structure = ArrayStructure(
-        shape=(3,),
-        chunks=((3,),),
-        data_type=BuiltinDtype.from_numpy_dtype(numpy.dtype("int64")),
-    )
-    data_source = DataSource(
-        structure=asdict(structure), structure_family=StructureFamily.array
-    )
+    # for client dispatch is always the matching dataclass.
+    data_source = make_array_data_source()
+    structure = data_source.structure
+    if as_dict:
+        data_source = DataSource(
+            structure=asdict(structure), structure_family=StructureFamily.array
+        )
     recipe = make_create_recipe(data_sources=[data_source])
-    content = {"id": "x", "links": {}}
-    item = recipe.merge(content)
+    item = recipe.merge({"id": "x", "links": {}})
+    assert isinstance(item["attributes"]["structure"], ArrayStructure)
     assert item["attributes"]["structure"] == structure
-    assert isinstance(item["attributes"]["structure"], ArrayStructure)
-
-
-def test_merge_keeps_structure_dataclass():
-    recipe = make_create_recipe()
-    item = recipe.merge({"id": "x"})
-    assert isinstance(item["attributes"]["structure"], ArrayStructure)
 
 
 @pytest.mark.parametrize(
@@ -540,12 +566,24 @@ def test_draft_request_lookup_node(include_data_sources, expected_params):
     assert draft.headers == {"Accept": MSGPACK_MIMETYPE}
 
 
-def test_draft_request_delete_node():
+@pytest.mark.parametrize(
+    "self_link, key, expected_url",
+    [
+        (SELF_LINK, "c", f"{SELF_LINK}/c"),
+        # A trailing slash on the container's link (as on the root node's)
+        # does not double up in the child's URL.
+        (SELF_LINK + "/", "c", f"{SELF_LINK}/c"),
+        # Without a key, the node at the link itself is deleted.
+        (SELF_LINK, None, SELF_LINK),
+    ],
+    ids=["child", "child-of-trailing-slash", "self"],
+)
+def test_draft_request_delete_node(self_link, key, expected_url):
     draft = draft_request_delete_node(
-        SELF_LINK, "c", recursive=True, external_only=False
+        self_link, key, recursive=True, external_only=False
     )
     assert draft.method == "DELETE"
-    assert draft.url == f"{SELF_LINK}/c"
+    assert draft.url == expected_url
     assert draft.params == {"recursive": True, "external_only": False}
     assert draft.content is None
 
@@ -568,54 +606,32 @@ def test_node_keys_are_percent_encoded(key, encoded):
 
 
 @pytest.mark.parametrize(
-    "content_type, retry_policy",
+    "current, update, expected",
     [
-        # A JSON Patch may hold operations that are not idempotent.
-        (patch_mimetypes.JSON_PATCH, RetryPolicy.IF_UNPROCESSED),
-        # A merge patch sets values, so it can be repeated.
-        (patch_mimetypes.MERGE_PATCH, RetryPolicy.IDEMPOTENT),
+        # The patch expresses a `dict.update`-like change against the current
+        # metadata: existing keys not mentioned are preserved.
+        (
+            {"a": 1, "b": {"c": 2}},
+            {"b": {"c": 3}, "d": 4},
+            {"a": 1, "b": {"c": 3}, "d": 4},
+        ),
+        ({"a": 1, "b": 2}, {"b": DELETE_KEY}, {"a": 1}),
     ],
+    ids=["update", "delete-key"],
 )
-def test_draft_request_patch_metadata_retry_policy(content_type, retry_policy):
-    draft = draft_request_patch_metadata(
-        SELF_LINK,
-        content_type=content_type,
-        metadata_patch=[] if content_type == patch_mimetypes.JSON_PATCH else {},
-        specs_patch=None,
-        access_tags_patch=None,
-    )
-    assert draft.retry_policy is retry_policy
-
-
-def test_build_metadata_patches_metadata():
+def test_build_metadata_patches_metadata(current, update, expected):
     attributes = {
-        "metadata": {"a": 1, "b": {"c": 2}},
+        "metadata": current,
         "specs": [{"name": "s1", "version": None}],
         "access_tags": ["t1"],
     }
     metadata_patch, specs_patch, access_tags_patch = build_metadata_patches(
-        attributes, metadata={"b": {"c": 3}, "d": 4}
+        attributes, metadata=update
     )
-    # The patch expresses a `dict.update`-like change against the current
-    # metadata: existing keys not mentioned are preserved.
-    assert apply_patch(
-        attributes["metadata"], metadata_patch, patch_mimetypes.JSON_PATCH
-    ) == {"a": 1, "b": {"c": 3}, "d": 4}
+    assert apply_patch(current, metadata_patch, patch_mimetypes.JSON_PATCH) == expected
     # Fields not submitted are not patched.
     assert specs_patch is None
     assert access_tags_patch is None
-
-
-def test_build_metadata_patches_delete_key():
-    from tiled.client.metadata_update import DELETE_KEY
-
-    attributes = {"metadata": {"a": 1, "b": 2}, "specs": [], "access_tags": []}
-    metadata_patch, _, _ = build_metadata_patches(
-        attributes, metadata={"b": DELETE_KEY}
-    )
-    assert apply_patch(
-        attributes["metadata"], metadata_patch, patch_mimetypes.JSON_PATCH
-    ) == {"a": 1}
 
 
 def test_build_metadata_patches_specs_and_access_tags():

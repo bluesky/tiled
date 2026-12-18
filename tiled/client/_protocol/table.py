@@ -11,10 +11,12 @@ response content back through the parsers.
 
 from __future__ import annotations
 
+import operator
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from ...mimetypes import TILED_SQL_TABLE_MIMETYPE
 from ...serialization.table import deserialize_arrow, serialize_arrow
 from ...structures.core import StructureFamily
 from ...structures.data_source import DataSource
@@ -23,6 +25,8 @@ from .request import RequestDraft, RetryPolicy, fill_link_template
 
 if TYPE_CHECKING:
     import pandas
+
+    from ...structures.table import TableStructure
 
 
 @dataclass(frozen=True)
@@ -99,6 +103,23 @@ def draft_request_write_table_full(link: str, dataframe: Any) -> RequestDraft:
     )
 
 
+def _partition_index(partition: Any) -> int:
+    """Check that a partition is given as an integer index, and return it.
+
+    The write methods take `(partition, dataframe)`. Data in the place of the
+    index is a likely mistake, so the error names the order to use.
+    """
+    try:
+        if isinstance(partition, bool):
+            raise TypeError
+        return operator.index(partition)
+    except TypeError:
+        raise TypeError(
+            "The partition must be an integer index, given before the data: "
+            f"(partition, dataframe). Got {type(partition).__name__}."
+        ) from None
+
+
 def draft_request_write_table_partition(
     link_template: str, partition: int, dataframe: Any
 ) -> RequestDraft:
@@ -107,7 +128,7 @@ def draft_request_write_table_partition(
     The server provides the partition link as a URL template with an `index`
     placeholder, filled in with the partition index.
     """
-    url = fill_link_template(link_template, index=partition)
+    url = fill_link_template(link_template, index=_partition_index(partition))
     return RequestDraft(
         "PUT",
         url,
@@ -117,11 +138,12 @@ def draft_request_write_table_partition(
 
 
 def draft_request_append_table_partition(
-    link_template: str, partition: int, dataframe: Any
+    link_template: str, npartitions: int, partition: int, dataframe: Any
 ) -> RequestDraft:
     """Draft the request that appends rows to one partition, via `PATCH /table/partition`.
 
-    The partition link is a URL template, as in
+    `partition` must be the index of one of the table's `npartitions`
+    partitions. The partition link is a URL template, as in
     `draft_request_write_table_partition`. Appending is not idempotent: if the
     server processed the request but the response was lost (e.g. a read timeout
     or a 5xx from a proxy), retrying would append the same rows a second time.
@@ -129,6 +151,12 @@ def draft_request_append_table_partition(
     request was never processed; other errors are raised to the caller, who can
     inspect the table before deciding to re-append.
     """
+    partition = _partition_index(partition)
+    if not (0 <= partition < npartitions):
+        raise ValueError(
+            f"Partition {partition} is out of range: "
+            f"the table has {npartitions} partitions."
+        )
     url = fill_link_template(link_template, index=partition)
     return RequestDraft(
         "PATCH",
@@ -144,7 +172,7 @@ def draft_request_append_table_partition(
 # importing this module stays light.
 
 
-def data_source_from_table(data: Any) -> DataSource:
+def data_source_from_table(data: Any) -> DataSource[TableStructure]:
     """The data source that describes a table upload.
 
     `data` may be a dask or pandas DataFrame, or a dict of columns
@@ -165,7 +193,7 @@ def data_source_from_table(data: Any) -> DataSource:
 
 def data_source_for_appendable_table(
     schema: Any, npartitions: int, table_name: str | None = None
-) -> DataSource:
+) -> DataSource[TableStructure]:
     """The data source that describes an appendable (SQL-backed) table.
 
     `schema` is a `pyarrow.Schema`. `table_name` optionally names the SQL table
@@ -179,6 +207,6 @@ def data_source_for_appendable_table(
     return DataSource(
         structure=TableStructure.from_schema(schema, npartitions),
         structure_family=StructureFamily.table,
-        mimetype="application/x-tiled-sql-table",
+        mimetype=TILED_SQL_TABLE_MIMETYPE,
         parameters=parameters,
     )

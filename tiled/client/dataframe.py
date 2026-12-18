@@ -1,6 +1,5 @@
 import concurrent.futures
 import functools
-import warnings
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse
 
@@ -32,7 +31,7 @@ class CommonDataFrameClient:
     """Pure table accessors shared by the synchronous and asynchronous clients.
 
     A mixin over `CommonBaseClient`: everything here reads the cached
-    structure; nothing performs I/O.
+    structure. Nothing here builds or sends a request.
     """
 
     @property
@@ -44,53 +43,6 @@ class CommonDataFrameClient:
 
     # __len__ is intentionally not implemented. For DataFrames it means
     # "number of rows", which is expensive to compute.
-
-    # -- Glue between instance state and the protocol layer ------------------
-    # Pure methods that bind this client's state (item, structure) to the
-    # builders and parsers in `tiled.client._protocol`. The sync and async
-    # shells share them; only the sends in between differ.
-
-    def _read_partition_recipe(self, partition, columns):
-        "A recipe that reads one partition."
-        return TableReadRecipe.for_partition(
-            self.item["links"]["partition"], partition, columns
-        )
-
-    def _draft_request_write(self, dataframe):
-        "Draft the request that overwrites the full table."
-        return draft_request_write_table_full(self.item["links"]["full"], dataframe)
-
-    def _draft_request_write_partition(self, partition, dataframe):
-        "Draft the request that overwrites one partition."
-        # The order of arguments has changed; check that the user input is correct
-        if not isinstance(partition, int):
-            warnings.warn(
-                "The order of arguments has changed: please use write_partition(partition, dataframe).",  # noqa: E501
-                DeprecationWarning,
-                stacklevel=3,
-            )
-            partition, dataframe = dataframe, partition
-        return draft_request_write_table_partition(
-            self.item["links"]["partition"], partition, dataframe
-        )
-
-    def _draft_request_append_partition(self, partition, dataframe):
-        "Draft the request that appends rows to one partition, checking its index."
-        # The order of arguments has changed; check that the user input is correct
-        if not isinstance(partition, int):
-            warnings.warn(
-                "The order of arguments has changed: please use append_partition(partition, dataframe).",  # noqa: E501
-                DeprecationWarning,
-                stacklevel=3,
-            )
-            partition, dataframe = dataframe, partition
-        if partition > self.structure().npartitions:
-            raise ValueError(f"Table has {self.structure().npartitions} partitions")
-        # The draft's retry policy is conservative because appending is not
-        # idempotent; see `draft_request_append_table_partition`.
-        return draft_request_append_table_partition(
-            self.item["links"]["partition"], partition, dataframe
-        )
 
 
 class _DaskDataFrameClient(CommonDataFrameClient, BaseClient):
@@ -172,7 +124,9 @@ class _DaskDataFrameClient(CommonDataFrameClient, BaseClient):
 
         See read_partition for a public version of this.
         """
-        recipe = self._read_partition_recipe(partition, columns)
+        recipe = TableReadRecipe.for_partition(
+            self.item["links"]["partition"], partition, columns
+        )
         with self.context.throttle():
             content = self._send(recipe.draft, indicator_context=self.context).read()
         if (ps := self.context.progress_state) is not None:
@@ -251,13 +205,25 @@ class _DaskDataFrameClient(CommonDataFrameClient, BaseClient):
         return client_for_item(self.context, self.structure_clients, item)
 
     def write(self, dataframe):
-        self._send(self._draft_request_write(dataframe))
+        draft = draft_request_write_table_full(self.item["links"]["full"], dataframe)
+        self._send(draft)
 
     def write_partition(self, partition, dataframe):
-        self._send(self._draft_request_write_partition(partition, dataframe))
+        draft = draft_request_write_table_partition(
+            self.item["links"]["partition"], partition, dataframe
+        )
+        self._send(draft)
 
     def append_partition(self, partition, dataframe):
-        self._send(self._draft_request_append_partition(partition, dataframe))
+        # The draft's retry policy is conservative because appending is not
+        # idempotent; see `draft_request_append_table_partition`.
+        draft = draft_request_append_table_partition(
+            self.item["links"]["partition"],
+            self.structure().npartitions,
+            partition,
+            dataframe,
+        )
+        self._send(draft)
 
     def export(self, filepath, columns=None, *, format=None):
         """

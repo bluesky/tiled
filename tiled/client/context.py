@@ -28,7 +28,9 @@ from .utils import (
     StandaloneRetryIndicator,
     handle_error,
     polling_retry_context,
+    resolve_api_key,
     retry_context,
+    split_node_uri,
 )
 
 USER_AGENT = f"python-tiled/{tiled_version}"
@@ -210,21 +212,7 @@ class Context:
         headers.setdefault("user-agent", USER_AGENT)
 
         # If ?api_key=... is present, move it from the query into a header.
-        # The server would accept it in the query parameter, but using
-        # a header is a little more secure (e.g. not logged).
-        parsed_params = urllib.parse.parse_qs(uri.query.decode())
-        api_key_list = parsed_params.pop("api_key", None)
-        if api_key_list is not None:
-            if api_key is not None:
-                raise ValueError(
-                    "api_key was provided as query parameter in URI and as keyword argument. Pick one."
-                )
-            if len(api_key_list) != 1:
-                raise ValueError("Cannot handle two api_key query parameters")
-            (api_key,) = api_key_list
-        if api_key is None:
-            # Check for an API key from the environment.
-            api_key = os.getenv("TILED_API_KEY")
+        api_key = resolve_api_key(uri, api_key)
         # We will set the API key via the `api_key` property below,
         # after constructing the Client object.
 
@@ -484,7 +472,7 @@ class Context:
 
         While the context is active, :attr:`progress_state` is set to a
         ``ProgressState`` instance so that fetch methods
-        (``_fetch_one``, ``_get_block``, ``_get_partition``) can advance the bar
+        (`_fetch_one`, `_get_block`, `_get_partition`) can advance the bar
         and show a retry indicator.  The slot is reset to ``None`` on exit.
 
         A bar is shown only when :attr:`show_progress` is True *and*
@@ -681,8 +669,8 @@ class Context:
         """Context manager that throttles concurrent data-fetch requests.
 
         Acquires the internal connection semaphore on entry and releases it on
-        exit.  Fetch methods (``_get_block``, ``_fetch_one``,
-        ``_get_partition``) use this to cap the number of simultaneous
+        exit.  Fetch methods (`_get_block`, `_fetch_one`,
+        `_get_partition`) use this to cap the number of simultaneous
         outgoing HTTP requests to the limit set by ``max_connections``.
 
         Example
@@ -722,7 +710,6 @@ class Context:
         ["a", "b", "c"].
         """
         uri = httpx.URL(uri)
-        node_path_parts = []
         # Ensure that HTTPS is used if available
         # Logic will follow only one redirect, it is intended ONLY to toggle HTTPS.
         # The redirect will be followed only if the netloc host is identical to the original.
@@ -739,30 +726,7 @@ class Context:
                 redirect_uri = httpx.URL(response_from_http.headers["location"])
                 if redirect_uri.scheme == "https" and redirect_uri.host == uri.host:
                     uri = redirect_uri
-        if "/metadata" in uri.path:
-            api_path, _, node_path = uri.path.partition("/metadata")
-            api_uri = uri.copy_with(path=api_path)
-            node_path_parts.extend(
-                [segment for segment in node_path.split("/") if segment]
-            )
-        # Below we handle the case where we are given *less* than the full URI
-        # to the root endpoint. Here we are taking some care to plan for the case
-        # where tiled is served at a sub-path, even though that is not yet supported
-        # on the server side.
-        elif "/api" not in uri.path:
-            # Looks like we were given the root path (to the HTML landing page).
-            path = uri.path
-            if path.endswith("/"):
-                path = path[:-1]
-            api_uri = uri.copy_with(path=f"{path}/api/v1")
-        elif "/v1" not in uri.path:
-            # Looks like we were given the /api but no version.
-            path = uri.path
-            if path.endswith("/"):
-                path = path[:-1]
-            api_uri = uri.copy_with(path=f"{path}/v1")
-        else:
-            api_uri = uri
+        api_uri, node_path_parts = split_node_uri(uri)
         context = cls(
             api_uri,
             headers=headers,

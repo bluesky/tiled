@@ -32,13 +32,9 @@ from tiled.client.utils import (
     should_retry_if_unprocessed,
 )
 
+from ..utils import http_status_error as _http_status_error
+
 SELF_LINK = "http://localhost:8000/api/v1/metadata/a/b"
-
-
-def _http_status_error(status_code, cls=httpx.HTTPStatusError, headers=None):
-    request = httpx.Request("GET", "http://example.com/")
-    response = httpx.Response(status_code, request=request, headers=headers)
-    return cls(f"HTTP {status_code}", request=request, response=response)
 
 
 def test_request_draft_defaults_and_immutability():
@@ -49,21 +45,6 @@ def test_request_draft_defaults_and_immutability():
     assert draft.retry_policy is RetryPolicy.IDEMPOTENT
     with pytest.raises(dataclasses.FrozenInstanceError):
         draft.method = "POST"
-
-
-def test_retry_policy_declared_by_builders():
-    # Appending rows is not idempotent; the builder declares the
-    # conservative policy so every sending shell honors it.
-    import pandas
-
-    from tiled.client._protocol.table import draft_request_append_table_partition
-
-    draft = draft_request_append_table_partition(
-        "http://example.com/api/v1/table/partition/x?partition={index}",
-        0,
-        pandas.DataFrame({"a": [1]}),
-    )
-    assert draft.retry_policy is RetryPolicy.IF_UNPROCESSED
 
 
 @pytest.mark.parametrize(
@@ -107,42 +88,130 @@ def test_get_or_post_threshold(monkeypatch):
     assert draft.headers["Content-Type"] == "application/json"
 
 
-def test_get_or_post_without_values(monkeypatch):
-    # `values=None` means no selection; a fallback POST carries no body and
-    # no `Content-Type` header.
+@pytest.mark.parametrize("values", [None, []])
+def test_get_or_post_without_values(monkeypatch, values):
+    # No values means no selection, in either form: the GET omits the
+    # parameter, and a fallback POST carries no body and no `Content-Type`.
     url = "http://example.com/table/partition/x"
+    draft = RequestDraft.get_or_post(url, repeated_param="column", values=values)
+    assert draft.method == "GET"
+    assert "column" not in draft.params
     monkeypatch.setattr(RequestDraft, "URL_CHARACTER_LIMIT", 0)
-    draft = RequestDraft.get_or_post(url, repeated_param="column", values=None)
+    draft = RequestDraft.get_or_post(url, repeated_param="column", values=values)
     assert draft.method == "POST"
     assert draft.content is None
     assert "Content-Type" not in draft.headers
 
 
+def test_get_or_post_counts_the_url_as_it_travels(monkeypatch):
+    # Values are percent-encoded on the wire, and other parameters share
+    # the URL. Both count against the limit.
+    url = "http://example.com/table/partition/x"
+    monkeypatch.setattr(RequestDraft, "URL_CHARACTER_LIMIT", len(url) + 20)
+    plain = RequestDraft.get_or_post(url, repeated_param="column", values=["abc"])
+    assert plain.method == "GET"
+    # Three characters that take nine bytes each once percent-encoded.
+    encoded = RequestDraft.get_or_post(
+        url, repeated_param="column", values=["\u6e29\u5ea6\u8a08"]
+    )
+    assert encoded.method == "POST"
+    with_params = RequestDraft.get_or_post(
+        url, repeated_param="column", values=["abc"], params={"partition": 12345}
+    )
+    assert with_params.method == "POST"
+    assert with_params.params == {"partition": 12345}
+
+
+def test_request_draft_repr_omits_the_body():
+    draft = RequestDraft("PUT", "http://example.com/x", content=b"x" * 10_000)
+    assert len(repr(draft)) < 500
+
+
 @pytest.mark.parametrize(
-    "helper, expected",
+    "helper, self_link, expected",
     [
-        (distinct_link, "http://localhost:8000/api/v1/distinct/a/b"),
-        (register_link, "http://localhost:8000/api/v1/register/a/b"),
-        (revisions_link, "http://localhost:8000/api/v1/revisions/a/b"),
-        (asset_manifest_link, "http://localhost:8000/api/v1/asset/manifest/a/b"),
-        (asset_bytes_link, "http://localhost:8000/api/v1/asset/bytes/a/b"),
-        (stream_close_link, "http://localhost:8000/api/v1/stream/close/a/b"),
+        # Each helper replaces the `metadata` route with its own endpoint.
+        (distinct_link, SELF_LINK, "http://localhost:8000/api/v1/distinct/a/b"),
+        (register_link, SELF_LINK, "http://localhost:8000/api/v1/register/a/b"),
+        (revisions_link, SELF_LINK, "http://localhost:8000/api/v1/revisions/a/b"),
+        (
+            asset_manifest_link,
+            SELF_LINK,
+            "http://localhost:8000/api/v1/asset/manifest/a/b",
+        ),
+        (asset_bytes_link, SELF_LINK, "http://localhost:8000/api/v1/asset/bytes/a/b"),
+        (
+            stream_close_link,
+            SELF_LINK,
+            "http://localhost:8000/api/v1/stream/close/a/b",
+        ),
+        # Only the route is rewritten. A node key may hold the same words.
+        (
+            distinct_link,
+            "http://localhost:8000/api/v1/metadata/a/metadata",
+            "http://localhost:8000/api/v1/distinct/a/metadata",
+        ),
+        (
+            stream_close_link,
+            "http://localhost:8000/api/v1/metadata/a/stream/close/",
+            "http://localhost:8000/api/v1/stream/close/a/stream/close/",
+        ),
+        # A host name that starts with the word is not the route.
+        (
+            revisions_link,
+            "http://metadata.example.org/api/v1/metadata/x",
+            "http://metadata.example.org/api/v1/revisions/x",
+        ),
+        # Nor is a segment of the path that the server is deployed under.
+        (
+            revisions_link,
+            "http://example.org/metadata/api/v1/metadata/x",
+            "http://example.org/metadata/api/v1/revisions/x",
+        ),
+        # Nor is a longer segment that merely starts with the word.
+        (
+            revisions_link,
+            "http://example.org/metadata-service/api/v1/metadata/x",
+            "http://example.org/metadata-service/api/v1/revisions/x",
+        ),
+        # The root node, with and without a trailing slash, and a query.
+        (
+            revisions_link,
+            "http://example.org/api/v1/metadata/",
+            "http://example.org/api/v1/revisions/",
+        ),
+        (
+            revisions_link,
+            "http://example.org/api/v1/metadata",
+            "http://example.org/api/v1/revisions",
+        ),
+        (
+            revisions_link,
+            "http://example.org/api/v1/metadata/x?a=1",
+            "http://example.org/api/v1/revisions/x?a=1",
+        ),
+        # An API that is not mounted at `/api/v1`.
+        (
+            revisions_link,
+            "http://example.org/tiled/metadata/x",
+            "http://example.org/tiled/revisions/x",
+        ),
+        (
+            revisions_link,
+            "http://example.org/metadata-service/tiled/metadata/x",
+            "http://example.org/metadata-service/tiled/revisions/x",
+        ),
     ],
 )
-def test_link_derivation(helper, expected):
-    assert helper(SELF_LINK) == expected
+def test_link_derivation(helper, self_link, expected):
+    assert helper(self_link) == expected
 
 
-def test_link_derivation_replaces_first_occurrence_only():
-    # A node key may itself contain the substring being replaced; only the
-    # route segment (the first occurrence) is rewritten.
-    link = "http://localhost:8000/api/v1/metadata/a/metadata"
-    assert distinct_link(link) == "http://localhost:8000/api/v1/distinct/a/metadata"
-    link = "http://localhost:8000/api/v1/metadata/a/stream/close/"
-    assert (
-        stream_close_link(link)
-        == "http://localhost:8000/api/v1/stream/close/a/stream/close/"
-    )
+def test_link_derivation_rejects_a_link_without_the_route():
+    # Returning the link unchanged would address the node's own metadata;
+    # `close_stream` would then send its DELETE there.
+    with pytest.raises(ValueError):
+        stream_close_link("http://example.org/api/v1/array/full/x")
 
 
 # One matrix covering the failure taxonomy and all three predicates built on
@@ -205,17 +274,20 @@ def test_failure_taxonomy(exception, kind, retry, retry_if_unprocessed, reached)
     assert CreateNodeRecipe.request_may_have_reached_server(exception) is reached
 
 
-def test_retry_after_header_sets_wait_time():
-    # A numeric Retry-After on a 429 becomes the wait time for both retry
-    # policies; a non-numeric one falls back to the default backoff (True).
-    exc = _http_status_error(429, headers={"Retry-After": "7"})
-    assert should_retry(exc) == 7.0
-    assert should_retry_if_unprocessed(exc) == 7.0
-    exc = _http_status_error(
-        429, headers={"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}
-    )
-    assert should_retry(exc) is True
-    assert should_retry_if_unprocessed(exc) is True
+@pytest.mark.parametrize(
+    "retry_after, expected",
+    [
+        # A numeric Retry-After on a 429 becomes the wait time.
+        ("7", 7.0),
+        # A non-numeric one falls back to the default backoff.
+        ("Wed, 21 Oct 2026 07:28:00 GMT", True),
+    ],
+)
+def test_retry_after_header_sets_wait_time(retry_after, expected):
+    exc = _http_status_error(429, headers={"Retry-After": retry_after})
+    # Both retry policies honor the header.
+    assert should_retry(exc) == expected
+    assert should_retry_if_unprocessed(exc) == expected
 
 
 @pytest.mark.parametrize(

@@ -15,8 +15,14 @@ from typing import Any
 
 from numpy.typing import NDArray
 
+from ...ndslice import NDSlice
 from ...structures.core import structure_from_json
-from .._protocol.array import ArrayReadRecipe
+from .._protocol.array import (
+    ArrayReadRecipe,
+    draft_request_patch_array_full,
+    draft_request_write_array_block,
+    draft_request_write_array_full,
+)
 from .._protocol.request import RequestDraft
 from ..array import CommonArrayClient
 from ..utils import translating_patch_conflicts
@@ -38,7 +44,12 @@ class AsyncArrayClient(CommonArrayClient, AsyncBaseClient):
         A read that is expected to exceed `RESPONSE_BYTESIZE_LIMIT` is split along
         chunk boundaries and fetched concurrently.
         """
-        recipe = self._read_recipe(slice)
+        recipe = ArrayReadRecipe.for_full(
+            self.item["links"]["full"],
+            self.structure(),
+            NDSlice(slice),
+            self.RESPONSE_BYTESIZE_LIMIT,
+        )
         # Zero fetches for a zero-size array, one for a small read, several
         # for a large one; `assemble` handles each case.
         fetched = await asyncio.gather(
@@ -50,7 +61,10 @@ class AsyncArrayClient(CommonArrayClient, AsyncBaseClient):
         return recipe.assemble(dict(zip(recipe.drafts, fetched)))
 
     async def write(self, array: Any, persist: bool = True) -> None:
-        await self.context.send(self._draft_request_write(array, persist))
+        draft = draft_request_write_array_full(
+            self.item["links"]["full"], self.structure(), array, persist
+        )
+        await self.context.send(draft)
 
     async def _write_block(self, array: Any, block, persist: bool = True) -> None:
         """Overwrite one block (chunk) of the array.
@@ -60,9 +74,10 @@ class AsyncArrayClient(CommonArrayClient, AsyncBaseClient):
         public block methods of the synchronous client exist to support
         dask, which the async client does not offer.
         """
-        await self.context.send(
-            self._draft_request_write_block(array, block, ..., persist)
+        draft = draft_request_write_array_block(
+            self.item["links"]["block"], self.structure(), block, array, ..., persist
         )
+        await self.context.send(draft)
 
     async def patch(
         self,
@@ -75,7 +90,9 @@ class AsyncArrayClient(CommonArrayClient, AsyncBaseClient):
 
         See the synchronous `ArrayClient.patch` for details.
         """
-        draft = self._draft_request_patch(array, offset, extend, persist)
+        draft = draft_request_patch_array_full(
+            self.item["links"]["full"], self.structure(), array, offset, extend, persist
+        )
         with translating_patch_conflicts():
             response = await self.context.send(draft)
         # Update the cached structure.

@@ -12,6 +12,12 @@ import ragged
 
 from ...structures.core import structure_from_json
 from ...structures.ragged import RaggedCompatibleType
+from .._protocol.ragged import (
+    RaggedReadRecipe,
+    draft_request_patch_ragged_full,
+    draft_request_write_ragged_block,
+    draft_request_write_ragged_full,
+)
 from ..ragged import CommonRaggedClient
 from ..utils import translating_patch_conflicts
 from .base import AsyncBaseClient
@@ -20,7 +26,10 @@ from .base import AsyncBaseClient
 class AsyncRaggedClient(CommonRaggedClient, AsyncBaseClient):
     async def write(self, array: RaggedCompatibleType, persist=True) -> None:
         "Write a ragged array in full. See the synchronous `RaggedClient.write`."
-        await self.context.send(self._draft_request_write(array, persist))
+        draft = draft_request_write_ragged_full(
+            self.item["links"]["full"], array, persist
+        )
+        await self.context.send(draft)
 
     async def _write_block(
         self,
@@ -33,7 +42,10 @@ class AsyncRaggedClient(CommonRaggedClient, AsyncBaseClient):
         Private: block-wise access exists to serve chunked uploads
         (`AsyncContainer.write_ragged` fans out one write per block).
         """
-        await self.context.send(self._draft_request_write_block(array, block, persist))
+        draft = draft_request_write_ragged_block(
+            self.item["links"]["block"], block, array, persist
+        )
+        await self.context.send(draft)
 
     async def patch(
         self,
@@ -46,7 +58,9 @@ class AsyncRaggedClient(CommonRaggedClient, AsyncBaseClient):
 
         See the synchronous `RaggedClient.patch` for details.
         """
-        draft = self._draft_request_patch(array, offset, extend, persist)
+        draft = draft_request_patch_ragged_full(
+            self.item["links"]["full"], self.structure(), array, offset, extend, persist
+        )
         with translating_patch_conflicts():
             response = await self.context.send(draft)
         # Update the cached structure.
@@ -54,6 +68,8 @@ class AsyncRaggedClient(CommonRaggedClient, AsyncBaseClient):
 
     async def read(self, slice: Any | None = None) -> ragged.array:
         "Read the entire array, or optionally a slice of it."
-        recipe = self._read_recipe(slice)
+        recipe = RaggedReadRecipe.for_full(
+            self.item["links"]["full"], self.structure(), slice
+        )
         content = (await self.context.send(recipe.draft)).read()
         return recipe.parse_response(content)

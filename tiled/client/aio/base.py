@@ -9,13 +9,23 @@ the HTTP response cache are not part of the first async version.
 from __future__ import annotations
 
 from ...structures.data_source import DataSource
+from .._protocol.node import (
+    draft_request_close_stream,
+    draft_request_delete_node,
+    draft_request_patch_metadata,
+    draft_request_read_asset_manifest,
+    draft_request_refresh_node,
+    draft_request_replace_metadata,
+    merge_mutated_attributes,
+)
 from ..base import CommonBaseClient
 
 
 class AsyncBaseClient(CommonBaseClient):
     async def refresh(self):
         "Refetch the item describing this node. Returns self."
-        content = (await self.context.send(self._draft_request_refresh())).json()
+        draft = draft_request_refresh_node(self.uri, self._include_data_sources)
+        content = (await self.context.send(draft)).json()
         self._merge_refreshed_item(content)
         return self
 
@@ -60,8 +70,13 @@ class AsyncBaseClient(CommonBaseClient):
     ):
         "EXPERIMENTAL: Patch metadata using a JSON patch or a merge patch."
         self._cached_len = None
-        draft = self._draft_request_patch_metadata(
-            metadata_patch, specs_patch, access_tags_patch, content_type, drop_revision
+        draft = draft_request_patch_metadata(
+            self.uri,
+            content_type=content_type,
+            metadata_patch=metadata_patch,
+            specs_patch=specs_patch,
+            access_tags_patch=access_tags_patch,
+            drop_revision=drop_revision,
         )
         content = (await self.context.send(draft)).json()
         self._merge_patched_metadata(
@@ -73,11 +88,19 @@ class AsyncBaseClient(CommonBaseClient):
     ):
         "EXPERIMENTAL: Replace metadata entirely."
         self._cached_len = None
-        draft = self._draft_request_replace_metadata(
-            metadata, specs, access_tags, drop_revision
+        draft = draft_request_replace_metadata(
+            self.uri,
+            metadata=metadata,
+            specs=specs,
+            access_tags=access_tags,
+            drop_revision=drop_revision,
         )
         content = (await self.context.send(draft)).json()
-        self._merge_replaced_metadata(content, metadata, specs, access_tags)
+        self._item["attributes"].update(
+            merge_mutated_attributes(
+                content, metadata=metadata, specs=specs, access_tags=access_tags
+            )
+        )
 
     async def asset_manifest(self, data_sources):
         """
@@ -90,7 +113,7 @@ class AsyncBaseClient(CommonBaseClient):
         for data_source in data_sources:
             for asset in data_source.assets:
                 if asset.is_directory:
-                    draft = self._draft_request_read_asset_manifest(asset.id)
+                    draft = draft_request_read_asset_manifest(self.uri, asset.id)
                     manifest = (await self.context.send(draft)).json()["manifest"]
                 else:
                     manifest = None
@@ -109,8 +132,11 @@ class AsyncBaseClient(CommonBaseClient):
             If True, only delete externally-managed data. Defaults to True.
         """
         self._cached_len = None
-        await self.context.send(self._draft_request_delete(recursive, external_only))
+        draft = draft_request_delete_node(
+            self.uri, recursive=recursive, external_only=external_only
+        )
+        await self.context.send(draft)
 
     async def close_stream(self) -> None:
         "Declare the end of a stream of writes to this node."
-        await self.context.send(self._draft_request_close_stream())
+        await self.context.send(draft_request_close_stream(self.uri))

@@ -142,12 +142,11 @@ class CompositeClient(Container):
         -------
         xarray.Dataset: The dataset containing the requested variables.
         """
-        import math
 
         import pandas
         import xarray
 
-        from .array import ArrayClient, DaskArrayClient
+        from .array import ArrayClient, DaskArrayClient, count_fetches
 
         contents = self.get_contents()
 
@@ -167,11 +166,10 @@ class CompositeClient(Container):
                 if (variables is None) or (part in variables):
                     array_client = self.base[part]
                     if isinstance(array_client, ArrayClient):
-                        # One fetch per chunk of the lazy read; a zero-size
-                        # array is constructed locally, with no fetches.
-                        lazy = DaskArrayClient.read(array_client)
-                        if lazy.size:
-                            total_fetches += math.prod(len(c) for c in lazy.chunks)
+                        # Building the lazy read fetches nothing.
+                        total_fetches += count_fetches(
+                            DaskArrayClient.read(array_client)
+                        )
             elif sf in (StructureFamily.awkward, StructureFamily.ragged):
                 if (variables is None) or (part in variables):
                     total_fetches += 1

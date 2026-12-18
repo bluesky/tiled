@@ -1,8 +1,8 @@
 """Unit tests for the ragged protocol layer (`tiled.client._protocol.ragged`).
 
 These tests exercise read recipes, write-request builders, data-source
-builders, response parsers, and failure classifiers as plain functions, with
-no server and no I/O.
+builders, response parsers, and the translation of patch conflicts as plain
+functions, with no server and no I/O.
 """
 
 import httpx2 as httpx
@@ -78,20 +78,49 @@ def test_parse_scalar_json():
     assert float(parsed) == 3.5
 
 
-def test_draft_request_write_ragged_full():
+# A ragged array may be given in canonical form or as a list of lists.
+ARRAY_FORMS = pytest.mark.parametrize(
+    "as_list", [False, True], ids=["ragged-array", "list-of-lists"]
+)
+
+
+def parse_body(draft, array):
+    "Decode a request body, which uses the same encoding as a read response."
+    recipe = RaggedReadRecipe.for_full(FULL_LINK, make_structure(array))
+    return recipe.parse_response(draft.content).tolist()
+
+
+@ARRAY_FORMS
+def test_draft_request_write_ragged_full(as_list):
     array = make_array()
-    draft = draft_request_write_ragged_full(FULL_LINK, array)
+    draft = draft_request_write_ragged_full(
+        FULL_LINK, array.tolist() if as_list else array
+    )
     assert draft.method == "PUT"
     assert draft.url == FULL_LINK
     assert draft.params == {}
     assert draft.headers == {"Content-Type": ZIP_MIMETYPE}
-    assert draft.content is not None
+    assert parse_body(draft, array) == array.tolist()
 
 
-def test_draft_request_write_ragged_full_converts_list_of_lists():
-    draft = draft_request_write_ragged_full(FULL_LINK, [[1.0, 2.0], [3.0]])
-    recipe = RaggedReadRecipe.for_full(FULL_LINK, make_structure())
-    assert recipe.parse_response(draft.content).tolist() == [[1.0, 2.0], [3.0]]
+@ARRAY_FORMS
+@pytest.mark.parametrize(
+    "block",
+    # An integer block index and its 1-tuple form are sent identically.
+    [0, (0,)],
+)
+def test_draft_request_write_ragged_block(block, as_list):
+    array = make_array()
+    draft = draft_request_write_ragged_block(
+        BLOCK_LINK, block, array.tolist() if as_list else array
+    )
+    assert draft.method == "PUT"
+    # The URL template is left as-is; the explicit `block` parameter
+    # overrides the baked template in the link's query.
+    assert draft.url == BLOCK_LINK
+    assert draft.params == {"block": "0"}
+    assert draft.headers == {"Content-Type": ZIP_MIMETYPE}
+    assert parse_body(draft, array) == array.tolist()
 
 
 @pytest.mark.parametrize(
@@ -103,11 +132,8 @@ def test_draft_request_write_ragged_full_converts_list_of_lists():
         lambda array, persist: draft_request_write_ragged_block(
             BLOCK_LINK, (0,), array, persist=persist
         ),
-        lambda array, persist: draft_request_patch_ragged_full(
-            FULL_LINK, array, offset=2, persist=persist
-        ),
     ],
-    ids=["write", "write_block", "patch"],
+    ids=["write", "write_block"],
 )
 def test_persist_param_only_when_non_default(build):
     array = make_array()
@@ -115,67 +141,72 @@ def test_persist_param_only_when_non_default(build):
     assert build(array, False).params["persist"] is False
 
 
-@pytest.mark.parametrize(
-    "block, expected_block_param",
-    [
-        # An integer block index and its 1-tuple form are sent identically,
-        # comma-joined (not filled into the URL template).
-        (0, "0"),
-        ((0,), "0"),
-    ],
-)
-def test_draft_request_write_ragged_block(block, expected_block_param):
-    array = make_array()
-    draft = draft_request_write_ragged_block(BLOCK_LINK, block, array)
-    assert draft.method == "PUT"
-    # The URL template is left as-is; the explicit `block` parameter
-    # overrides the baked template in the link's query.
-    assert draft.url == BLOCK_LINK
-    assert draft.params == {"block": expected_block_param}
-    assert draft.headers == {"Content-Type": ZIP_MIMETYPE}
-
-
-def test_draft_request_patch_ragged_full():
+@ARRAY_FORMS
+@pytest.mark.parametrize("offset", [2, (2,)], ids=["integer-offset", "tuple-offset"])
+def test_draft_request_patch_ragged_full(offset, as_list):
+    # Two rows are appended to an array of two rows.
     array = make_array([[4.0], [5.0, 6.0]])
-    draft = draft_request_patch_ragged_full(FULL_LINK, array, offset=(2,), extend=True)
+    draft = draft_request_patch_ragged_full(
+        FULL_LINK,
+        make_structure(),
+        array.tolist() if as_list else array,
+        offset=offset,
+        extend=True,
+    )
     assert draft.method == "PATCH"
     assert draft.url == FULL_LINK
     # `shape` carries only the leading dimension.
     assert draft.params == {"shape": "2", "offset": "2", "extend": True}
     assert draft.headers == {"Content-Type": ZIP_MIMETYPE}
-    # The body is zipped buffers encoding the appended rows.
-    recipe = RaggedReadRecipe.for_full(FULL_LINK, make_structure(array))
-    assert recipe.parse_response(draft.content).tolist() == array.tolist()
-
-
-def test_draft_request_patch_ragged_full_integer_offset():
-    array = make_array([[4.0], [5.0, 6.0]])
-    draft = draft_request_patch_ragged_full(FULL_LINK, array, offset=2)
-    assert draft.params == {"shape": "2", "offset": "2", "extend": False}
+    assert parse_body(draft, array) == array.tolist()
 
 
 @pytest.mark.parametrize(
-    "status_code, expected_type",
+    "array, kwargs, expected_error",
     [
-        # A 409 and a 400 map to different exception types.
-        (httpx.codes.CONFLICT, Conflicts),
-        (httpx.codes.BAD_REQUEST, ValueError),
+        # Only appending to the end, persistently, is supported.
+        ([[4.0]], {"offset": 2, "extend": False}, NotImplementedError),
+        ([[4.0]], {"offset": 2, "extend": True, "persist": False}, NotImplementedError),
+        ([[4.0]], {"offset": 1, "extend": True}, NotImplementedError),
+        # The data must have the dtype of the array.
+        ([[4]], {"offset": 2, "extend": True}, ValueError),
     ],
+    ids=["no-extend", "no-persist", "not-at-the-end", "dtype"],
 )
-def test_patch_conflict_exception(status_code, expected_type):
-    # The server's detail message is surfaced as-is.
-    body = {"detail": "Set extend=true to extend array dimension."}
+def test_draft_request_patch_ragged_full_rejects(array, kwargs, expected_error):
+    with pytest.raises(expected_error):
+        draft_request_patch_ragged_full(FULL_LINK, make_structure(), array, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "status_code, body, expected_type, expected_message",
+    [
+        # A 409 and a 400 map to different exception types. The server's
+        # detail message is surfaced as-is.
+        (
+            httpx.codes.CONFLICT,
+            {"detail": "Set extend=true to extend array dimension."},
+            Conflicts,
+            "Set extend=true to extend array dimension.",
+        ),
+        (
+            httpx.codes.BAD_REQUEST,
+            {"detail": "Set extend=true to extend array dimension."},
+            ValueError,
+            "Set extend=true to extend array dimension.",
+        ),
+        # A response without a detail gets a generic message.
+        (httpx.codes.BAD_REQUEST, {}, ValueError, "Array parameters conflict."),
+    ],
+    ids=["conflict", "bad-request", "no-detail"],
+)
+def test_patch_conflict_exception(status_code, body, expected_type, expected_message):
     exc = patch_conflict_exception(status_code, body)
     assert isinstance(exc, expected_type)
-    assert str(exc) == "Set extend=true to extend array dimension."
+    assert str(exc) == expected_message
 
 
-def test_patch_conflict_exception_default_message():
-    exc = patch_conflict_exception(httpx.codes.BAD_REQUEST, {})
-    assert str(exc) == "Array parameters conflict."
-
-
-def test_parse_patch_response():
+def test_patch_response_parses_into_the_updated_structure():
     body = {
         "data_type": {
             "endianness": "little",

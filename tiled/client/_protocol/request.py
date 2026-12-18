@@ -15,11 +15,12 @@ response (404 and the like), which the caller handles.
 from __future__ import annotations
 
 import enum
+import re
 import string
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse, urlsplit, urlunsplit
 
 import meteorjson as orjson
 
@@ -89,7 +90,8 @@ class RequestDraft:
     url: str
     params: dict[str, Any] = field(default_factory=dict)
     headers: dict[str, str] = field(default_factory=dict)
-    content: bytes | None = None
+    # Left out of the repr: a body can be as large as the data it uploads.
+    content: bytes | None = field(default=None, repr=False)
     retry_policy: RetryPolicy = RetryPolicy.IDEMPOTENT
 
     @classmethod
@@ -99,17 +101,18 @@ class RequestDraft:
         *,
         repeated_param: str,
         values: Sequence[str] | None,
-        params: dict | None = None,
-        headers: dict | None = None,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> RequestDraft:
         """A GET with one repeated query parameter, or an equivalent POST.
 
         Tiled endpoints that select a subset via a repeated query parameter
         (e.g. `?column=A&column=B`) accept, interchangeably, a POST with the
         selection as a JSON list in the body. The POST form is used when the
-        GET URL would exceed `URL_CHARACTER_LIMIT`. `values=None` means no
-        selection (the endpoint's default); a fallback POST then carries no
-        body.
+        GET URL would exceed `URL_CHARACTER_LIMIT`; its length is estimated
+        with the values percent-encoded, as they travel. No `values` (None or
+        empty) means no selection (the endpoint's default): the GET omits the
+        parameter and a fallback POST carries no body.
 
         Exactly one parameter participates in the fallback: the body is an
         unkeyed JSON list, so it can carry only one parameter's values. Other
@@ -117,11 +120,14 @@ class RequestDraft:
         """
         extra_chars_per_item = len(f"&{repeated_param}=")
         url_length = len(url) + sum(
-            extra_chars_per_item + len(value) for value in values or ()
+            extra_chars_per_item + len(quote(str(value), safe=""))
+            for value in values or ()
         )
+        if params:
+            url_length += len("&") + len(urlencode(params, doseq=True))
         if url_length > cls.URL_CHARACTER_LIMIT:
             content = None
-            if values is not None:
+            if values:
                 content = orjson.dumps(list(values))
                 headers = {**(headers or {}), "Content-Type": JSON_MIMETYPE}
             return cls(
@@ -147,9 +153,9 @@ def draft_request_get_item(
 ) -> RequestDraft:
     """Draft a GET of one item (msgpack-encoded JSON on the wire).
 
-    The generic shape of single-item reads in the Tiled API: the item
-    describing a node, a metadata revision, and the like. Operations with
-    more to say have named builders that delegate here.
+    The generic shape of single-item reads in the Tiled API, such as the
+    item describing a node. Operations with more to say have named builders
+    that delegate here.
     """
     return RequestDraft(
         "GET",
@@ -197,32 +203,57 @@ def fill_link_template(template: str, *args: Any, **kwargs: Any) -> str:
 # Each helper below derives a facet's endpoint from the node's self link
 # (`item["links"]["self"]`, which points at `.../metadata/{path}`).
 
+# The `metadata` route segment of a self link's path. A server may be deployed
+# under a path that itself has a `metadata` segment. The API is mounted at
+# `/api/v1`, so the route is the `metadata` segment right after `/api/v1`.
+# In a link without `/api/v1/metadata`, the first `metadata` segment is taken
+# as the route.
+_METADATA_ROUTE_PATTERNS = (
+    re.compile(r"(?<=/api/v1)/metadata(?=/|$)"),
+    re.compile(r"/metadata(?=/|$)"),
+)
+
+
+def _sibling_link(self_link: str, endpoint: str) -> str:
+    """Replace the `metadata` route of a node's self link with another endpoint.
+
+    Only the path is rewritten: a host name or a node key that holds the word
+    "metadata" stays as it is. A link without a `metadata` route is not a self
+    link, and deriving anything from it would address the wrong resource.
+    """
+    parts = urlsplit(self_link)
+    for pattern in _METADATA_ROUTE_PATTERNS:
+        path, count = pattern.subn(f"/{endpoint}", parts.path, count=1)
+        if count:
+            return urlunsplit(parts._replace(path=path))
+    raise ValueError(f"The link {self_link!r} has no 'metadata' route to replace.")
+
 
 def distinct_link(self_link: str) -> str:
     "The endpoint that serves the distinct metadata keys/values of a node's children."
-    return self_link.replace("/metadata", "/distinct", 1)
+    return _sibling_link(self_link, "distinct")
 
 
 def register_link(self_link: str) -> str:
     "The endpoint that creates a child node referencing existing assets."
-    return self_link.replace("/metadata/", "/register/", 1)
+    return _sibling_link(self_link, "register")
 
 
 def revisions_link(self_link: str) -> str:
     "The endpoint that serves a node's metadata revision history."
-    return self_link.replace("/metadata", "/revisions", 1)
+    return _sibling_link(self_link, "revisions")
 
 
 def asset_manifest_link(self_link: str) -> str:
     "The endpoint that serves the manifests of a node's assets."
-    return self_link.replace("/metadata", "/asset/manifest", 1)
+    return _sibling_link(self_link, "asset/manifest")
 
 
 def asset_bytes_link(self_link: str) -> str:
     "The endpoint that serves the raw bytes of a node's assets."
-    return self_link.replace("/metadata", "/asset/bytes", 1)
+    return _sibling_link(self_link, "asset/bytes")
 
 
 def stream_close_link(self_link: str) -> str:
     "The endpoint that closes the node's live update stream."
-    return self_link.replace("/metadata/", "/stream/close/", 1)
+    return _sibling_link(self_link, "stream/close")

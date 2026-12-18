@@ -192,3 +192,10 @@ def sql_table_exists(conn: Connection, dialect: str, table_name: str) -> bool:
     with conn.cursor() as cursor:
         cursor.execute(query)
         return cursor.fetchone() is not None
+
+
+def http_status_error(status_code, cls=httpx.HTTPStatusError, headers=None):
+    "An HTTP error with a response of the given status, as a failed request raises."
+    request = httpx.Request("GET", "http://example.com/")
+    response = httpx.Response(status_code, request=request, headers=headers)
+    return cls(f"HTTP {status_code}", request=request, response=response)

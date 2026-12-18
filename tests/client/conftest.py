@@ -1,5 +1,6 @@
 import pytest
 import pytest_asyncio
+import stamina
 
 from tiled.catalog import in_memory
 from tiled.client import Context, from_context
@@ -42,3 +43,14 @@ def sync_client(app):
     # The app's lifespan is already running, driven by the async context.
     with Context.from_app(app) as context:
         yield from_context(context)
+
+
+@pytest.fixture
+def retries_enabled():
+    "Enable stamina retries (disabled in `tests/conftest.py`) without backoff."
+    stamina.set_active(True)
+    try:
+        with stamina.set_testing(True, attempts=3):
+            yield
+    finally:
+        stamina.set_active(False)

@@ -10,7 +10,7 @@ from ..utils import import_object, prepend_to_sys_path
 from ._protocol.node import draft_request_refresh_node
 from .container import DEFAULT_STRUCTURE_CLIENT_DISPATCH, Container
 from .context import DEFAULT_TIMEOUT_PARAMS, MAX_CONCURRENT_CONNECTIONS, UNSET, Context
-from .utils import client_for_item, send_request_draft
+from .utils import client_for_item, node_uri, send_request_draft
 
 
 def from_uri(
@@ -166,7 +166,7 @@ def from_context(
             if (not found_valid_tokens) and auth_is_required:
                 context.authenticate(remember_me=remember_me)
     # Context ensures that context.api_uri has a trailing slash.
-    item_uri = f"{context.api_uri}metadata/{'/'.join(node_path_parts)}"
+    item_uri = node_uri(context.api_uri, node_path_parts)
     draft = draft_request_refresh_node(item_uri, include_data_sources)
     content = send_request_draft(context, draft).json()
     item = content["data"]

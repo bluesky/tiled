@@ -88,3 +88,8 @@ def test_write_body_round_trip(data):
         draft, structure.awkward_form, structure.length
     ).parse_response(draft.content)
     assert parsed.tolist() == array.tolist()
+    # A recipe for a slice applies the slice to the decoded array.
+    first = AwkwardReadRecipe(
+        draft, structure.awkward_form, structure.length, slice=0
+    ).parse_response(draft.content)
+    assert first.tolist() == array[0].tolist()
