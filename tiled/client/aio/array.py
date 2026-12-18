@@ -5,12 +5,11 @@ protocol layer, returning in-memory numpy arrays (there is no dask
 integration, and no public block-wise access -- the synchronous block
 methods exist to support dask). Reads that exceed `RESPONSE_BYTESIZE_LIMIT`
 are split along chunk boundaries, exactly as in the synchronous client, and fetched
-concurrently with `asyncio.gather`, bounded by the context's connection limit.
+concurrently, bounded by the context's connection limit.
 """
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 from numpy.typing import NDArray
@@ -42,7 +41,8 @@ class AsyncArrayClient(CommonArrayClient, AsyncBaseClient):
         """Access the entire array or a slice of it.
 
         A read that is expected to exceed `RESPONSE_BYTESIZE_LIMIT` is split along
-        chunk boundaries and fetched concurrently.
+        chunk boundaries and fetched concurrently. The result is always
+        writeable, whichever way it was fetched.
         """
         recipe = ArrayReadRecipe.for_full(
             self.item["links"]["full"],
@@ -52,21 +52,26 @@ class AsyncArrayClient(CommonArrayClient, AsyncBaseClient):
         )
         # Zero fetches for a zero-size array, one for a small read, several
         # for a large one; `assemble` handles each case.
-        fetched = await asyncio.gather(
-            *(
-                self._fetch_one(draft, recipe.shape_of_draft(index))
-                for index, draft in recipe.drafts.items()
-            )
+        fetched = await self.context.gather(
+            self._fetch_one(draft, recipe.shape_of_draft(index))
+            for index, draft in recipe.drafts.items()
         )
-        return recipe.assemble(dict(zip(recipe.drafts, fetched)))
+        result = recipe.assemble(dict(zip(recipe.drafts, fetched)))
+        if not result.flags.writeable:
+            # A single sub-result is a read-only view of the response bytes.
+            result = result.copy()
+        return result
 
     async def write(self, array: Any, persist: bool = True) -> None:
+        "Overwrite the whole array. The data must fit its dtype and shape."
         draft = draft_request_write_array_full(
             self.item["links"]["full"], self.structure(), array, persist
         )
         await self.context.send(draft)
 
-    async def _write_block(self, array: Any, block, persist: bool = True) -> None:
+    async def _write_block(
+        self, array: Any, block: tuple[int, ...], persist: bool = True
+    ) -> None:
         """Overwrite one block (chunk) of the array.
 
         Private: block-wise access exists to serve chunked uploads

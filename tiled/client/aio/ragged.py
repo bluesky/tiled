@@ -24,7 +24,9 @@ from .base import AsyncBaseClient
 
 
 class AsyncRaggedClient(CommonRaggedClient, AsyncBaseClient):
-    async def write(self, array: RaggedCompatibleType, persist=True) -> None:
+    "Async client-side wrapper around a ragged array, returning `ragged.array` objects."
+
+    async def write(self, array: RaggedCompatibleType, persist: bool = True) -> None:
         "Write a ragged array in full. See the synchronous `RaggedClient.write`."
         draft = draft_request_write_ragged_full(
             self.item["links"]["full"], array, persist
@@ -35,12 +37,12 @@ class AsyncRaggedClient(CommonRaggedClient, AsyncBaseClient):
         self,
         array: RaggedCompatibleType,
         block: int | tuple[int, ...],
-        persist=True,
+        persist: bool = True,
     ) -> None:
         """Overwrite one block of the array.
 
         Private: block-wise access exists to serve chunked uploads
-        (`AsyncContainer.write_ragged` fans out one write per block).
+        (`AsyncContainer.write_ragged` writes one block after another).
         """
         draft = draft_request_write_ragged_block(
             self.item["links"]["block"], block, array, persist
@@ -51,8 +53,8 @@ class AsyncRaggedClient(CommonRaggedClient, AsyncBaseClient):
         self,
         array: RaggedCompatibleType,
         offset: int | tuple[int, ...],
-        extend=False,
-        persist=True,
+        extend: bool = False,
+        persist: bool = True,
     ) -> None:
         """Write data into a slice of an array, possibly extending the shape.
 
