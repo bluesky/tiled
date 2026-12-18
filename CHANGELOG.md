@@ -80,6 +80,9 @@ Write the date in place of the "Unreleased" in the case a new version is release
 - After a `patch_metadata` that changes only the specs, the local metadata
   reflects what a spec's validator made of it.
 - `RaggedClient.write_block` accepts a list of lists, as `write` does.
+- `from_context` with `node_path_parts`, `from_uri` with the URI of a node,
+  and `parent` work for a node whose path holds characters that have a
+  meaning in a URL, such as `#` or `?`.
 
 ### Maintenance
 

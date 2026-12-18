@@ -325,3 +325,13 @@ def test_wide_table_fetch_is_tried_again_after_a_failure(wide_dataset, retries_e
         lazy.compute()
     wrap(failures=0)
     numpy.testing.assert_array_equal(lazy.compute()["var_3"], numpy.arange(5) + 3)
+
+
+def test_parent_of_a_node_below_a_key_with_url_characters(client):
+    # The path to a node is percent-encoded segment by segment. Unencoded,
+    # "#" would start a fragment and "?" a query.
+    container = client.create_container("x#y?z")
+    child = container.write_array(numpy.arange(3), key="child")
+    assert child.parent.item["id"] == "x#y?z"
+    node = from_context(client.context, node_path_parts=["x#y?z", "child"])
+    numpy.testing.assert_array_equal(node.read(), numpy.arange(3))

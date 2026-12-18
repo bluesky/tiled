@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from threading import Lock
+from urllib.parse import parse_qs, quote
 from weakref import WeakValueDictionary
 
 import httpx2 as httpx
@@ -389,6 +390,77 @@ def translating_patch_conflicts():
                 err.response.status_code, err.response.json()
             ) from err
         raise
+
+
+def resolve_api_key(uri: httpx.URL, api_key: "str | None") -> "str | None":
+    """The API key to connect with: the one given, or one found elsewhere.
+
+    The key is given explicitly or in the query of the URI (`?api_key=...`,
+    so that a URI can be pasted as a whole). Giving it both ways is an error.
+    When it is given neither way, the environment variable `TILED_API_KEY` is
+    used, if it is set. The caller sends the key in a header and drops the
+    URI's query: the server would accept the key in the query, but a header
+    is a little more secure (e.g. not logged).
+    """
+    parsed_params = parse_qs(uri.query.decode())
+    api_key_list = parsed_params.pop("api_key", None)
+    if api_key_list is not None:
+        if api_key is not None:
+            raise ValueError(
+                "api_key was provided as query parameter in URI and as keyword argument. Pick one."
+            )
+        if len(api_key_list) != 1:
+            raise ValueError("Cannot handle two api_key query parameters")
+        (api_key,) = api_key_list
+    if api_key is None:
+        # Check for an API key from the environment.
+        api_key = os.getenv("TILED_API_KEY")
+    return api_key
+
+
+def split_node_uri(uri: httpx.URL) -> "tuple[httpx.URL, list[str]]":
+    """Split the URI of a node into the URI of the API root and the node's path.
+
+    For example, "https://example.com/api/v1/metadata/a/b/c" splits into
+    "https://example.com/api/v1" and ["a", "b", "c"]. A URI that stops short
+    of the API root is completed: "https://example.com" and
+    "https://example.com/api" both give "https://example.com/api/v1".
+    The query of the URI (e.g. `?api_key=...`) is kept.
+    """
+    node_path_parts: list[str] = []
+    if "/metadata" in uri.path:
+        api_path, _, node_path = uri.path.partition("/metadata")
+        api_uri = uri.copy_with(path=api_path)
+        node_path_parts.extend([segment for segment in node_path.split("/") if segment])
+    # Below we handle the case where we are given *less* than the full URI
+    # to the root endpoint. Here we are taking some care to plan for the case
+    # where tiled is served at a sub-path, even though that is not yet supported
+    # on the server side.
+    elif "/api" not in uri.path:
+        # Looks like we were given the root path (to the HTML landing page).
+        path = uri.path
+        if path.endswith("/"):
+            path = path[:-1]
+        api_uri = uri.copy_with(path=f"{path}/api/v1")
+    elif "/v1" not in uri.path:
+        # Looks like we were given the /api but no version.
+        path = uri.path
+        if path.endswith("/"):
+            path = path[:-1]
+        api_uri = uri.copy_with(path=f"{path}/v1")
+    else:
+        api_uri = uri
+    return api_uri, node_path_parts
+
+
+def node_uri(api_uri: httpx.URL, node_path_parts) -> str:
+    """The URI of the item that describes the node at a path, via `/metadata`.
+
+    `api_uri` ends with a slash. Each path segment is percent-encoded, so a
+    key may hold characters that have a meaning in a URL, such as "#" or "?".
+    """
+    path = "/".join(quote(segment, safe="") for segment in node_path_parts)
+    return f"{api_uri}metadata/{path}"
 
 
 def collapse_key_segments(keys):
