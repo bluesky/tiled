@@ -170,8 +170,7 @@ service; in Grafana, use a TraceQL query such as
 
 ### When there is no trace ID
 
-The header and the trace ID in the logs are omitted when there is no trace to
-look up:
+The header and the trace ID in the logs are omitted when there is no trace to look up:
 
 - tracing is disabled on the server;
 - the URL is excluded from tracing (`OTEL_PYTHON_FASTAPI_EXCLUDED_URLS`);
@@ -182,8 +181,39 @@ OpenTelemetry) sends its own trace ID with each request, in the standard
 [`traceparent`](https://www.w3.org/TR/trace-context/#traceparent-header) header.
 Tiled then adds its spans to the client's trace instead of starting a new one,
 so the response carries the client's trace ID, and the trace shows the work on
-both sides. Whether such a request is sampled is decided by the client. Ordinary
-clients, including the Tiled Python client, do not send this header.
+both sides. Whether such a request is sampled is decided by the client.
+
+The standard Tiled Python client sends this header whenever the application that uses it records
+a trace: it has configured OpenTelemetry tracing (a tracer provider with an
+exporter, from the OpenTelemetry SDK) and the request is made within a span.
+For example, the work of the server for every request made in this block is
+part of the `load data` trace:
+
+```python
+from opentelemetry import trace
+
+with trace.get_tracer("my_app").start_as_current_span("load data"):
+    c["some/array"].read()
+```
+
+Nothing is sent otherwise, so an application that has not configured tracing is
+unaffected.
+
+The client only links its requests to the trace; it does not record a span for
+the request itself, so the trace shows the server's processing of each request
+but not the time the client spent waiting for it (connecting, transferring,
+retrying). To see each request from the client's side as well, as a span of its
+own with the server's span under it, instrument `httpx2` in the application with
+[`opentelemetry-instrumentation-httpx`](https://pypi.org/project/opentelemetry-instrumentation-httpx/):
+
+```python
+from opentelemetry.instrumentation.httpx import HTTPX2ClientInstrumentor
+
+HTTPX2ClientInstrumentor().instrument()
+```
+
+The difference between the durations of the two spans is the time spent on the
+network and in any proxies in between.
 
 
 ## Try it with the example stack

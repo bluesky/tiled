@@ -19,6 +19,7 @@ between tests.
 import contextvars
 import logging
 import os
+import pickle
 from collections.abc import Generator
 from urllib.parse import urlparse
 
@@ -26,6 +27,7 @@ import httpx2 as httpx
 import numpy as np
 import pyarrow
 import pytest
+import uvicorn
 from fastapi import FastAPI
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
@@ -43,7 +45,7 @@ from tiled.server.schemas import WebhookRegistrationRequest
 from tiled.server.utils import request_trace_id
 from tiled.utils import ensure_uri
 
-from .utils import error_router
+from .utils import Server, error_router
 
 pytest.importorskip("opentelemetry.sdk")
 
@@ -469,3 +471,52 @@ def test_log_lines_carry_trace_id(span_exporter, traced, in_span):
     else:
         line = contextvars.copy_context().run(log_line)
         assert line == "[0123456789abcdef] INFO: message"
+
+
+# --- the Python client ------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def server_url():
+    """A traced server reached over HTTP: the client's `httpx.Client` is only used
+    (and a `Context` can only be pickled) with a real server, not an app."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        app = _build_app(monkeypatch)
+    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
+    with Server(config).run_in_thread() as url:
+        yield url
+
+
+@pytest.fixture(params=["app", "http", "pickled"])
+def client_context(request, monkeypatch):
+    """A Context connected to a traced server, each way it builds its HTTP client."""
+    if request.param == "app":
+        with Context.from_app(_build_app(monkeypatch)) as context:
+            yield context
+        return
+    server_url = request.getfixturevalue("server_url")
+    with Context.from_any_uri(server_url, api_key=API_KEY)[0] as context:
+        if request.param == "pickled":
+            context = pickle.loads(pickle.dumps(context))  # builds the client anew
+        with context:
+            yield context
+
+
+def test_client_sends_trace_context(client_context, span_exporter):
+    """The requests of the client carry the trace of the application, if one is
+    being recorded, so the server adds its spans to it (and reports its ID);
+    otherwise nothing is sent."""
+    sent = []
+    # Appended after the hook that sets the header, so it sees it
+    client_context.http_client.event_hooks["request"].append(
+        lambda request: sent.append(request.headers.get("traceparent"))
+    )
+    url = client_context.api_uri.join("metadata/")
+
+    with trace.get_tracer(__name__).start_as_current_span("application") as span:
+        response = client_context.http_client.get(url)
+    client_context.http_client.get(url)
+
+    trace_id = trace.format_trace_id(span.context.trace_id)
+    assert [h and h.split("-")[1] for h in sent] == [trace_id, None]
+    assert response.headers["x-tiled-trace-id"] == trace_id
