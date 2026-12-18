@@ -13,14 +13,15 @@ response content back through the parser function.
 
 from __future__ import annotations
 
+import operator
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import numpy
 import sparse
 
-from ...ndslice import NDSlice
+from ...ndslice import NDBlock, NDSlice
 from ...serialization.table import deserialize_arrow, serialize_arrow
 from ...structures.core import StructureFamily
 from ...structures.data_source import DataSource
@@ -39,9 +40,10 @@ class SparseReadRecipe:
     draft : RequestDraft
         The request that fetches the COO coordinates and values as Arrow bytes.
     shape : tuple
-        Shape of the resulting `sparse.COO` array: the array's shape, narrowed by
-        the slice when one is requested. The response carries only coordinates and
-        values, so the shape must travel with the draft to interpret it.
+        Shape of the resulting `sparse.COO` array: the shape of the array (or of
+        the block that is read), narrowed by the slice when one is requested. The
+        response carries only coordinates and values, so the shape must travel
+        with the draft to interpret it.
     """
 
     draft: RequestDraft
@@ -84,9 +86,16 @@ class SparseReadRecipe:
 
         The block index is sent as a comma-joined `block` query parameter,
         overriding the placeholder template baked into the server-provided
-        link. The result shape is derived from the overall array shape,
-        exactly as in `for_full`.
+        link. The coordinates in the response are relative to the block, so
+        the result has the shape of the block (see `structure.chunks`),
+        narrowed by the slice when one is requested. A block index that the
+        array does not have raises `IndexError`.
         """
+        block = tuple(operator.index(i) for i in block)
+        try:
+            block_shape = NDBlock(*block).shape_from_chunks(structure.chunks)
+        except IndexError:
+            raise IndexError(f"Block index {block} out of range") from None
         params = params_from_slice(slice)
         params["block"] = ",".join(map(str, block))
         draft = RequestDraft(
@@ -95,7 +104,7 @@ class SparseReadRecipe:
             params=params,
             headers={"Accept": APACHE_ARROW_FILE_MIME_TYPE},
         )
-        return cls(draft, NDSlice(slice).shape_after_slice(structure.shape))
+        return cls(draft, NDSlice(slice).shape_after_slice(block_shape))
 
 
 def _coo_arrow_body(coords: Any, data: Any) -> bytes:
@@ -142,7 +151,7 @@ def draft_request_write_sparse_block(
 
 def data_source_from_coo(
     coords: Any, data: Any, shape: tuple[int, ...], dims: Sequence[str] | None
-) -> DataSource:
+) -> DataSource[COOStructure]:
     "The data source that describes a single-chunk sparse (COO) array upload."
     from ...structures.array import BuiltinDtype
 
@@ -150,7 +159,8 @@ def data_source_from_coo(
         shape=shape,
         # This describes a single-chunk COO array.
         chunks=tuple((dim,) for dim in shape),
-        dims=dims,
+        # The structure declares a tuple. The caller's sequence is stored as given.
+        dims=cast("tuple[str, ...] | None", dims),
         data_type=BuiltinDtype.from_numpy_dtype(data.dtype),
         coord_data_type=BuiltinDtype.from_numpy_dtype(coords.dtype),
     )

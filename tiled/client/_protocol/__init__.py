@@ -1,14 +1,19 @@
 """Pure, I/O-free protocol knowledge shared by the Tiled client shells.
 
 The modules in this package hold the client's protocol knowledge -- request
-builders, response parsers, and failure classifiers -- as pure functions and
-dataclasses with no I/O. The client classes ("shells") turn request drafts
-into actual HTTP requests, own retries/throttling/progress reporting, and
-interpret responses with the matching parser functions. Keeping this layer
+builders, response parsers, and the failure predicates of the create flow --
+as pure functions and dataclasses with no I/O. The client classes ("shells")
+turn request drafts into actual HTTP requests, own
+retries/throttling/progress reporting, and interpret responses with the
+matching parser functions. Keeping this layer
 pure makes it directly unit-testable and shareable between synchronous and
-asynchronous client implementations. Nothing in this package touches httpx
-types: drafts are plain data (strings, dicts, bytes), which keeps the
-protocol independent of the HTTP library.
+asynchronous client implementations. Nothing in this package imports the
+HTTP library: drafts are plain data (strings, dicts, bytes), and responses
+reach the parsers as bytes or parsed JSON. One thing does depend on the HTTP
+library: telling what a failed request may have done on the server. That
+classification (`FailureKind`, `classify_failure`) lives in
+`tiled.client.utils`, next to the retry predicates built on it, and the
+create flow's predicates here consult it.
 
 The division of labor, in one sentence: this package describes what goes
 on the wire, as pure functions of explicit inputs; the `Common*` classes
@@ -52,7 +57,7 @@ Three levels of description are used, by convention:
   send -- keyed by their place in the operation -- plus the pure values
   needed to interpret the responses (e.g. `dtype` and chunk tiling for
   decoding and assembly) or to carry the operation across attempts (the
-  create flow's adoption guard and failure classification). Classmethod
+  create flow's adoption guard and failure predicates). Classmethod
   constructors named `for_*` (after the endpoint or operation they
   describe) build one; the shells carry it out. A recipe whose decode
   parameters live wholly on itself exposes a `parse_response(content)`
@@ -64,8 +69,8 @@ Three levels of description are used, by convention:
   without a request); recipes are never nested.
 
 Module map: `request.py` (the draft, retry policy, link derivation, generic
-GET/DELETE builders), `search.py` (paginated collections, query encoding,
-children search), `node.py` (node fetch/metadata mutation, create,
+GET/DELETE builders), `search.py` (paginated collections, children search,
+deep search), `node.py` (node fetch/metadata mutation, create,
 assets), `dataset.py` (pure planning for assembling xarray datasets from
 a node's children), and one module per structure family (`array.py`,
 `table.py`, `sparse.py`, `awkward.py`, `ragged.py`).

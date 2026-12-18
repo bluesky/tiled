@@ -107,15 +107,43 @@ def test_get_or_post_threshold(monkeypatch):
     assert draft.headers["Content-Type"] == "application/json"
 
 
-def test_get_or_post_without_values(monkeypatch):
-    # `values=None` means no selection; a fallback POST carries no body and
-    # no `Content-Type` header.
+@pytest.mark.parametrize("values", [None, []])
+def test_get_or_post_without_values(monkeypatch, values):
+    # No values means no selection, in either form: the GET omits the
+    # parameter, and a fallback POST carries no body and no `Content-Type`.
     url = "http://example.com/table/partition/x"
+    draft = RequestDraft.get_or_post(url, repeated_param="column", values=values)
+    assert draft.method == "GET"
+    assert "column" not in draft.params
     monkeypatch.setattr(RequestDraft, "URL_CHARACTER_LIMIT", 0)
-    draft = RequestDraft.get_or_post(url, repeated_param="column", values=None)
+    draft = RequestDraft.get_or_post(url, repeated_param="column", values=values)
     assert draft.method == "POST"
     assert draft.content is None
     assert "Content-Type" not in draft.headers
+
+
+def test_get_or_post_counts_the_url_as_it_travels(monkeypatch):
+    # Values are percent-encoded on the wire, and other parameters share
+    # the URL. Both count against the limit.
+    url = "http://example.com/table/partition/x"
+    monkeypatch.setattr(RequestDraft, "URL_CHARACTER_LIMIT", len(url) + 20)
+    plain = RequestDraft.get_or_post(url, repeated_param="column", values=["abc"])
+    assert plain.method == "GET"
+    # Three characters that take nine bytes each once percent-encoded.
+    encoded = RequestDraft.get_or_post(
+        url, repeated_param="column", values=["\u6e29\u5ea6\u8a08"]
+    )
+    assert encoded.method == "POST"
+    with_params = RequestDraft.get_or_post(
+        url, repeated_param="column", values=["abc"], params={"partition": 12345}
+    )
+    assert with_params.method == "POST"
+    assert with_params.params == {"partition": 12345}
+
+
+def test_request_draft_repr_omits_the_body():
+    draft = RequestDraft("PUT", "http://example.com/x", content=b"x" * 10_000)
+    assert len(repr(draft)) < 500
 
 
 @pytest.mark.parametrize(
@@ -143,6 +171,64 @@ def test_link_derivation_replaces_first_occurrence_only():
         stream_close_link(link)
         == "http://localhost:8000/api/v1/stream/close/a/stream/close/"
     )
+
+
+@pytest.mark.parametrize(
+    "self_link, expected",
+    [
+        # A host name that starts with the word is not the route.
+        (
+            "http://metadata.example.org/api/v1/metadata/x",
+            "http://metadata.example.org/api/v1/revisions/x",
+        ),
+        # Nor is a segment of the path that the server is deployed under.
+        (
+            "http://example.org/metadata/api/v1/metadata/x",
+            "http://example.org/metadata/api/v1/revisions/x",
+        ),
+        # Nor is a longer segment that merely starts with the word.
+        (
+            "http://example.org/metadata-service/api/v1/metadata/x",
+            "http://example.org/metadata-service/api/v1/revisions/x",
+        ),
+        # The root node, with and without a trailing slash, and a query.
+        (
+            "http://example.org/api/v1/metadata/",
+            "http://example.org/api/v1/revisions/",
+        ),
+        ("http://example.org/api/v1/metadata", "http://example.org/api/v1/revisions"),
+        (
+            "http://example.org/api/v1/metadata/x?a=1",
+            "http://example.org/api/v1/revisions/x?a=1",
+        ),
+        # An API that is not mounted at `/api/v1`.
+        ("http://example.org/tiled/metadata/x", "http://example.org/tiled/revisions/x"),
+        (
+            "http://example.org/metadata-service/tiled/metadata/x",
+            "http://example.org/metadata-service/tiled/revisions/x",
+        ),
+    ],
+)
+def test_link_derivation_rewrites_only_the_route(self_link, expected):
+    assert revisions_link(self_link) == expected
+
+
+@pytest.mark.parametrize(
+    "helper",
+    [
+        distinct_link,
+        register_link,
+        revisions_link,
+        asset_manifest_link,
+        asset_bytes_link,
+        stream_close_link,
+    ],
+)
+def test_link_derivation_rejects_a_link_without_the_route(helper):
+    # Returning the link unchanged would address the node's own metadata;
+    # `close_stream` would then send its DELETE there.
+    with pytest.raises(ValueError):
+        helper("http://example.org/api/v1/array/full/x")
 
 
 # One matrix covering the failure taxonomy and all three predicates built on

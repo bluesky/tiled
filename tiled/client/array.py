@@ -28,6 +28,17 @@ if TYPE_CHECKING:
     from .stream import ArraySubscription
 
 
+def count_fetches(lazy_array):
+    """The number of HTTP requests that computing a lazy (dask) read makes.
+
+    The lazy read is chunked by sub-fetch, so there is one request per chunk.
+    A zero-size array is constructed locally, with no requests at all.
+    """
+    if lazy_array.size == 0:
+        return 0
+    return math.prod(len(c) for c in lazy_array.chunks)
+
+
 class CommonArrayClient:
     """Pure array accessors shared by the synchronous and asynchronous clients.
 
@@ -89,7 +100,7 @@ class CommonArrayClient:
             + ">"
         )
 
-    # -- Glue between instance state and the protocol layer ------------------
+    # Glue between instance state and the protocol layer.
     # Pure methods that bind this client's state (item, structure) to the
     # builders and parsers in `tiled.client._protocol`. The sync and async
     # shells share them; only the sends in between differ.
@@ -404,10 +415,7 @@ class DaskArrayClient(_DaskArrayClient):
     def compute(self):
         "Alias to client.read().compute()"
         dask_arr = self.read()
-        # One fetch per chunk: the lazy array is chunked by sub-fetch.
-        # A zero-size array is constructed locally, with no fetches at all.
-        n = 0 if dask_arr.size == 0 else math.prod(len(c) for c in dask_arr.chunks)
-        with self.context.tracking_progress(total=n):
+        with self.context.tracking_progress(total=count_fetches(dask_arr)):
             return dask_arr.compute()
 
 
@@ -419,10 +427,7 @@ class ArrayClient(DaskArrayClient):
         Access the entire array or a slice.
         """
         dask_arr = super().read(slice)
-        # One fetch per chunk: the lazy array is chunked by sub-fetch.
-        # A zero-size array is constructed locally, with no fetches at all.
-        n = 0 if dask_arr.size == 0 else math.prod(len(c) for c in dask_arr.chunks)
-        with self.context.tracking_progress(total=n):
+        with self.context.tracking_progress(total=count_fetches(dask_arr)):
             return dask_arr.compute()
 
     def read_block(self, block, slice=None):

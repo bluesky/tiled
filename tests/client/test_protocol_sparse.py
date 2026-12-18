@@ -29,6 +29,10 @@ def make_structure(shape=(3, 4), chunks=((3,), (4,))):
     return COOStructure(chunks=chunks, shape=shape)
 
 
+# Four blocks of 3 x 5 each.
+BLOCKS_STRUCTURE = make_structure(shape=(6, 10), chunks=((3, 3), (5, 5)))
+
+
 def make_coo(shape=(3, 4)):
     coords = numpy.array([[0, 1], [0, 1]])
     data = numpy.array([3.1, 2.8])
@@ -57,23 +61,39 @@ def test_for_full(array_slice, expected_params, expected_shape):
 
 
 def test_for_block():
-    recipe = SparseReadRecipe.for_block(BLOCK_LINK, make_structure(), (0, 1))
+    recipe = SparseReadRecipe.for_block(BLOCK_LINK, BLOCKS_STRUCTURE, (0, 1))
     assert recipe.draft.method == "GET"
     assert recipe.draft.url == BLOCK_LINK
     # The baked `block` template in the link's query is overridden by the
     # actual block index, sent as a comma-joined query parameter.
     assert recipe.draft.params == {"block": "0,1"}
     assert recipe.draft.headers == {"Accept": APACHE_ARROW_FILE_MIME_TYPE}
-    assert recipe.shape == (3, 4)
+    # The coordinates in the response are relative to the block, so the
+    # result has the block's shape, not the array's.
+    assert recipe.shape == (3, 5)
+
+
+@pytest.mark.parametrize(
+    "block", [(numpy.int64(0), numpy.int64(1)), numpy.array([0, 1])]
+)
+def test_for_block_accepts_any_integers(block):
+    recipe = SparseReadRecipe.for_block(BLOCK_LINK, BLOCKS_STRUCTURE, block)
+    assert recipe.draft.params == {"block": "0,1"}
+    assert recipe.shape == (3, 5)
+
+
+@pytest.mark.parametrize("block", [(2, 0), (0, 0, 0)], ids=["past-the-end", "too-long"])
+def test_for_block_rejects_a_block_that_the_array_does_not_have(block):
+    with pytest.raises(IndexError, match="out of range"):
+        SparseReadRecipe.for_block(BLOCK_LINK, BLOCKS_STRUCTURE, block)
 
 
 def test_for_block_with_slice():
     recipe = SparseReadRecipe.for_block(
-        BLOCK_LINK, make_structure(), (0, 1), numpy.s_[0:2]
+        BLOCK_LINK, BLOCKS_STRUCTURE, (0, 1), numpy.s_[0:2]
     )
     assert recipe.draft.params == {"block": "0,1", "slice": ":2"}
-    # The shape is derived from the overall array shape, as in `for_full`.
-    assert recipe.shape == (2, 4)
+    assert recipe.shape == (2, 5)
 
 
 def test_draft_request_write_sparse_full():

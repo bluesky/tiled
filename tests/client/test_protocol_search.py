@@ -12,7 +12,7 @@ from tiled.client._protocol.search import (
     DeepSearchBuilder,
     PaginatedCollectionBuilder,
 )
-from tiled.queries import FullText, Key, queries_to_params
+from tiled.queries import FullText, Key, KeyLookup, queries_to_params
 
 LINK = "http://localhost:8000/api/v1/revisions/a/b"
 SELF_LINK = "http://localhost:8000/api/v1/metadata/a/b"
@@ -77,8 +77,7 @@ def test_from_queries():
     builder = ChildrenSearchBuilder.from_queries(SEARCH_LINK, QUERIES, SORTING)
     assert builder.link == SEARCH_LINK
     assert builder.fixed_params == QUERIES_AS_PARAMS
-    assert builder.sorting_params == SORTING_AS_PARAMS
-    assert builder.reversed_sorting_params == {"sort": ["-color"]}
+    assert builder.sorting == (("color", 1),)
     empty = ChildrenSearchBuilder.from_queries(SEARCH_LINK, [], [])
     assert empty.fixed_params == {}
 
@@ -94,6 +93,10 @@ def test_from_queries():
         # An explicit "+" prefix means ascending in the HTTP API, the same
         # as no prefix; it is normalized away in either direction.
         ([("+color", 1)], {"sort": ["color"]}, {"sort": ["-color"]}),
+        # A "-" prefix flips the key's direction, so reversing it never
+        # yields a doubled prefix.
+        ([("-color", 1)], {"sort": ["-color"]}, {"sort": ["color"]}),
+        ([("-color", -1)], {"sort": ["color"]}, {"sort": ["-color"]}),
         # The server-default sorting encodes to nothing (no `sort`
         # parameter); its reverse is expressed as "-".
         ([("", 1)], {}, {"sort": ["-"]}),
@@ -103,7 +106,9 @@ def test_from_queries():
 def test_from_queries_sorting_params(sorting, expected, expected_reversed):
     builder = ChildrenSearchBuilder.from_queries(SEARCH_LINK, [], sorting)
     assert builder.sorting_params == expected
-    assert builder.reversed_sorting_params == expected_reversed
+    # A page read backwards carries the reversed sorting.
+    backward = builder.draft_request_read_page(SEARCH_LINK, direction=-1)
+    assert backward.params == expected_reversed
 
 
 @pytest.mark.parametrize(
@@ -146,43 +151,46 @@ def test_children_draft_request_count():
     assert draft.headers == {"Accept": MSGPACK_MIMETYPE}
 
 
-def test_draft_request_read_page_keys_only():
-    # A keys-only page requests no attribute fields: only the entry ids.
-    builder = ChildrenSearchBuilder.from_queries(SEARCH_LINK, QUERIES, SORTING)
-    draft = builder.draft_request_read_page(
-        builder.first_page_link(10, 5), keys_only=True
-    )
+@pytest.mark.parametrize(
+    "queries, sorting, kwargs, expected_params",
+    [
+        # A keys-only page requests no attribute fields: only the entry ids.
+        (
+            QUERIES,
+            SORTING,
+            {"keys_only": True},
+            {"fields": "", **QUERIES_AS_PARAMS, **SORTING_AS_PARAMS},
+        ),
+        # An items page requests full attributes, optionally with data sources.
+        ([], [], {"include_data_sources": True}, {"include_data_sources": True}),
+        # A negative direction iterates backwards: the reversed sorting is sent.
+        (
+            QUERIES,
+            SORTING,
+            {"keys_only": True, "direction": -1},
+            {"fields": "", **QUERIES_AS_PARAMS, "sort": ["-color"]},
+        ),
+        # Extra parameters ride along with the fixed ones.
+        (
+            QUERIES,
+            SORTING,
+            {"extra_params": {"select_metadata": "color"}},
+            {"select_metadata": "color", **QUERIES_AS_PARAMS, **SORTING_AS_PARAMS},
+        ),
+    ],
+    ids=["keys-only", "items", "backward", "extra-params"],
+)
+def test_children_draft_request_read_page(queries, sorting, kwargs, expected_params):
+    builder = ChildrenSearchBuilder.from_queries(SEARCH_LINK, queries, sorting)
+    draft = builder.draft_request_read_page(builder.first_page_link(10, 5), **kwargs)
     assert draft.method == "GET"
     # The pagination query baked into the page link is preserved.
     assert draft.params == {
         "page[offset]": ["10"],
         "page[limit]": ["5"],
-        "fields": "",
-        **QUERIES_AS_PARAMS,
-        **SORTING_AS_PARAMS,
+        **expected_params,
     }
     assert draft.headers == {"Accept": MSGPACK_MIMETYPE}
-
-
-def test_draft_request_read_page_items():
-    # An items page requests full attributes, optionally with data sources.
-    builder = ChildrenSearchBuilder.from_queries(SEARCH_LINK, [], [])
-    draft = builder.draft_request_read_page(
-        builder.first_page_link(0),
-        keys_only=False,
-        include_data_sources=True,
-    )
-    assert draft.params == {"page[offset]": ["0"], "include_data_sources": True}
-
-
-def test_draft_request_read_page_direction():
-    # A negative direction iterates backwards: the reversed sorting is sent.
-    builder = ChildrenSearchBuilder.from_queries(SEARCH_LINK, QUERIES, SORTING)
-    page_link = builder.first_page_link(0)
-    forward = builder.draft_request_read_page(page_link, keys_only=True, direction=1)
-    backward = builder.draft_request_read_page(page_link, keys_only=True, direction=-1)
-    assert forward.params["sort"] == ["color"]
-    assert backward.params["sort"] == ["-color"]
 
 
 def test_draft_request_lookup_key():
@@ -200,6 +208,17 @@ def test_draft_request_lookup_key():
         "include_data_sources": True,
     }
     assert draft.headers == {"Accept": MSGPACK_MIMETYPE}
+
+
+def test_draft_request_lookup_key_within_a_key_lookup_search():
+    # The container may itself be filtered by a KeyLookup. Both keys are
+    # sent, and the server requires each to match, so looking up another
+    # key finds nothing.
+    builder = ChildrenSearchBuilder.from_queries(SEARCH_LINK, [KeyLookup("k0")], [])
+    draft = builder.draft_request_lookup_key("k1")
+    assert draft.params == {"filter[lookup][condition][key]": ["k0", "k1"]}
+    # The builder's own parameters are left as they are.
+    assert builder.fixed_params == {"filter[lookup][condition][key]": ["k0"]}
 
 
 def test_draft_request_read_distinct():
@@ -237,11 +256,18 @@ def test_deep_search_builder_from_queries():
 
 
 @pytest.mark.parametrize("param", ["page[offset]", "page[cursor]", "page[limit]"])
-def test_explicit_pagination_params_are_rejected(param):
+@pytest.mark.parametrize(
+    "make_builder",
+    [
+        lambda: PaginatedCollectionBuilder(SEARCH_LINK),
+        lambda: ChildrenSearchBuilder.from_queries(SEARCH_LINK, QUERIES, SORTING),
+    ],
+    ids=["collection", "children"],
+)
+def test_explicit_pagination_params_are_rejected(make_builder, param):
     # Pagination belongs to the page link; an explicitly passed pagination
     # parameter would override the link's and desynchronize the position.
-    builder = PaginatedCollectionBuilder(SEARCH_LINK)
     with pytest.raises(ValueError):
-        builder.draft_request_read_page(SEARCH_LINK, extra_params={param: 0})
+        make_builder().draft_request_read_page(SEARCH_LINK, extra_params={param: 0})
     with pytest.raises(ValueError):
         PaginatedCollectionBuilder(SEARCH_LINK, fixed_params={param: 0})

@@ -6,6 +6,7 @@ plain functions and dataclasses, with no server and no I/O.
 """
 
 import uuid
+from copy import deepcopy
 from dataclasses import asdict
 
 import httpx2 as httpx
@@ -80,6 +81,12 @@ def test_draft_request_read_asset_manifest():
             [{"op": "remove", "path": "/0"}],
             [{"op": "remove", "path": "/0"}],
         ),
+        # A `Spec` is normalized like a string.
+        (
+            patch_mimetypes.JSON_PATCH,
+            [{"op": "add", "path": "/0", "value": Spec("spec1", version="2")}],
+            [{"op": "add", "path": "/0", "value": {"name": "spec1", "version": "2"}}],
+        ),
         (
             patch_mimetypes.MERGE_PATCH,
             ["spec1"],
@@ -88,8 +95,11 @@ def test_draft_request_read_asset_manifest():
     ],
 )
 def test_normalize_specs_patch(content_type, specs_patch, expected):
+    original = deepcopy(specs_patch)
     normalized = normalize_specs_patch(specs_patch, content_type)
     assert normalized == expected
+    # The caller's patch is left as it is.
+    assert specs_patch == original
     # Idempotent: callers may normalize independently without coordinating.
     assert normalize_specs_patch(normalized, content_type) == expected
 
@@ -167,7 +177,17 @@ def test_merge_mutated_attributes(content, expected):
 
 
 def test_merge_mutated_attributes_untouched_fields_are_absent():
-    assert merge_mutated_attributes({"metadata": {"validated": True}}) == {}
+    assert merge_mutated_attributes({}) == {}
+
+
+def test_merge_mutated_attributes_takes_unsubmitted_fields_from_the_response():
+    # A validator can rewrite the metadata when only the specs are submitted.
+    content = {"metadata": {"validated": True}, "access_tags": ["granted"]}
+    assert merge_mutated_attributes(content, specs=LOCAL_OUTCOMES["specs"]) == {
+        "metadata": {"validated": True},
+        "specs": LOCAL_OUTCOMES["specs"],
+        "access_tags": ["granted"],
+    }
 
 
 def test_draft_request_replace_metadata():
@@ -540,9 +560,12 @@ def test_draft_request_lookup_node(include_data_sources, expected_params):
     assert draft.headers == {"Accept": MSGPACK_MIMETYPE}
 
 
-def test_draft_request_delete_node():
+@pytest.mark.parametrize("self_link", [SELF_LINK, SELF_LINK + "/"])
+def test_draft_request_delete_node(self_link):
+    # A trailing slash on the container's link (as on the root node's) does
+    # not double up in the child's URL.
     draft = draft_request_delete_node(
-        SELF_LINK, "c", recursive=True, external_only=False
+        self_link, "c", recursive=True, external_only=False
     )
     assert draft.method == "DELETE"
     assert draft.url == f"{SELF_LINK}/c"

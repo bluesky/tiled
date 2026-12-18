@@ -89,13 +89,9 @@ class CommonContainer(CommonBaseClient):
         self._children_search_builder = ChildrenSearchBuilder.from_queries(
             item["links"]["search"], self._queries, self._sorting
         )
-        # Expose the encoded parameters as plain attributes; subclasses
-        # (e.g. `composite.py`) read them directly.
+        # Expose the encoded queries as a plain attribute; `composite.py`
+        # reads it directly.
         self._queries_as_params = self._children_search_builder.fixed_params
-        self._sorting_params = self._children_search_builder.sorting_params
-        self._reversed_sorting_params = (
-            self._children_search_builder.reversed_sorting_params
-        )
 
         super().__init__(
             context=context,
@@ -1373,7 +1369,6 @@ class CommonDeepSearchResults(LengthCacheMixin):
         self.context = context
         self.structure_clients = structure_clients
         self._queries = list(queries)
-        self._max_depth = max_depth
         self._include_data_sources = include_data_sources
         self._root_path_parts = tuple(root_path_parts)
         self._pages_builder = DeepSearchBuilder.from_queries(

@@ -57,6 +57,20 @@ def test_sparse_single_chunk(client):
     assert sc.dims == dims
 
 
+@pytest.mark.parametrize("block", [(0, 0), (0, 1), (1, 0), (1, 1)])
+def test_sparse_read_block_multi_chunk(client, block):
+    sc = client["multi_chunk"]
+    i, j = block
+    expected = a[i * N : (1 + i) * N, j * M : (1 + j) * M]
+    # A block is read in its own frame of reference, with its own shape.
+    actual = sc.read_block(block)
+    assert actual.shape == (N, M)
+    assert numpy.array_equal(actual.todense(), expected)
+    sliced = sc.read_block(block, numpy.s_[0:2])
+    assert sliced.shape == (2, M)
+    assert numpy.array_equal(sliced.todense(), expected[0:2])
+
+
 def test_sparse_multi_chunk(client):
     sc = client["multi_chunk"]
     actual_via_slice = sc[:]

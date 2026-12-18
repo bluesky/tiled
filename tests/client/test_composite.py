@@ -1,5 +1,3 @@
-import math
-
 import awkward
 import numpy
 import pandas
@@ -750,16 +748,31 @@ def test_composite_validator(tree):
 
 
 def _fetch_count(array_client):
-    """The number of HTTP requests an eager read will make.
+    """The number of HTTP requests that an eager read of the array makes.
 
-    The lazy (dask) read is chunked by sub-fetch, so its chunk count is the
-    number of requests, and building it fetches nothing. A zero-size array
-    is constructed locally, with no fetches.
+    The requests are counted on the wire. This makes the count independent
+    of how the client computes its progress totals.
     """
-    from tiled.client.array import DaskArrayClient
+    requests = []
+    hooks = array_client.context.http_client.event_hooks["request"]
+    hooks.append(requests.append)
+    try:
+        array_client.read()
+    finally:
+        hooks.remove(requests.append)
+    return len(requests)
 
-    lazy = DaskArrayClient.read(array_client)
-    return 0 if lazy.size == 0 else math.prod(len(c) for c in lazy.chunks)
+
+def test_count_fetches():
+    "The total of a progress bar is the number of chunks of the lazy read."
+    import dask.array
+
+    from tiled.client.array import count_fetches
+
+    assert count_fetches(dask.array.zeros((4, 6), chunks=(2, 3))) == 4
+    assert count_fetches(dask.array.zeros(5, chunks=5)) == 1
+    # A zero-size array is constructed locally, with no requests.
+    assert count_fetches(dask.array.zeros((0, 3), chunks=(1, 3))) == 0
 
 
 def test_array_fetch_count(tmp_path):

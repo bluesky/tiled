@@ -7,7 +7,6 @@ import uuid
 from collections import defaultdict
 from collections.abc import Hashable
 from contextlib import contextmanager
-from copy import copy
 from dataclasses import asdict
 from pathlib import Path
 from threading import Lock
@@ -369,8 +368,8 @@ def patch_conflict_exception(status_code, body):
 
     A 409 (Conflict) maps to `Conflicts`; a 400 (Bad Request) maps to
     `ValueError`. The server's `detail` message is surfaced as-is: the server
-    phrases it in interface-neutral terms (NB servers older than 0.2.21
-    phrased it in terms of URL query parameters).
+    phrases it in interface-neutral terms (NB servers up to 0.2.24 phrase it
+    in terms of URL query parameters).
     """
     exception_type = Conflicts if status_code == httpx.codes.CONFLICT else ValueError
     return exception_type(body.get("detail", "Array parameters conflict."))
@@ -740,17 +739,20 @@ def normalize_specs_patch(specs_patch: list | None, content_type: str) -> list |
 
     The two patch representations carry specs differently: a merge patch
     lists the specs themselves (normalized by `normalize_specs`), while a
-    JSON patch wraps each spec in an operation's `value`.
+    JSON patch wraps each spec in an operation's `value`. A spec may be given
+    as a string or as a `Spec`. The caller's patch is left as it is.
     """
     if specs_patch is None:
         return None
     if content_type == patch_mimetypes.MERGE_PATCH:
         return normalize_specs(specs_patch)
     normalized: list = []
-    for spec_patch in copy(specs_patch):
+    for spec_patch in specs_patch:
         value = spec_patch.get("value", None)
         if isinstance(value, str):
-            spec_patch["value"] = asdict(Spec(value))
+            value = Spec(value)
+        if isinstance(value, Spec):
+            spec_patch = {**spec_patch, "value": asdict(value)}
         normalized.append(spec_patch)
     return normalized
 

@@ -45,7 +45,7 @@ class CommonDataFrameClient:
     # __len__ is intentionally not implemented. For DataFrames it means
     # "number of rows", which is expensive to compute.
 
-    # -- Glue between instance state and the protocol layer ------------------
+    # Glue between instance state and the protocol layer.
     # Pure methods that bind this client's state (item, structure) to the
     # builders and parsers in `tiled.client._protocol`. The sync and async
     # shells share them; only the sends in between differ.
@@ -84,8 +84,12 @@ class CommonDataFrameClient:
                 stacklevel=3,
             )
             partition, dataframe = dataframe, partition
-        if partition > self.structure().npartitions:
-            raise ValueError(f"Table has {self.structure().npartitions} partitions")
+        npartitions = self.structure().npartitions
+        if not (0 <= partition < npartitions):
+            raise ValueError(
+                f"Partition {partition} is out of range: "
+                f"the table has {npartitions} partitions."
+            )
         # The draft's retry policy is conservative because appending is not
         # idempotent; see `draft_request_append_table_partition`.
         return draft_request_append_table_partition(

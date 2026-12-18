@@ -40,7 +40,7 @@ class CommonAwkwardClient:
 
         return f"<{type(self).__name__}>"
 
-    # -- Glue between instance state and the protocol layer ------------------
+    # Glue between instance state and the protocol layer.
 
     def _draft_request_write(self, container):
         "Draft the request that overwrites the array in full."

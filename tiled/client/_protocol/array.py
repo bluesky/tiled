@@ -113,14 +113,13 @@ class ArrayReadRecipe:
         """
         dtype = structure.data_type.to_numpy_dtype()
         storage_chunks = structure.chunks
-        # Determine the expected shape of the resulting array after slicing
-        expected_shape: tuple[int, ...] = ()
         # Expand the block to convert for URL
         block = block.expand_for_shape(tuple(len(dim) for dim in storage_chunks))
-        if shape := block.shape_from_chunks(storage_chunks):
-            expected_shape = (
-                block_slice.shape_after_slice(shape) if block_slice else shape
-            )
+        # Determine the expected shape of the resulting array after slicing.
+        # A slice that does not fit the block (e.g. any index into the block
+        # of a zero-dimensional array) raises `IndexError` here.
+        shape = block.shape_from_chunks(storage_chunks)
+        expected_shape = block_slice.shape_after_slice(shape) if block_slice else shape
         single_tile = tuple((size,) for size in expected_shape)
         if 0 in expected_shape:
             return cls({}, dtype, single_tile)
@@ -212,10 +211,10 @@ class ArrayReadRecipe:
     ) -> NDArray[Any]:
         """Convert a raw `octet-stream` response body into a numpy array.
 
-        A staticmethod, unlike the sibling recipes' `parse_response`: the decode
-        parameters are passed as arguments so that dask tasks can carry
-        primitives and reference this function by qualified name, without
-        embedding the recipe.
+        This is a staticmethod that takes the decode parameters as arguments.
+        A dask task can then carry primitives and reference this function by
+        its qualified name, without embedding the recipe. (The sparse, awkward
+        and ragged recipes read their decode parameters from the instance.)
         """
         return numpy.frombuffer(content, dtype=dtype).reshape(shape)
 

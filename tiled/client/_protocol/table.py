@@ -15,6 +15,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from ...mimetypes import TILED_SQL_TABLE_MIMETYPE
 from ...serialization.table import deserialize_arrow, serialize_arrow
 from ...structures.core import StructureFamily
 from ...structures.data_source import DataSource
@@ -179,6 +180,6 @@ def data_source_for_appendable_table(
     return DataSource(
         structure=TableStructure.from_schema(schema, npartitions),
         structure_family=StructureFamily.table,
-        mimetype="application/x-tiled-sql-table",
+        mimetype=TILED_SQL_TABLE_MIMETYPE,
         parameters=parameters,
     )

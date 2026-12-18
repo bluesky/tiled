@@ -88,8 +88,10 @@ def test_xarray_variable_role_requires_spec():
             None,
             {"a": ("dim0",), "b": ("x",)},
         ),
+        # A scalar has no dimensions to name.
+        ({"a": (3,), "s": ()}, {}, None, {"a": ("dim0",), "s": ()}),
     ],
-    ids=["consistent", "named-dim0", "inconsistent", "explicit-dims"],
+    ids=["consistent", "named-dim0", "inconsistent", "explicit-dims", "scalar"],
 )
 def test_assign_dataset_dims(shapes, explicit_dims, dim0, expected):
     assert assign_dataset_dims(shapes, explicit_dims, dim0) == expected

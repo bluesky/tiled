@@ -30,27 +30,33 @@ import uuid
 from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass
+from functools import cached_property
 from typing import Any
 from urllib.parse import quote
 
-import httpx2 as httpx
 import jsonpatch
 import meteorjson as orjson
 from packaging.version import Version
 
+from ...mimetypes import JSON_MIMETYPE, MSGPACK_MIMETYPE
 from ...structures.core import StructureFamily, structure_from_json
 from ...structures.data_source import DataSource
 from ...type_aliases import JSON
 from ...utils import patch_mimetypes, safe_json_dump
 from ..metadata_update import apply_update_patch
 from ..utils import (
-    MSGPACK_MIME_TYPE,
     FailureKind,
     Specs,
     classify_failure,
     normalize_specs,
 )
-from .request import RequestDraft, RetryPolicy, draft_request_get_item, register_link
+from .request import (
+    RequestDraft,
+    RetryPolicy,
+    draft_request_delete,
+    draft_request_get_item,
+    register_link,
+)
 
 
 def draft_request_refresh_node(
@@ -102,7 +108,7 @@ def draft_request_patch_metadata(
         "PATCH",
         self_link,
         params={"drop_revision": True} if drop_revision else {},
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": JSON_MIMETYPE},
         content=safe_json_dump(body),
         # A JSON Patch may hold operations that are not idempotent, such as
         # appending to a list, so it is retried only when the server cannot
@@ -176,16 +182,22 @@ def merge_mutated_attributes(
     replacement values, or the result of applying a patch locally -- with
     None meaning the field was not submitted. Metadata and access tags come
     from the response when present (a server-side validator modified them)
-    and from the local outcome otherwise. Specs are always the local
-    outcome: the normalized submission is canonical.
+    and from the local outcome otherwise. The response may carry a field
+    that was not submitted: a validator can rewrite the metadata when only
+    the specs change. Specs are always the local outcome: the normalized
+    submission is canonical.
     """
     updated: dict[str, Any] = {}
-    if metadata is not None:
-        updated["metadata"] = content.get("metadata", metadata)
+    if "metadata" in content:
+        updated["metadata"] = content["metadata"]
+    elif metadata is not None:
+        updated["metadata"] = metadata
     if specs is not None:
         updated["specs"] = specs
-    if access_tags is not None:
-        updated["access_tags"] = content.get("access_tags", access_tags)
+    if "access_tags" in content:
+        updated["access_tags"] = content["access_tags"]
+    elif access_tags is not None:
+        updated["access_tags"] = access_tags
     return updated
 
 
@@ -210,7 +222,7 @@ def draft_request_replace_metadata(
         "PUT",
         self_link,
         params={"drop_revision": True} if drop_revision else {},
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": JSON_MIMETYPE},
         content=safe_json_dump(body),
     )
 
@@ -243,10 +255,6 @@ class CreateNodeRecipe:
         The new node's structure family, as the enum.
     specs : list
         The normalized (`normalize_specs`) specs.
-    metadata : dict
-        The submitted metadata after the JSON round-trip normalization that
-        the request body applies (numpy scalars, datetimes, etc. become
-        plain JSON types).
     data_sources : list
         The `DataSource`s submitted with the create.
     """
@@ -256,8 +264,17 @@ class CreateNodeRecipe:
     key: str
     structure_family: StructureFamily
     specs: list[JSON]
-    metadata: JSON
     data_sources: list[DataSource]
+
+    @cached_property
+    def metadata(self) -> JSON:
+        """The submitted metadata, as plain JSON types.
+
+        The request body normalizes numpy scalars, datetimes and the like.
+        This reads the normalized form back from the body, on first use. It
+        saves serializing the metadata a second time.
+        """
+        return orjson.loads(self.draft.content)["metadata"]
 
     @classmethod
     def for_new_node(
@@ -315,13 +332,14 @@ class CreateNodeRecipe:
 
         # The create flow orchestrates its own retries (it must track, across
         # attempts, whether a failed attempt may have reached the server --
-        # see `decide_failure_action`), so the draft itself is single-attempt.
+        # see `request_may_have_reached_server`), so the draft itself is
+        # single-attempt.
         draft = RequestDraft(
             "POST",
             endpoint,
             headers={
-                "Accept": MSGPACK_MIME_TYPE,
-                "Content-Type": "application/json",
+                "Accept": MSGPACK_MIMETYPE,
+                "Content-Type": JSON_MIMETYPE,
             },
             content=safe_json_dump(body),
             retry_policy=RetryPolicy.NONE,
@@ -332,7 +350,6 @@ class CreateNodeRecipe:
             key=key,
             structure_family=structure_family,
             specs=normalized_specs,
-            metadata=orjson.loads(safe_json_dump(metadata)),
             data_sources=list(data_sources),
         )
 
@@ -360,9 +377,9 @@ class CreateNodeRecipe:
         item["attributes"]["structure"] = structure
 
         # If server returned modified metadata update the local copy.
-        # Otherwise, use the normalized copy stored on this recipe, in which
-        # any special types (e.g. datetimes, numpy arrays) have already been
-        # normalized to natively JSON serializable types.
+        # Otherwise, use the normalized copy that this recipe provides, in
+        # which any special types (e.g. datetimes, numpy arrays) have already
+        # been normalized to natively JSON serializable types.
         if "metadata" in content:
             item["attributes"]["metadata"] = content.pop("metadata")
         else:
@@ -387,7 +404,7 @@ class CreateNodeRecipe:
 
         Returns None if the node's attributes match this recipe (same
         structure family, same specs, and the same metadata after the JSON
-        round-trip normalization that the recipe stores), or a human-readable
+        round-trip normalization that the request body applies), or a human-readable
         description of the first mismatch otherwise.
         """
         existing_family = StructureFamily(existing_attrs["structure_family"])
@@ -437,8 +454,9 @@ class CreateNodeRecipe:
         """
         return (
             may_have_reached_server
-            and isinstance(exc, httpx.HTTPStatusError)
-            and exc.response.status_code == httpx.codes.CONFLICT
+            # Only an HTTP error response classifies as `REJECTED`.
+            and classify_failure(exc) is FailureKind.REJECTED
+            and exc.response.status_code == 409  # Conflict
         )
 
 
@@ -475,8 +493,7 @@ def draft_request_delete_node(
 
     The key is percent-encoded as one path segment.
     """
-    return RequestDraft(
-        "DELETE",
-        f"{self_link}/{quote(key, safe='')}",
+    return draft_request_delete(
+        f"{self_link.rstrip('/')}/{quote(key, safe='')}",
         params={"recursive": recursive, "external_only": external_only},
     )

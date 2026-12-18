@@ -36,9 +36,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from ...mimetypes import MSGPACK_MIMETYPE
 from ...queries import KeyLookup, queries_to_params
-from ...type_aliases import JSON
-from ..utils import MSGPACK_MIME_TYPE
 from .request import RequestDraft, distinct_link
 
 
@@ -48,7 +47,7 @@ def _reject_pagination_params(params: dict[str, Any]) -> dict[str, Any]:
     Pagination parameters (`page[offset]`, `page[cursor]`, `page[limit]`)
     belong to the page link itself: the client constructs only the first
     page's link and follows the server's `next` links verbatim. Passing one
-    explicitly would override the link (explicit parameters takeprecedence
+    explicitly would override the link (explicit parameters take precedence
     in the draft's query folding) and desynchronize the pagination position.
     """
     for key in params:
@@ -71,7 +70,7 @@ class PaginatedCollectionBuilder:
         The collection endpoint, typically a server-provided link.
     fixed_params : dict
         Query parameters applied to every request against the collection
-        (e.g. encoded query filters, or flags such as `select_metadata`).
+        (e.g. encoded query filters, or options such as `select_metadata`).
     """
 
     link: str
@@ -109,7 +108,7 @@ class PaginatedCollectionBuilder:
                 **self.fixed_params,
                 **_reject_pagination_params(extra_params or {}),
             },
-            headers={"Accept": MSGPACK_MIME_TYPE},
+            headers={"Accept": MSGPACK_MIMETYPE},
         )
 
     def draft_request_count(self) -> RequestDraft:
@@ -118,18 +117,19 @@ class PaginatedCollectionBuilder:
             "GET",
             self.link,
             params={**self.fixed_params, "fields": "count"},
-            headers={"Accept": MSGPACK_MIME_TYPE},
+            headers={"Accept": MSGPACK_MIMETYPE},
         )
 
     @staticmethod
-    def parse_response_count(content: JSON) -> int:
+    def parse_response_count(content: dict[str, Any]) -> int:
         """Extract the entry count from a collection response.
 
         NB: in page responses the count may be approximate (the server
         computes an exact count only when `fields=count` is requested, as
         `draft_request_count` does).
         """
-        return content["meta"]["count"]
+        count: int = content["meta"]["count"]
+        return count
 
 
 @dataclass(frozen=True)
@@ -151,7 +151,7 @@ class DeepSearchBuilder(PaginatedCollectionBuilder):
         include_data_sources: bool = False,
     ) -> DeepSearchBuilder:
         "Encode the queries (and options) once, for all drafts built from them."
-        fixed_params = queries_to_params(*queries)
+        fixed_params: dict[str, Any] = queries_to_params(*queries)
         if max_depth is not None:
             fixed_params["max_depth"] = max_depth
         if include_data_sources:
@@ -200,13 +200,17 @@ class ChildrenSearchBuilder(PaginatedCollectionBuilder):
         HTTP API each becomes "key" (ascending) or "-key" (descending). A
         negative `direction` reverses every key's direction, for iterating
         the entries backwards. The server-default sorting encodes to nothing.
-        An explicit "+" key prefix means ascending in the HTTP API, the same
-        as no prefix; it is normalized away.
+        A key may carry the HTTP API's own prefix: "+" means ascending, the
+        same as no prefix, and "-" flips the key's direction. Either is
+        folded into the encoded direction, so a key never has two prefixes.
         """
-        encoded = [
-            f"{'-' if key_direction * direction < 0 else ''}{key.removeprefix('+')}"
-            for key, key_direction in self.sorting
-        ]
+        encoded = []
+        for key, key_direction in self.sorting:
+            sign = key_direction * direction
+            if key.startswith("-"):
+                sign = -sign
+            key = key.removeprefix("-").removeprefix("+")
+            encoded.append(f"{'-' if sign < 0 else ''}{key}")
         return {"sort": encoded} if "".join(encoded) else {}
 
     @property
@@ -214,14 +218,9 @@ class ChildrenSearchBuilder(PaginatedCollectionBuilder):
         "The sorting encoded as the `sort` query parameter."
         return self._directed_sorting_params(1)
 
-    @property
-    def reversed_sorting_params(self) -> dict[str, list[str]]:
-        "The reverse of the sorting, for iterating a node's entries backwards."
-        return self._directed_sorting_params(-1)
-
     @staticmethod
     def may_serve_from_inlined_contents(
-        contents: JSON | None,
+        contents: dict[str, Any] | None,
         queries: Sequence[Any],
         sorting: Sequence[tuple[str, int]],
     ) -> bool:
@@ -244,14 +243,15 @@ class ChildrenSearchBuilder(PaginatedCollectionBuilder):
             "GET",
             self.link,
             params={**self.fixed_params, "fields": "count", **self.sorting_params},
-            headers={"Accept": MSGPACK_MIME_TYPE},
+            headers={"Accept": MSGPACK_MIMETYPE},
         )
 
     def draft_request_read_page(
         self,
         page_link: str,
+        extra_params: dict[str, Any] | None = None,
         *,
-        keys_only: bool,
+        keys_only: bool = False,
         include_data_sources: bool = False,
         direction: int = 1,
     ) -> RequestDraft:
@@ -263,13 +263,17 @@ class ChildrenSearchBuilder(PaginatedCollectionBuilder):
         fields are requested: only the entry ids are needed. A negative
         `direction` iterates the entries backwards (reversed sorting).
         """
-        params = {**self.fixed_params, **self._directed_sorting_params(direction)}
+        params = {
+            **self.fixed_params,
+            **self._directed_sorting_params(direction),
+            **_reject_pagination_params(extra_params or {}),
+        }
         if keys_only:
             params["fields"] = ""
         if include_data_sources:
             params["include_data_sources"] = True
         return RequestDraft(
-            "GET", page_link, params=params, headers={"Accept": MSGPACK_MIME_TYPE}
+            "GET", page_link, params=params, headers={"Accept": MSGPACK_MIMETYPE}
         )
 
     def draft_request_lookup_key(
@@ -280,16 +284,17 @@ class ChildrenSearchBuilder(PaginatedCollectionBuilder):
         Used when queries apply to the container: the lookup must only return
         a result if the key is contained in the search results, so it is
         expressed as a `KeyLookup` query alongside the container's own queries.
+        The container may itself be filtered by a `KeyLookup`. The two then
+        share one parameter name, and both values are sent: the server
+        requires every one of them to match.
         """
-        params = {
-            **queries_to_params(KeyLookup(key)),
-            **self.fixed_params,
-            **self.sorting_params,
-        }
+        params = {**self.fixed_params, **self.sorting_params}
+        for name, values in queries_to_params(KeyLookup(key)).items():
+            params[name] = [*self.fixed_params.get(name, []), *values]
         if include_data_sources:
             params["include_data_sources"] = True
         return RequestDraft(
-            "GET", self.link, params=params, headers={"Accept": MSGPACK_MIME_TYPE}
+            "GET", self.link, params=params, headers={"Accept": MSGPACK_MIMETYPE}
         )
 
     def draft_request_read_distinct(
@@ -311,5 +316,5 @@ class ChildrenSearchBuilder(PaginatedCollectionBuilder):
                 "specs": specs,
                 "counts": counts,
             },
-            headers={"Accept": MSGPACK_MIME_TYPE},
+            headers={"Accept": MSGPACK_MIMETYPE},
         )

@@ -78,7 +78,7 @@ class CommonRaggedClient:
             + ">"
         )
 
-    # -- Glue between instance state and the protocol layer ------------------
+    # Glue between instance state and the protocol layer.
     # Pure methods that bind this client's state (item, structure) to the
     # builders and parsers in `tiled.client._protocol`. The sync and async
     # shells share them; only the sends in between differ.

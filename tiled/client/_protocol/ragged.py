@@ -18,7 +18,7 @@ from typing import Any
 import meteorjson as orjson
 import ragged
 
-from ...mimetypes import JSON_MIMETYPE, ZIP_MIMETYPE
+from ...mimetypes import JSON_MIMETYPE, RAGGED_SQL_MIMETYPE, ZIP_MIMETYPE
 from ...ndslice import NDSlice
 from ...serialization.ragged import from_zipped_buffers, to_zipped_buffers
 from ...structures.core import StructureFamily
@@ -105,7 +105,7 @@ def draft_request_write_ragged_full(
 def draft_request_write_ragged_block(
     link: str,
     block: int | Iterable[int],
-    array: CanonicalRaggedArray,
+    array: RaggedCompatibleType,
     persist: bool = True,
 ) -> RequestDraft:
     """Draft the request that overwrites one block of the array, via `PUT /ragged/block`.
@@ -113,6 +113,7 @@ def draft_request_write_ragged_block(
     The block index is sent as a comma-joined `block` query parameter,
     overriding the placeholder template baked into the server-provided link.
     """
+    array = make_ragged_array(array)
     block_tuple = (block,) if isinstance(block, int) else tuple(block)
     params: dict[str, Any] = {"block": ",".join(map(str, block_tuple))}
     if persist is False:
@@ -172,5 +173,5 @@ def data_source_from_ragged(
     return DataSource(
         structure=RaggedStructure.from_array(array, chunks=chunks, dims=dims),
         structure_family=StructureFamily.ragged,
-        mimetype="application/x-ragged+sql",
+        mimetype=RAGGED_SQL_MIMETYPE,
     )

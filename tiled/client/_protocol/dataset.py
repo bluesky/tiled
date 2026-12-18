@@ -68,6 +68,7 @@ def assign_dataset_dims(
     variables share the first dimension's name (`dim0`, by default "dim0")
     and get per-variable names for the other dimensions; otherwise every
     dimension is named per variable, and requesting a shared `dim0` is an error.
+    A scalar (zero-dimensional) variable has no dimensions to name.
     """
     first_dim_lengths = {
         shape[0]
@@ -81,7 +82,7 @@ def assign_dataset_dims(
         )
     dims = {}
     for name, shape in shapes.items():
-        if consistent:
+        if consistent and shape:
             computed = (dim0 or "dim0",) + tuple(
                 f"{name}_dim{i + 1}" for i in range(len(shape) - 1)
             )

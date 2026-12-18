@@ -135,6 +135,13 @@ def test_draft_request_write_ragged_block(block, expected_block_param):
     assert draft.headers == {"Content-Type": ZIP_MIMETYPE}
 
 
+def test_draft_request_write_ragged_block_coerces_lists():
+    # A list of lists is normalized, as in the full write.
+    from_lists = draft_request_write_ragged_block(BLOCK_LINK, 0, [[1.0, 2.0], [3.0]])
+    from_array = draft_request_write_ragged_block(BLOCK_LINK, 0, make_array())
+    assert from_lists.content == from_array.content
+
+
 def test_draft_request_patch_ragged_full():
     array = make_array([[4.0], [5.0, 6.0]])
     draft = draft_request_patch_ragged_full(FULL_LINK, array, offset=(2,), extend=True)
@@ -175,7 +182,7 @@ def test_patch_conflict_exception_default_message():
     assert str(exc) == "Array parameters conflict."
 
 
-def test_parse_patch_response():
+def test_patch_response_parses_into_the_updated_structure():
     body = {
         "data_type": {
             "endianness": "little",

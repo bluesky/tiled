@@ -5,8 +5,6 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import httpx2 as httpx
-import jsonpatch
-import meteorjson as orjson
 from httpx2 import URL
 
 from tiled.client.context import Context
@@ -31,7 +29,6 @@ from ._protocol.request import (
     stream_close_link,
 )
 from ._protocol.search import PaginatedCollectionBuilder
-from .metadata_update import apply_update_patch
 from .utils import (
     apply_patch,
     normalize_specs,
@@ -364,20 +361,7 @@ class CommonBaseClient(LengthCacheMixin):
             self._item["attributes"], metadata, specs, access_tags
         )
 
-    def _build_json_patch(self, origin, update_patch):
-        """
-        Lower level method to construct a JSON patch from an origin and update_patch.
-        An "update_patch" is a `dict.update`-like specification that may include
-        `DELETE_KEY` for marking a dictionary key for deletion.
-        """
-        if update_patch is None:
-            return []
-        patch = jsonpatch.JsonPatch.from_diff(
-            origin, apply_update_patch(origin, update_patch), dumps=orjson.dumps
-        )
-        return patch.patch
-
-    # -- Glue between instance state and the protocol layer ------------------
+    # Glue between instance state and the protocol layer.
     # Pure methods that bind this client's state (item, structure) to the
     # builders and parsers in `tiled.client._protocol`. The sync and async
     # shells share them; only the sends in between differ.
@@ -417,23 +401,32 @@ class CommonBaseClient(LengthCacheMixin):
     ):
         """Update the local item from a patch-metadata response.
 
-        Computes what each submitted field looks like after the patch. The
-        server applied the same patch to the same stored values, so local
-        application cannot fail where the request succeeded.
+        Metadata and access tags are taken from the response when it carries
+        them (a server-side validator modified them). Otherwise the patch is
+        applied to the local copy, as the server applied it to the stored
+        values. The local application can fail if the local copy is out of
+        date with the server; a field that the response carries is therefore
+        not patched locally at all.
         """
         specs_patch = normalize_specs_patch(specs_patch, content_type)
         attributes = self._item["attributes"]
 
-        def patched(doc, patch):
-            return None if patch is None else apply_patch(doc, patch, content_type)
+        def patched(field, doc, patch):
+            if patch is None or field in content:
+                return None
+            return apply_patch(doc, patch, content_type)
 
         attributes.update(
             merge_mutated_attributes(
                 content,
-                metadata=patched(dict(attributes["metadata"]), metadata_patch),
-                specs=patched(attributes["specs"], specs_patch),
+                metadata=patched(
+                    "metadata", dict(attributes["metadata"]), metadata_patch
+                ),
+                specs=patched("specs", attributes["specs"], specs_patch),
                 access_tags=patched(
-                    list(attributes["access_tags"] or []), access_tags_patch
+                    "access_tags",
+                    list(attributes["access_tags"] or []),
+                    access_tags_patch,
                 ),
             )
         )
@@ -814,13 +807,6 @@ class BaseClient(CommonBaseClient):
             drop_revision=drop_revision,
         )
 
-    def _build_metadata_revisions(self):
-        if self._metadata_revisions is None:
-            link = revisions_link(self.item["links"]["self"])
-            self._metadata_revisions = MetadataRevisions(self.context, link)
-
-        return self._metadata_revisions
-
     def patch_metadata(
         self,
         metadata_patch=None,
@@ -907,7 +893,7 @@ class BaseClient(CommonBaseClient):
     @property
     def metadata_revisions(self):
         if self._metadata_revisions is None:
-            link = self.item["links"]["self"].replace("/metadata", "/revisions", 1)
+            link = revisions_link(self.item["links"]["self"])
             self._metadata_revisions = MetadataRevisions(self.context, link)
 
         return self._metadata_revisions

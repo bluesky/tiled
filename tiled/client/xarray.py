@@ -1,4 +1,3 @@
-import math
 import threading
 
 import dask
@@ -8,6 +7,7 @@ import xarray
 from ..structures.core import Spec
 from ._protocol.dataset import wide_table_batch, xarray_variable_role
 from ._protocol.table import TableReadRecipe
+from .array import count_fetches
 from .container import Container
 from .utils import send_request_draft
 
@@ -87,7 +87,7 @@ class DatasetClient(DaskDatasetClient):
         total = 0
         for name, var in list(ds.data_vars.items()) + list(ds.coords.items()):
             if name in direct_fetch_names and dask.is_dask_collection(var.data):
-                total += math.prod(len(c) for c in var.data.chunks)
+                total += count_fetches(var.data)
         with self.context.tracking_progress(total):
             return ds.load()
 
@@ -98,6 +98,9 @@ class _WideTableFetcher:
         self.link = link
         self.variables = []
         self._dataframe = None
+        # The last failure of the fetch, and how many times it has failed.
+        self._error = None
+        self._failures = 0
         # This lock ensures that multiple threads (e.g. dask worker threads)
         # do not prompts us to re-request the same data. Only the first worker
         # to ask for the data should trigger a request.
@@ -115,10 +118,25 @@ class _WideTableFetcher:
         )
 
     def dataframe(self):
+        # Every variable is a task that calls this, and they wait for the lock
+        # together. If the fetch (with its retries) fails, the tasks that were
+        # already waiting fail with the same error, instead of repeating the
+        # whole retry cycle once per task. A call that starts after the
+        # failure fetches again.
+        failures_seen = self._failures
         with self._lock:
             if self._dataframe is None:
+                if self._failures > failures_seen:
+                    raise self._error
                 recipe = TableReadRecipe.for_wide_table(self.link, self.variables)
-                content = send_request_draft(self.context, recipe.draft).read()
+                try:
+                    content = send_request_draft(
+                        self.context, recipe.draft, indicator_context=self.context
+                    ).read()
+                except Exception as error:
+                    self._error = error
+                    self._failures += 1
+                    raise
                 self._dataframe = recipe.parse_response(content).reset_index()
         return self._dataframe
 

@@ -14,6 +14,7 @@ from tiled.client._protocol.array import (
     array_as_bytes,
     data_source_from_array,
     draft_request_patch_array_full,
+    draft_request_read_referenced_array,
     draft_request_write_array_block,
     draft_request_write_array_full,
 )
@@ -153,6 +154,25 @@ def test_for_block_zero_dim_short_circuit():
     )
     assert recipe.drafts == {}
     assert recipe.shape == (0, 2)
+
+
+def test_for_block_rejects_an_index_into_a_zero_dimensional_block():
+    structure = make_structure(shape=(), chunks=())
+    recipe = ArrayReadRecipe.for_block(BLOCK_LINK, structure, NDBlock())
+    assert recipe.shape == ()
+    with pytest.raises(IndexError):
+        ArrayReadRecipe.for_block(BLOCK_LINK, structure, NDBlock(), NDSlice(0))
+
+
+def test_draft_request_read_referenced_array():
+    # The URI of an `array-ref` stream message arrives complete; its query
+    # is kept, and the bytes are requested raw.
+    uri = "http://localhost:8000/api/v1/array/full/a/b?slice=0:2&expected_shape=2"
+    draft = draft_request_read_referenced_array(uri)
+    assert draft.method == "GET"
+    assert draft.url == uri
+    assert draft.params == {"slice": ["0:2"], "expected_shape": ["2"]}
+    assert draft.headers == {"Accept": OCTET_STREAM_MIMETYPE}
 
 
 @pytest.mark.parametrize("shape", [(6,), (2, 3), ()])
@@ -368,7 +388,7 @@ def test_draft_request_patch_array_full_makes_body_contiguous():
     assert draft.params["shape"] == "3,2"
 
 
-def test_parse_patch_response():
+def test_patch_response_parses_into_the_updated_structure():
     body = {
         "data_type": {
             "endianness": "little",
