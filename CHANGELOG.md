@@ -5,6 +5,11 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 ## Unreleased
 
+### Added
+
+- `tiled.queries.queries_to_params`, which encodes queries as the
+  `filter[...]` query parameters of the HTTP API.
+
 ### Changed
 
 - Internal: the Python client's protocol knowledge -- request building,
