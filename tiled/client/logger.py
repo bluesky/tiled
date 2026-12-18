@@ -3,6 +3,7 @@ import contextlib
 import logging
 import os
 import urllib.parse
+from typing import Any
 
 from ..utils import bytesize_repr
 
@@ -87,20 +88,20 @@ log_format = "%(asctime)s.%(msecs)03d %(message)s"
 handler.setFormatter(logging.Formatter(log_format, datefmt="%H:%M:%S"))
 
 
-def log_request(request):
+def log_request(request: Any) -> None:
     logger.debug("", extra={"request": request})
 
 
-def log_response(response):
+def log_response(response: Any) -> None:
     logger.debug("", extra={"response": response})
 
 
-def collect_request(request):
+def collect_request(request: Any) -> None:
     if _history is not None:
         _history.requests.append(request)
 
 
-def collect_response(response):
+def collect_response(response: Any) -> None:
     if _history is not None:
         _history.responses.append(response)
 

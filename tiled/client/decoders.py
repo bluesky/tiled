@@ -1,7 +1,8 @@
 from collections.abc import Iterator
 
 # There is no public API in httpx2 to injecting additional decoders.
-from httpx2._decoders import SUPPORTED_DECODERS
+# The registry is re-exported from this module, with the decoders below added.
+from httpx2._decoders import SUPPORTED_DECODERS as SUPPORTED_DECODERS
 
 from ..utils import modules_available
 
