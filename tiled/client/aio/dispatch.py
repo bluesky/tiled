@@ -10,19 +10,22 @@ structure family name.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import Any
+
 from ...structures.core import StructureFamily
 from ...utils import OneShotCachedMap
 
-_DEFAULT_STRUCTURE_CLIENTS: OneShotCachedMap | None = None
+_DEFAULT_STRUCTURE_CLIENTS: OneShotCachedMap[str, Any] | None = None
 
 
-def default_structure_clients() -> OneShotCachedMap:
+def default_structure_clients() -> OneShotCachedMap[str, Any]:
     "The default mapping of structure family / spec name to async client class."
     global _DEFAULT_STRUCTURE_CLIENTS
     if _DEFAULT_STRUCTURE_CLIENTS is None:
         import entrypoints
 
-        mapping = {
+        mapping: dict[str, Callable[[], Any]] = {
             StructureFamily.array: lambda: _import("array", "AsyncArrayClient"),
             StructureFamily.awkward: lambda: _import("awkward", "AsyncAwkwardClient"),
             StructureFamily.bytes: lambda: _import("bytes", "AsyncBytesClient"),
@@ -31,6 +34,9 @@ def default_structure_clients() -> OneShotCachedMap:
             StructureFamily.sparse: lambda: _import("sparse", "AsyncSparseClient"),
             StructureFamily.table: lambda: _import("dataframe", "AsyncDataFrameClient"),
         }
+        # A composite node is a container with the "composite" spec. Specs
+        # are checked before the structure family.
+        mapping["composite"] = lambda: _import("container", "AsyncCompositeClient")
         for name, entrypoint in entrypoints.get_group_named(
             "tiled.structure_client_async"
         ).items():
@@ -39,7 +45,7 @@ def default_structure_clients() -> OneShotCachedMap:
     return _DEFAULT_STRUCTURE_CLIENTS
 
 
-def _import(module_name: str, class_name: str):
+def _import(module_name: str, class_name: str) -> Any:
     import importlib
 
     module = importlib.import_module(f"..{module_name}", __name__)
