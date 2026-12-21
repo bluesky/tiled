@@ -21,7 +21,7 @@ from tiled.storage import DirectoryContainer
 from tiled.structures.awkward import AwkwardStructure
 from tiled.utils import APACHE_ARROW_FILE_MIME_TYPE, UnsafePath, path_from_uri
 
-from .utils import URL_LIMITS
+from ..utils import URL_LIMITS
 
 
 @pytest.fixture

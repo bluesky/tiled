@@ -1,11 +1,12 @@
 from collections import OrderedDict
+from typing import Any
 
 from ..utils import Sentinel
 
 DELETE_KEY = Sentinel("DELETE_KEY")
 
 
-def apply_update_patch(*objs, **kw):
+def apply_update_patch(*objs: Any, **kw: Any) -> Any:
     # adapted from https://github.com/OpenDataServices/json-merge-patch
     result = objs[0]
     for obj in objs[1:]:

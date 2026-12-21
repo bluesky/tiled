@@ -3,6 +3,146 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `tiled.queries.queries_to_params`, which encodes queries as the
+  `filter[...]` query parameters of the HTTP API.
+
+### Changed
+
+- Internal: the Python client's protocol knowledge -- request building,
+  response parsing, and retry policies -- now lives in pure, I/O-free modules
+  under `tiled.client._protocol`, with the client classes reduced to thin
+  shells. Groundwork for an async client (#116).
+- The URL length above which the Python client sends a POST instead of a GET
+  is `tiled.client._protocol.request.RequestDraft.URL_CHARACTER_LIMIT`.
+  `BaseClient.URL_CHARACTER_LIMIT` is removed; setting it has no effect.
+- `tiled.client.xarray.LENGTH_LIMIT_FOR_WIDE_TABLE_OPTIMIZATION` moved to
+  `tiled.client._protocol.dataset`, and
+  `tiled.client.container.LENGTH_CACHE_TTL` moved to `tiled.client.base`.
+  Setting the old names has no effect.
+- `tiled.client.utils.export_util` takes the client's `Context` as its third
+  argument, in place of a `get` callable, and accepts `repeated_param`.
+- `DataFrameClient.new_variation` takes the same arguments as the other
+  clients' `new_variation`: `structure_clients`, `include_data_sources`,
+  `structure`. `structure` was its first positional argument.
+- `ArrayClient.write_block` and `SparseClient.write_block` raise `ValueError`
+  when the block index does not have one entry per dimension.
+  (`SparseClient.write_block` ignored surplus entries.)
+- The server's array-patch conflict message is now phrased in
+  interface-neutral terms ("Set extend=true ...") and the Python client
+  surfaces it as-is, instead of rewriting URL-query phrasing into Python
+  keyword phrasing. Against servers older than this release, the client
+  now shows the server's original ("Use ?extend=true ...") message.
+- `keys()`, `values()` and `items()` of a container reject a `page_size`
+  below 1 with a `ValueError`. A page size of 0 used to send requests without
+  end.
+- `len()` of a container asks the server for the count, also right after
+  entries were listed. The count that comes with a page of entries may be a
+  lower bound, so it is used only for the approximate count in the `repr`.
+- The server gives no `next` link for a page requested with `page[limit]=0`.
+  The link used to point at the same empty page.
+
+### Removed
+
+- `ArrayClient.fetch_count` and `DaskArrayClient.fetch_count`, which existed
+  to compute progress-bar totals. Totals are now derived from the chunking of
+  the lazy (dask) read, which is one chunk per HTTP request.
+- `write_partition` and `append_partition` no longer accept the data before
+  the partition index. That order has raised a `DeprecationWarning` since
+  v0.1.0; it now raises a `TypeError` that names the order to use,
+  `(partition, dataframe)`. The `TiledWriter` that bluesky 1.15.1 and
+  earlier ship in `bluesky.callbacks.tiled_writer` uses the old order;
+  bluesky 1.16.0 and `bluesky-tiled-plugins` use the current one.
+
+### Fixed
+
+- The xarray wide-table fetch (reading a dataset of many scalar/short
+  variables in one request) now retries on transient failures like all other
+  read paths.
+- The guard that lets a retried create adopt a node made by its own earlier
+  attempt now compares specs in order. Spec order is significant, so a node
+  with the same specs in a different order is a genuine conflict (409).
+- `write_array` now builds its structure with `ArrayStructure.from_array`,
+  the canonical constructor, so an array with a structured (record) dtype is
+  described field by field and can be written. It was described as an opaque
+  void type, which the write rejected.
+- `Container.export` with a long `fields` selection now switches to an
+  equivalent POST when the URL would exceed the client's URL length limit,
+  as table reads already did, instead of sending an over-long URL.
+- The length of a GET URL is estimated with its values percent-encoded and
+  its other parameters counted, so a selection of non-ASCII column names
+  switches to POST when it should.
+- The endpoints that the Python client derives from a node's link (metadata
+  revisions, `distinct`, asset manifests and bytes, registration, stream
+  close) are derived from the path only. For a server whose host name or
+  base path starts with `metadata`, the client sent these requests to
+  another address.
+- A sorting key that carries the HTTP API's own prefix (`"-color"` or
+  `"+color"`) is combined correctly with its direction. A descending
+  direction, as in `c.sort(("-color", -1))`, failed with a 422.
+- Looking up a key in a container filtered by `KeyLookup` returned the
+  filtered node whatever key was asked for. It now raises `KeyError` for a
+  key that is not in the search results.
+- `SparseClient.read_block` returns an array with the shape of the block. It
+  returned the shape of the whole array around the block's values. A block
+  index that the array does not have raises `IndexError`, as in
+  `ArrayClient.read_block`.
+- `CompositeClient.read` works when a selected variable is a scalar.
+- `append_partition` rejects a partition index that is out of range. The
+  index one past the last partition, and negative indexes, were accepted.
+  `write_partition` and `append_partition` accept any integer as the index,
+  such as a numpy integer.
+- `update_metadata` and `patch_metadata` accept `Spec` instances in a specs
+  patch and keep the local `specs` readable. `patch_metadata` leaves the
+  caller's patch unmodified.
+- After a `patch_metadata` that changes only the specs, the local metadata
+  reflects what a spec's validator made of it.
+- `RaggedClient.write_block` accepts a list of lists, as `write` does.
+- `from_context` with `node_path_parts`, `from_uri` with the URI of a node,
+  and `parent` work for a node whose path holds characters that have a
+  meaning in a URL, such as `#` or `?`.
+- A listing of keys in a non-default sort order was cut short when the
+  container holds more entries than `exact_count_limit` (100 by default):
+  `list(c.sort(("color", 1)))` returned 200 keys at most, and
+  `delete_contents()` on a sorted container left entries behind. The server
+  built the `next` link from a count that is only a lower bound for such
+  containers. It reads one entry past the page instead.
+- `len()` of a container with more than `exact_count_limit` entries returned
+  101 for one second after its keys were listed or its `repr` was shown.
+  `len()` of search results returned 0 or 1 for one second after a key was
+  looked up in them, and the number of deleted entries after
+  `delete_contents()` without keys.
+- `len()` of search results on a node whose contents come in-line (an xarray
+  dataset) counted all the contents, not the results.
+- An empty slice of `keys()`, `values()` or `items()`, such as `[0:0]`,
+  `head(0)` or `tail(0)`, sent requests without end. It returns an empty list
+  and sends none.
+- `sort()` accepts `ASCENDING` and `DESCENDING`, as documented. It raised a
+  `TypeError`.
+- `ArrayClient.compute()` returns the array. It raised an error.
+- Two slices of one array, read through the dask client and computed
+  together (`dask.compute(a[:5], a[5:])`), both returned the data of one of
+  them when each slice is large enough to be fetched in several requests.
+- `CompositeClient.read(variables=[])` returned every table column instead
+  of an empty dataset. A table none of whose columns is requested is not
+  downloaded, and each array is looked up once, not twice.
+- An API key given in the query of a plain-HTTP URI (`?api_key=...`) is not
+  sent with the request that checks whether the server offers HTTPS.
+- Requests that overlap on an in-memory SQLite catalog (or authentication
+  database) each run in a transaction of their own. They used to share one
+  connection, so a commit or rollback of one request applied to the
+  half-finished work of the others: concurrent creates failed, lost nodes, or
+  answered with another request's node.
+
+### Maintenance
+
+- The tests restore the "tiled" loggers after each test. A test that starts
+  a server with Tiled's logging configuration no longer hides log records
+  from the `caplog` of the tests that run after it on the same worker.
+
 ## v0.2.25 (2026-12-21)
 
 ### Changed

@@ -10,7 +10,7 @@ import xarray
 from starlette.status import HTTP_409_CONFLICT
 
 from tiled.catalog import in_memory
-from tiled.client import Context, from_context
+from tiled.client import Context, from_context, record_history
 from tiled.client.composite import CompositeClient
 from tiled.client.container import Container
 from tiled.client.utils import ClientError
@@ -21,7 +21,7 @@ from tiled.structures.data_source import Asset, DataSource, Management
 from tiled.structures.table import TableStructure
 from tiled.utils import ensure_uri
 
-from .utils import fail_with_status_code
+from ..utils import fail_with_status_code
 
 rng = numpy.random.default_rng(12345)
 
@@ -380,6 +380,35 @@ def test_read_selective(context_for_reading):
 
     assert isinstance(ds, xarray.Dataset)
     assert set(ds.data_vars) == {"arr1", "arr2", "A", "B", "sps"}
+
+
+@pytest.mark.parametrize(
+    "variables, parts, columns",
+    [
+        ([], [], []),
+        (["arr1"], ["arr1"], []),
+        (["A"], ["df1"], [["A"]]),
+        (["arr1", "C", "D"], ["arr1", "df2"], [["C", "D"]]),
+    ],
+    ids=["nothing", "array", "column", "array-and-columns"],
+)
+def test_read_fetches_only_the_requested_parts(
+    context_for_reading, variables, parts, columns
+):
+    client = from_context(context_for_reading)
+    with record_history() as history:
+        ds = client["x"].read(variables=variables)
+    assert set(ds.data_vars) == set(variables)
+    # Each requested part is looked up once and read. No other part is touched.
+    urls = [request.url for request in history.requests]
+    looked_up = [url.path.split("/")[-1] for url in urls if "/metadata/x/" in url.path]
+    assert sorted(looked_up) == parts
+    read = [url for url in urls if "/array/" in url.path or "/table/" in url.path]
+    assert sorted(url.path.split("/")[-1] for url in read) == parts
+    # Only the requested columns of a table are downloaded.
+    assert [
+        url.params.get_list("column") for url in read if "/table/" in url.path
+    ] == columns
 
 
 @pytest.mark.parametrize("dim0", ["time", "col1"])
@@ -747,11 +776,39 @@ def test_composite_validator(tree):
 # ---------------------------------------------------------------------------
 
 
+def _fetch_count(array_client):
+    """The number of HTTP requests that an eager read of the array makes.
+
+    The requests are counted on the wire. This makes the count independent
+    of how the client computes its progress totals.
+    """
+    requests = []
+    hooks = array_client.context.http_client.event_hooks["request"]
+    hooks.append(requests.append)
+    try:
+        array_client.read()
+    finally:
+        hooks.remove(requests.append)
+    return len(requests)
+
+
+def test_count_fetches():
+    "The total of a progress bar is the number of chunks of the lazy read."
+    import dask.array
+
+    from tiled.client.array import count_fetches
+
+    assert count_fetches(dask.array.zeros((4, 6), chunks=(2, 3))) == 4
+    assert count_fetches(dask.array.zeros(5, chunks=5)) == 1
+    # A zero-size array is constructed locally, with no requests.
+    assert count_fetches(dask.array.zeros((0, 3), chunks=(1, 3))) == 0
+
+
 def test_array_fetch_count(tmp_path):
-    """ArrayClient.fetch_count() returns the correct number of HTTP requests.
+    """The lazy read is chunked into the correct number of HTTP requests.
 
     Small arrays (below RESPONSE_BYTESIZE_LIMIT) always need 1 request.
-    Large arrays are split by split_slice, so fetch_count() > 1.
+    Large arrays are split by split_slice into multiple requests.
     We patch RESPONSE_BYTESIZE_LIMIT to a small value to exercise both paths
     without allocating large arrays.
     """
@@ -770,18 +827,18 @@ def test_array_fetch_count(tmp_path):
         client.write_array(rng.random((10, 10)), key="large")  # 800 B > 100
 
         with patch.object(ArrayClient, "RESPONSE_BYTESIZE_LIMIT", SMALL_LIMIT):
-            assert client["small"].fetch_count() == 1
-            assert client["large"].fetch_count() > 1
+            assert _fetch_count(client["small"]) == 1
+            assert _fetch_count(client["large"]) > 1
 
 
 def test_composite_progress_total_mixed_small_and_large_arrays(tmp_path):
-    """Progress bar total equals sum of fetch_count() across all arrays in a composite.
+    """Progress bar total equals the per-array request counts, summed.
 
-    Covers both small arrays (1 request each) and large arrays (multiple requests),
-    ensuring the composite uses fetch_count() rather than dask chunk-boundary counts.
-    We patch RESPONSE_BYTESIZE_LIMIT to 100 bytes so the large/small boundary is
-    reachable with small test arrays.  Also verifies that when a subset of variables
-    is requested, only those variables are counted.
+    Covers both small arrays (1 request each) and large arrays (multiple
+    requests). We patch RESPONSE_BYTESIZE_LIMIT to 100 bytes so the
+    large/small boundary is reachable with small test arrays. Also verifies
+    that when a subset of variables is requested, only those variables are
+    counted.
     """
     from contextlib import contextmanager
     from unittest.mock import patch
@@ -829,12 +886,12 @@ def test_composite_progress_total_mixed_small_and_large_arrays(tmp_path):
 
             # All four arrays
             all_keys = ("small_a", "small_b", "large_a", "large_b")
-            expected_all = sum(composite.base[k].fetch_count() for k in all_keys)
+            expected_all = sum(_fetch_count(composite.base[k]) for k in all_keys)
             assert capture_outermost_total() == [expected_all]
 
             # Subset: one small, one large
             subset = ["small_a", "large_b"]
-            expected_subset = sum(composite.base[k].fetch_count() for k in subset)
+            expected_subset = sum(_fetch_count(composite.base[k]) for k in subset)
             assert capture_outermost_total(variables=subset) == [expected_subset]
 
             # Single variable
