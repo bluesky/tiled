@@ -5,6 +5,18 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 ## Unreleased
 
+### Security
+
+- The Zarr routes (`/zarr/v2` and `/zarr/v3`) refuse a block that starts beyond
+  the end of the array, with a 400. Such a block was padded with zeros to
+  the size of a block counted from the start of the array, so that a single
+  request with a large block index, from anyone who may read the array, made
+  the server allocate memory in proportion to that index.
+- The check of webhook URLs also refuses addresses that reach an IPv4 host
+  through NAT64 (`64:ff9b::/96` and `64:ff9b:1::/48`) when that host is
+  refused, multicast addresses, and the reserved IPv4 ranges `192.0.0.0/24`,
+  `198.18.0.0/15` and `240.0.0.0/4`.
+
 ### Changed
 
 - The assets of a data source are registered together when a node is created
@@ -20,6 +32,8 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 ### Fixed
 
+- The Zarr routes serve the blocks of an array that is stored by Tiled itself
+  (written through the client, as Zarr). Every such request failed with a 500.
 - The server handles each request in a fresh context (uvicorn's
   `reset_contextvars`, requiring uvicorn 0.45 or later). Previously, on a
   keep-alive connection, a request could inherit the context of the previous
