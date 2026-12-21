@@ -1035,6 +1035,11 @@ class CatalogNodeAdapter:
             return None
         if not getattr(adapter_cls, "supports_lazy_assets", False):
             return None
+        # An adapter may need a property of the data source for this: without it,
+        # there is no point in asking the database about the assets.
+        required_property = getattr(adapter_cls, "lazy_assets_property", None)
+        if required_property and not (ds.properties or {}).get(required_property):
+            return None
 
         # Data source meta only (no assets); the structure is enough (with the
         # file count) to compute the file geometry.
@@ -1085,12 +1090,17 @@ class CatalogNodeAdapter:
                 return None
 
             # Determine which files / assets this read needs purely from geometry.
-            indices = adapter_cls.file_indices_for_slice(
-                structure,
-                n,
-                slice,
-                properties=ds.properties or {},
-                parameters=ds.parameters or {},
+            # There is no I/O in this, but it may take long for an array of many
+            # chunks: it is done in a worker thread, not on the event loop.
+            indices = await anyio.to_thread.run_sync(
+                partial(
+                    adapter_cls.file_indices_for_slice,
+                    structure,
+                    n,
+                    slice,
+                    properties=ds.properties or {},
+                    parameters=ds.parameters or {},
+                )
             )
             if indices is None:
                 return None
@@ -1126,13 +1136,17 @@ class CatalogNodeAdapter:
 
         # One entry point for both eager and lazy: pass the partially-populated
         # URI list as the `data_uris` kwarg. `from_catalog` derives metadata/specs.
-        return adapter_cls.from_catalog(
-            data_source,
-            self.node,
-            **{
-                **self._adapter_parameters(adapter_cls, data_source),
-                "data_uris": data_uris,
-            },
+        # As above, this is done in a worker thread.
+        return await anyio.to_thread.run_sync(
+            partial(
+                adapter_cls.from_catalog,
+                data_source,
+                self.node,
+                **{
+                    **self._adapter_parameters(adapter_cls, data_source),
+                    "data_uris": data_uris,
+                },
+            )
         )
 
     def new_variation(
