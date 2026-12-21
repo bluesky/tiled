@@ -5,6 +5,26 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 ## Unreleased
 
+### Changed
+
+- The assets of a data source are registered together when a node is created
+  or its data source is updated: a constant number of statements for every 500
+  assets, instead of three statements and a check of the file system for each asset.
+
+### Added
+
+- The Python client sends the trace context of the application (the
+  `traceparent` header) with its requests when the application records an
+  OpenTelemetry trace, so a server with tracing enabled adds its spans to the
+  trace of the application instead of starting one per request.
+
+### Fixed
+
+- The server handles each request in a fresh context (uvicorn's
+  `reset_contextvars`, requiring uvicorn 0.45 or later). Previously, on a
+  keep-alive connection, a request could inherit the context of the previous
+  request, so that its trace was recorded as part of the previous one.
+
 ### Security
 
 - The GraphQL list queries `entities` and `links`, and the `outgoingLinks` and
