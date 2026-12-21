@@ -59,17 +59,6 @@ def test_for_full(array_slice, expected_params, scalar, accept):
     assert recipe.scalar is scalar
 
 
-def test_parse_zipped_round_trip():
-    array = make_array()
-    structure = make_structure(array)
-    recipe = RaggedReadRecipe.for_full(FULL_LINK, structure)
-    # A write body and a read response use the same zipped-buffers encoding.
-    body = draft_request_write_ragged_full(FULL_LINK, array, persist=True).content
-    parsed = recipe.parse_response(body)
-    assert isinstance(parsed, ragged.array)
-    assert parsed.tolist() == array.tolist()
-
-
 def test_parse_scalar_json():
     recipe = RaggedReadRecipe.for_full(FULL_LINK, make_structure(), (0, 1))
     parsed = recipe.parse_response(orjson.dumps(3.5))
@@ -87,7 +76,9 @@ ARRAY_FORMS = pytest.mark.parametrize(
 def parse_body(draft, array):
     "Decode a request body, which uses the same encoding as a read response."
     recipe = RaggedReadRecipe.for_full(FULL_LINK, make_structure(array))
-    return recipe.parse_response(draft.content).tolist()
+    parsed = recipe.parse_response(draft.content)
+    assert isinstance(parsed, ragged.array)
+    return parsed.tolist()
 
 
 @ARRAY_FORMS

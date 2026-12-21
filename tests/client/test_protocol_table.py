@@ -84,20 +84,18 @@ def test_draft_request_write_table_full():
     pandas.testing.assert_frame_equal(deserialize_arrow(draft.content), dataframe)
 
 
+def draft_request_append(link, partition, dataframe):
+    "Append to a table that has three partitions: 0, 1 and 2."
+    return draft_request_append_table_partition(link, 3, partition, dataframe)
+
+
 @pytest.mark.parametrize(
     "build, expected_method, retry_policy",
     [
         (draft_request_write_table_partition, "PUT", RetryPolicy.IDEMPOTENT),
         # Appending rows is not idempotent, so the builder declares the
         # conservative policy and every sending shell honors it.
-        (
-            # The table has three partitions.
-            lambda link, partition, dataframe: draft_request_append_table_partition(
-                link, 3, partition, dataframe
-            ),
-            "PATCH",
-            RetryPolicy.IF_UNPROCESSED,
-        ),
+        (draft_request_append, "PATCH", RetryPolicy.IF_UNPROCESSED),
     ],
     ids=["write", "append"],
 )
@@ -117,12 +115,7 @@ def test_draft_write_and_append_partition_requests(
 
 @pytest.mark.parametrize(
     "build",
-    [
-        draft_request_write_table_partition,
-        lambda link, partition, dataframe: draft_request_append_table_partition(
-            link, 3, partition, dataframe
-        ),
-    ],
+    [draft_request_write_table_partition, draft_request_append],
     ids=["write", "append"],
 )
 def test_data_before_partition_is_rejected(build):
@@ -142,11 +135,8 @@ def test_data_before_partition_is_rejected(build):
 
 @pytest.mark.parametrize("partition", [3, -1])
 def test_append_partition_checks_the_partition_index(partition):
-    # The table has three partitions: 0, 1 and 2.
     with pytest.raises(ValueError, match="out of range"):
-        draft_request_append_table_partition(
-            PARTITION_LINK, 3, partition, make_dataframe()
-        )
+        draft_request_append(PARTITION_LINK, partition, make_dataframe())
 
 
 # Data sources submitted when creating table nodes

@@ -60,40 +60,37 @@ def test_for_full(array_slice, expected_params, expected_shape):
     assert recipe.shape == expected_shape
 
 
-def test_for_block():
-    recipe = SparseReadRecipe.for_block(BLOCK_LINK, BLOCKS_STRUCTURE, (0, 1))
+@pytest.mark.parametrize(
+    "block, block_slice, expected_params, expected_shape",
+    [
+        # The coordinates in the response are relative to the block, so the
+        # result has the block's shape, not the array's.
+        ((0, 1), None, {"block": "0,1"}, (3, 5)),
+        # Any integers make a block index.
+        ((numpy.int64(0), numpy.int64(1)), None, {"block": "0,1"}, (3, 5)),
+        (numpy.array([0, 1]), None, {"block": "0,1"}, (3, 5)),
+        # A slice within the block narrows the shape.
+        ((0, 1), numpy.s_[0:2], {"block": "0,1", "slice": ":2"}, (2, 5)),
+    ],
+    ids=["tuple", "numpy-integers", "numpy-array", "slice"],
+)
+def test_for_block(block, block_slice, expected_params, expected_shape):
+    recipe = SparseReadRecipe.for_block(
+        BLOCK_LINK, BLOCKS_STRUCTURE, block, block_slice
+    )
     assert recipe.draft.method == "GET"
     assert recipe.draft.url == BLOCK_LINK
     # The baked `block` template in the link's query is overridden by the
     # actual block index, sent as a comma-joined query parameter.
-    assert recipe.draft.params == {"block": "0,1"}
+    assert recipe.draft.params == expected_params
     assert recipe.draft.headers == {"Accept": APACHE_ARROW_FILE_MIME_TYPE}
-    # The coordinates in the response are relative to the block, so the
-    # result has the block's shape, not the array's.
-    assert recipe.shape == (3, 5)
-
-
-@pytest.mark.parametrize(
-    "block", [(numpy.int64(0), numpy.int64(1)), numpy.array([0, 1])]
-)
-def test_for_block_accepts_any_integers(block):
-    recipe = SparseReadRecipe.for_block(BLOCK_LINK, BLOCKS_STRUCTURE, block)
-    assert recipe.draft.params == {"block": "0,1"}
-    assert recipe.shape == (3, 5)
+    assert recipe.shape == expected_shape
 
 
 @pytest.mark.parametrize("block", [(2, 0), (0, 0, 0)], ids=["past-the-end", "too-long"])
 def test_for_block_rejects_a_block_that_the_array_does_not_have(block):
     with pytest.raises(IndexError, match="out of range"):
         SparseReadRecipe.for_block(BLOCK_LINK, BLOCKS_STRUCTURE, block)
-
-
-def test_for_block_with_slice():
-    recipe = SparseReadRecipe.for_block(
-        BLOCK_LINK, BLOCKS_STRUCTURE, (0, 1), numpy.s_[0:2]
-    )
-    assert recipe.draft.params == {"block": "0,1", "slice": ":2"}
-    assert recipe.shape == (2, 5)
 
 
 def test_draft_request_write_sparse_full():
