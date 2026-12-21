@@ -182,10 +182,11 @@ class _DaskArrayClient(CommonArrayClient, BaseClient):
 
         The array will be internally chunked with dask.
         """
+        array_slice = NDSlice(slice)
         recipe = ArrayReadRecipe.for_full(
             self.item["links"]["full"],
             self.structure(),
-            NDSlice(slice),
+            array_slice,
             self.RESPONSE_BYTESIZE_LIMIT,
         )
 
@@ -205,7 +206,8 @@ class _DaskArrayClient(CommonArrayClient, BaseClient):
 
         # The response is expected to be large; build a client-side dask
         # array whose chunks correspond to the recipe's sub-fetches.
-        name = f"remote-dask-array-{self.uri}"
+        # The name identifies the data, so it tells apart the slices of one array.
+        name = f"remote-dask-array-{self.uri}-{dask.base.tokenize(array_slice)}"
         dask_tasks = {
             (name,) + index: (
                 self._fetch_one,
@@ -405,6 +407,10 @@ class ArrayClient(DaskArrayClient):
         dask_arr = super().read(slice)
         with self.context.tracking_progress(total=count_fetches(dask_arr)):
             return dask_arr.compute()
+
+    def compute(self):
+        "Alias to client.read(), which returns an in-memory array already"
+        return self.read()
 
     def read_block(self, block, slice=None):
         """

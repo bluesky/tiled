@@ -122,6 +122,10 @@ Write the date in place of the "Unreleased" in the case a new version is release
   and sends none.
 - `sort()` accepts `ASCENDING` and `DESCENDING`, as documented. It raised a
   `TypeError`.
+- `ArrayClient.compute()` returns the array. It raised an error.
+- Two slices of one array, read through the dask client and computed
+  together (`dask.compute(a[:5], a[5:])`), both returned the data of one of
+  them when each slice is large enough to be fetched in several requests.
 - Requests that overlap on an in-memory SQLite catalog (or authentication
   database) each run in a transaction of their own. They used to share one
   connection, so a commit or rollback of one request applied to the
