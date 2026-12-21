@@ -462,17 +462,26 @@ async def get_current_scopes(
     elif decoded_access_token is not None:
         token_scopes = _extract_scopes(decoded_access_token, settings.authenticator)
         if isinstance(settings.authenticator, ProxiedOIDCAuthenticator):
+            query = select(orm.Principal).options(selectinload(orm.Principal.roles))
+            if "sub_typ" in decoded_access_token:
+                # Minted by Tiled: the subject is the principal's UUID.
+                query = query.filter(
+                    orm.Principal.uuid
+                    == uuid_module.UUID(hex=decoded_access_token["sub"])
+                )
+            else:
+                # Minted by the provider: the subject is the user's identity
+                # there (any string, e.g. an ORCID iD), as in
+                # get_current_principal.
+                identity_id = (
+                    decoded_access_token.get("user") or decoded_access_token["sub"]
+                )
+                query = query.join(orm.Identity).filter(
+                    orm.Identity.id == identity_id,
+                    orm.Identity.provider == request.app.state.provider,
+                )
             async with db_factory() as db:
-                principal_orm = (
-                    await db.execute(
-                        select(orm.Principal)
-                        .options(selectinload(orm.Principal.roles))
-                        .filter(
-                            orm.Principal.uuid
-                            == uuid_module.UUID(hex=decoded_access_token["sub"])
-                        )
-                    )
-                ).scalar()
+                principal_orm = (await db.execute(query)).scalar()
             if principal_orm:
                 role_scopes = set().union(
                     *[role.scopes for role in principal_orm.roles]

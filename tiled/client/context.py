@@ -27,6 +27,7 @@ from .utils import (
     MSGPACK_MIME_TYPE,
     StandaloneRetryIndicator,
     handle_error,
+    inject_trace_context,
     polling_retry_context,
     resolve_api_key,
     retry_context,
@@ -243,6 +244,7 @@ class Context:
                 follow_redirects=True,
                 auth=auth,
                 cookies=cookies,
+                event_hooks={"request": [inject_trace_context]},
             )
             # Do this in the setter to avoid being overwritten.
             client.headers = headers
@@ -271,6 +273,7 @@ class Context:
             client.headers = headers
             client.auth = auth
             client.cookies = cookies
+            client.event_hooks = {"request": [inject_trace_context]}
             # Do this in the setter to avoid being overwritten.
             client.follow_redirects = True
             client._transport = Transport(transport=client._transport, cache=cache)
@@ -447,6 +450,7 @@ class Context:
             headers=headers,
             follow_redirects=True,
             auth=auth,
+            event_hooks={"request": [inject_trace_context]},
         )
         self._token_cache = token_cache
         self._cache = cache

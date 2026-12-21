@@ -106,6 +106,9 @@ query {
 }
 ```
 
+`limit` may be at most 1000 (the default is 100); use `offset` to page through
+more records.
+
 ## Query namespaces
 
 Namespaces are the CURIE prefix -> URI mappings used to expand and compact
@@ -219,6 +222,10 @@ than being stored as a literal string.
 
 `updateEntity`, `deleteEntity`, `updateLink`, and `deleteLink` are also
 available; deleting an entity cascades to any links attached to it.
+These four mutations also require `read:metadata` scope: as in the REST API,
+a record that you may not read does not exist for you, so an update returns
+null and a delete returns false. Likewise, `createLink` requires `write:metadata`
+on both entities, and reports one that you may not read as not found.
 
 ## Tie entities to data: `nodePathParts` vs `uri`
 
@@ -231,7 +238,9 @@ An entity can reference the data it describes in two independent ways:
   the node's internal id, which is never exposed to clients. The read-only
   `isNodeBound` field on an entity reports whether it is tied to a node, and the
   query and mutation both raise an error if `nodePathParts` names no existing
-  node.
+  node. Binding an entity to a node requires `write:metadata` on that node, since
+  the entity is then visible to everyone who can read the node; a node that
+  you may not read is reported as not existing.
 
 - **`uri`** --- a free-form locator, stored and returned verbatim with no
   lookup or validation. Follow this convention when setting it:
