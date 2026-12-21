@@ -145,6 +145,9 @@ Some things work differently:
   it returns the default only for a missing entry.
 - Table reads return the dtypes that pandas decodes from Arrow. The
   synchronous `read()` goes through dask, which converts strings to `string[pyarrow]`.
+- `await container.len()` asks the server each time. The synchronous
+  `len(container)` keeps the count for one second, because Python calls it
+  implicitly (for example in `list(container)`).
 
 The test `tests/client/test_surface_parity.py` is the ledger of the
 divergences between each client class and its synchronous counterpart. It

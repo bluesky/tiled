@@ -70,15 +70,18 @@ class AsyncContainer(CommonContainer, AsyncBaseClient):
         return contents
 
     async def len(self) -> int:
-        "The number of entries, honoring any active queries."
+        """The number of entries, honoring any active queries.
+
+        Each call asks the server, unless the entries came in-line with this
+        node. The count is not kept between calls: a request that changes the
+        entries may be in flight at the same time.
+        """
         # Inlined contents are not filtered, so they count only without queries.
         if (contents := self._inlined_contents()) and not self._queries:
             return len(contents)
-        if (length := self._length_from_cache()) is not None:
-            return length
         builder = self._children_search_builder
         content = (await self.context.send(builder.draft_request_count())).json()
-        return self._cache_length(builder.parse_response_count(content))
+        return builder.parse_response_count(content)
 
     async def __aiter__(self) -> AsyncIterator[str]:
         async for key in self.keys():
@@ -110,7 +113,6 @@ class AsyncContainer(CommonContainer, AsyncBaseClient):
                 include_data_sources=not keys_only and self._include_data_sources,
             )
             content = (await self.context.send(draft)).json()
-            self._cache_length(builder.parse_response_count(content))
             yield [(item["id"], item) for item in content["data"]]
             next_page_url = content["links"]["next"]
 
@@ -282,20 +284,14 @@ class AsyncContainer(CommonContainer, AsyncBaseClient):
 
         See the synchronous `Container.delete_contents` for parameters.
         """
-        self._cached_len = None
         if keys is None:
             keys = [key async for key in self.keys()]
         keys = [keys] if isinstance(keys, str) else keys
-        try:
-            for key in set(keys):
-                draft = draft_request_delete_node(
-                    self.uri, key, recursive=recursive, external_only=external_only
-                )
-                await self.context.send(draft)
-        finally:
-            # A `len()` that overlapped the deletions may have cached a count
-            # from before they took effect.
-            self._cached_len = None
+        for key in set(keys):
+            draft = draft_request_delete_node(
+                self.uri, key, recursive=recursive, external_only=external_only
+            )
+            await self.context.send(draft)
         return self
 
     async def new(
@@ -317,7 +313,6 @@ class AsyncContainer(CommonContainer, AsyncBaseClient):
         write_array
         create_container
         """
-        self._cached_len = None
         create_recipe = CreateNodeRecipe.for_new_node(
             self.uri,
             self.path_parts,
@@ -336,27 +331,22 @@ class AsyncContainer(CommonContainer, AsyncBaseClient):
         # single-attempt (`RetryPolicy.NONE`): the create flow owns its
         # retries, tracking state across attempts.
         may_have_reached_server = False
-        try:
-            async for attempt in retry_context(should_retry):
-                with attempt:
-                    try:
-                        content = (await self.context.send(create_recipe.draft)).json()
-                    except Exception as exc:
-                        if create_recipe.should_try_adopt(exc, may_have_reached_server):
-                            existing = await self._adopt_after_retried_create_conflict(
-                                create_recipe
-                            )
-                            if existing is not None:
-                                return existing
-                        may_have_reached_server = (
-                            may_have_reached_server
-                            or create_recipe.request_may_have_reached_server(exc)
+        async for attempt in retry_context(should_retry):
+            with attempt:
+                try:
+                    content = (await self.context.send(create_recipe.draft)).json()
+                except Exception as exc:
+                    if create_recipe.should_try_adopt(exc, may_have_reached_server):
+                        existing = await self._adopt_after_retried_create_conflict(
+                            create_recipe
                         )
-                        raise
-        finally:
-            # A `len()` that overlapped the create may have cached the count
-            # from before the node existed.
-            self._cached_len = None
+                        if existing is not None:
+                            return existing
+                    may_have_reached_server = (
+                        may_have_reached_server
+                        or create_recipe.request_may_have_reached_server(exc)
+                    )
+                    raise
 
         item = create_recipe.merge(content)
         return client_for_item(
@@ -675,12 +665,10 @@ class AsyncDeepSearchResults(CommonDeepSearchResults):
         return f"<{type(self).__name__}>"
 
     async def len(self) -> int:
-        "The number of results."
-        if (length := self._length_from_cache()) is not None:
-            return length
+        "The number of results. Each call asks the server."
         draft = self._pages_builder.draft_request_count()
         content = (await self.context.send(draft)).json()
-        return self._cache_length(self._pages_builder.parse_response_count(content))
+        return self._pages_builder.parse_response_count(content)
 
     async def items(
         self, page_size: int | None = None
@@ -691,7 +679,6 @@ class AsyncDeepSearchResults(CommonDeepSearchResults):
         while next_page_url is not None:
             draft = self._pages_builder.draft_request_read_page(next_page_url)
             content = (await self.context.send(draft)).json()
-            self._cache_length(self._pages_builder.parse_response_count(content))
             for item in content["data"]:
                 yield (
                     self._result_key(item),

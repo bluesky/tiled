@@ -360,14 +360,17 @@ async def test_page_size_must_be_positive(aclient, page_size):
         [key async for key in results.keys(page_size=page_size)]
 
 
-async def test_len_after_delete_contents(aclient):
+async def test_len_asks_the_server_each_time(aclient):
     container = await aclient.create_container("emptied")
     for i in range(3):
         await container.create_container(f"c{i}")
     assert await container.len() == 3
-    # Listing the keys to delete caches a count; it must not outlive them.
+    # No count is kept: not the one above, and not the one that comes with
+    # the keys that `delete_contents` lists.
     await container.delete_contents(external_only=False)
-    assert await container.len() == 0
+    with record_history() as history:
+        assert await container.len() == 0
+    assert len(history.requests) == 1
 
 
 async def test_client_classes_are_exported_lazily():

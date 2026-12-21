@@ -85,7 +85,6 @@ class AsyncBaseClient(CommonBaseClient):
         drop_revision: bool = False,
     ) -> None:
         "EXPERIMENTAL: Patch metadata using a JSON patch or a merge patch."
-        self._cached_len = None
         draft = draft_request_patch_metadata(
             self.uri,
             content_type=content_type,
@@ -107,7 +106,6 @@ class AsyncBaseClient(CommonBaseClient):
         drop_revision: bool = False,
     ) -> None:
         "EXPERIMENTAL: Replace metadata entirely."
-        self._cached_len = None
         draft = draft_request_replace_metadata(
             self.uri,
             metadata=metadata,
@@ -155,7 +153,6 @@ class AsyncBaseClient(CommonBaseClient):
         external_only : bool, optional
             If True, only delete externally-managed data. Defaults to True.
         """
-        self._cached_len = None
         draft = draft_request_delete_node(
             self.uri, recursive=recursive, external_only=external_only
         )
