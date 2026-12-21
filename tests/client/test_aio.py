@@ -10,6 +10,7 @@ import contextlib
 import gc
 import logging
 import pickle
+import types
 import warnings
 
 import dask.array
@@ -58,61 +59,52 @@ async def test_context_not_picklable(aclient):
         pickle.dumps(aclient.context)
 
 
-async def test_array_split_read_is_concurrent(aclient, monkeypatch):
-    expected = rng.random(1000)
-    await aclient.write_array(expected, key="large")
-    ac = await aclient.lookup("large")
-    # Force a multi-request read, split along chunk boundaries.
-    monkeypatch.setattr(AsyncArrayClient, "RESPONSE_BYTESIZE_LIMIT", 800)
-
-    # Count the requests, and how many are in flight at once.
-    in_flight = peak = total = 0
-    real_request = aclient.context.http_client.request
+def count_requests(monkeypatch, http_client, delay=0):
+    "Count the requests of an HTTP client: the total, and the most in flight at once."
+    counts = types.SimpleNamespace(total=0, in_flight=0, peak=0)
+    real_request = http_client.request
 
     async def counting_request(*args, **kwargs):
-        nonlocal in_flight, peak, total
-        total += 1
-        in_flight += 1
-        peak = max(peak, in_flight)
+        counts.total += 1
+        counts.in_flight += 1
+        counts.peak = max(counts.peak, counts.in_flight)
         try:
+            await asyncio.sleep(delay)
             return await real_request(*args, **kwargs)
         finally:
-            in_flight -= 1
+            counts.in_flight -= 1
 
-    monkeypatch.setattr(aclient.context.http_client, "request", counting_request)
-    actual = await ac.read()
-    numpy.testing.assert_array_equal(actual, expected)
-    assert total > 1  # the read was split
-    assert peak > 1  # and the parts were fetched concurrently
+    monkeypatch.setattr(http_client, "request", counting_request)
+    return counts
 
 
-async def test_read_returns_a_writeable_array(aclient, monkeypatch):
-    await aclient.write_array(numpy.arange(100.0), key="writeable")
-    ac = await aclient.lookup("writeable")
-    # One request, then several: the result is writeable either way.
-    assert (await ac.read()).flags.writeable
-    monkeypatch.setattr(AsyncArrayClient, "RESPONSE_BYTESIZE_LIMIT", 200)
-    assert (await ac.read()).flags.writeable
+async def test_array_read_in_one_request_and_split(aclient, monkeypatch):
+    expected = rng.random(1000)
+    ac = await aclient.write_array(expected, key="large")
+    counts = count_requests(monkeypatch, aclient.context.http_client)
+    whole = await ac.read()
+    assert counts.total == 1
+    # A read above the size limit is split along chunk boundaries, and the
+    # parts are fetched concurrently.
+    monkeypatch.setattr(AsyncArrayClient, "RESPONSE_BYTESIZE_LIMIT", 800)
+    split = await ac.read()
+    assert counts.total > 2
+    assert counts.peak > 1
+    # The result is the same, and writeable, either way.
+    for actual in (whole, split):
+        numpy.testing.assert_array_equal(actual, expected)
+        assert actual.flags.writeable
 
 
-async def test_zero_size_read_makes_no_request(aclient, monkeypatch):
+async def test_zero_size_read_makes_no_request(aclient):
     # NB: a zero-size array cannot currently be *created* on zarr-backed
     # storage (zarr >= 3.3 rejects zero-size chunks), so one is produced
     # here by slicing a normal array down to zero.
-    await aclient.write_array(rng.random((3, 5)), key="sliced_to_zero")
-    ac = await aclient.lookup("sliced_to_zero")
-    sent = []
-    real_send = aclient.context.send
-
-    async def counting_send(draft):
-        sent.append(draft)
-        return await real_send(draft)
-
-    monkeypatch.setattr(aclient.context, "send", counting_send)
-    actual = await ac.read(numpy.s_[0:0, :])
+    ac = await aclient.write_array(rng.random((3, 5)), key="sliced_to_zero")
+    with record_history() as history:
+        actual = await ac.read(numpy.s_[0:0, :])
     assert actual.shape == (0, 5)
-    assert actual.size == 0
-    assert sent == []  # the empty result was constructed locally
+    assert history.requests == []  # the empty result was constructed locally
 
 
 async def test_container_iteration_and_len(aclient):
@@ -430,25 +422,6 @@ async def test_default_headers_and_proxies_match_the_sync_client(monkeypatch):
         )
 
 
-async def test_retries_are_logged(aclient, monkeypatch, retries_enabled, caplog):
-    context = aclient.context
-    real_send_once = context._send_once
-    attempts = 0
-
-    async def fail_once(draft):
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise httpx.ConnectError("unsent")
-        return await real_send_once(draft)
-
-    monkeypatch.setattr(context, "_send_once", fail_once)
-    with caplog.at_level(logging.DEBUG, logger="tiled.client"):
-        await context.send(RequestDraft("GET", str(context.api_uri)))
-    assert "Attempt 1 failed" in caplog.text
-    assert "Retrying (attempt 2)" in caplog.text
-
-
 async def test_invalid_arguments_are_rejected_before_any_request(aclient, monkeypatch):
     async def no_probe(uri, timeout):
         raise AssertionError("The server must not be contacted.")
@@ -576,7 +549,13 @@ async def test_connect_over_http(http_server, monkeypatch):
     ],
 )
 async def test_send_follows_the_retry_policy(
-    aclient, monkeypatch, retries_enabled, retry_policy, make_failure, expected_attempts
+    aclient,
+    monkeypatch,
+    retries_enabled,
+    caplog,
+    retry_policy,
+    make_failure,
+    expected_attempts,
 ):
     context = aclient.context
     real_send_once = context._send_once
@@ -591,12 +570,18 @@ async def test_send_follows_the_retry_policy(
 
     monkeypatch.setattr(context, "_send_once", fail_once)
     draft = RequestDraft("GET", str(context.api_uri), retry_policy=retry_policy)
-    if expected_attempts == 1:
-        with pytest.raises(httpx.HTTPError):
-            await context.send(draft)
-    else:
-        assert (await context.send(draft)).status_code == 200
+    retried = expected_attempts == 2
+    with caplog.at_level(logging.DEBUG, logger="tiled.client"):
+        if retried:
+            assert (await context.send(draft)).status_code == 200
+        else:
+            with pytest.raises(httpx.HTTPError):
+                await context.send(draft)
     assert attempts == expected_attempts
+    # A retry is logged, after the failed attempt that caused it.
+    assert ("Retrying (attempt 2)" in caplog.text) == retried
+    if retried:
+        assert "Attempt 1 failed" in caplog.text
 
 
 async def test_gather_bounds_concurrency_and_keeps_order():
@@ -651,7 +636,8 @@ async def test_gather_cancels_the_others_when_one_fails():
         assert asyncio.all_tasks() == before
 
 
-async def test_gather_starts_nothing_after_a_failure():
+@pytest.mark.parametrize("collect", [iter, list], ids=["generator", "list"])
+async def test_gather_starts_nothing_after_a_failure(collect):
     async with AsyncContext("http://example.org/api/v1", max_connections=2) as context:
         started = []
 
@@ -665,48 +651,33 @@ async def test_gather_starts_nothing_after_a_failure():
                 # A job that suppresses its cancellation hands its slot back.
                 return
 
-        with pytest.raises(RuntimeError, match="job 0 failed"):
-            await context.gather(job(index) for index in range(6))
-        assert sorted(started) == [0, 1]
-
-        # Coroutines that exist already but never run are closed. Otherwise
-        # Python warns that they were never awaited.
-        started.clear()
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             with pytest.raises(RuntimeError, match="job 0 failed"):
-                await context.gather([job(index) for index in range(6)])
+                # A generator creates each coroutine as a slot frees up. In a
+                # list they all exist beforehand. Nothing else may refer to
+                # the list, so that its coroutines are destroyed below.
+                await context.gather(collect(job(index) for index in range(6)))
             # Let the loop drop its references to the finished workers, so
             # that the coroutines are destroyed while warnings are recorded.
             for _ in range(3):
                 await asyncio.sleep(0)
                 gc.collect()
         assert sorted(started) == [0, 1]
+        # Coroutines that never run are closed. Otherwise Python warns that
+        # they were never awaited.
         assert not [w for w in caught if "never awaited" in str(w.message)]
 
 
 async def test_send_is_bounded_by_max_connections(app, monkeypatch):
     context = AsyncContext(IN_PROCESS_APP_URI, app=app, max_connections=2)
     async with context:
-        in_flight = peak = 0
-        real_request = context.http_client.request
-
-        async def counting_request(*args, **kwargs):
-            nonlocal in_flight, peak
-            in_flight += 1
-            peak = max(peak, in_flight)
-            try:
-                await asyncio.sleep(0.01)
-                return await real_request(*args, **kwargs)
-            finally:
-                in_flight -= 1
-
-        monkeypatch.setattr(context.http_client, "request", counting_request)
+        counts = count_requests(monkeypatch, context.http_client, delay=0.01)
         draft = RequestDraft("GET", str(context.api_uri))
         # Plain `asyncio.gather` starts all ten at once; the context holds
         # all but two back.
         await asyncio.gather(*(context.send(draft) for _ in range(10)))
-        assert peak == 2
+        assert counts.peak == 2
 
 
 class FakeApp:

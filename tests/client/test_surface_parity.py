@@ -65,22 +65,12 @@ SYNC_ONLY = {
         "values_indexer",
         "write_dataframe",
     },
-    "dataframe": set(),
     "sparse": {"read_block", "write_block"},
-    "awkward": set(),
     "ragged": {"write_block"},
-    "bytes": set(),
-    "deep_search_results": set(),
 }
 ASYNC_ONLY = {
-    "array": set(),
     # Explicit coroutines replacing the Mapping dunders.
     "container": {"len", "lookup"},
-    "dataframe": set(),
-    "sparse": set(),
-    "awkward": set(),
-    "ragged": set(),
-    "bytes": set(),
     "deep_search_results": {"len", "lookup"},
 }
 # Methods that both twins have, with deliberately different parameters.
@@ -120,9 +110,9 @@ def test_surface_parity(family):
     sync_cls, async_cls = TWINS[family]
     sync_surface = public_surface(sync_cls)
     async_surface = public_surface(async_cls)
-    expected_sync_only = (CUT_FROM_ASYNC & sync_surface) | SYNC_ONLY[family]
+    expected_sync_only = (CUT_FROM_ASYNC & sync_surface) | SYNC_ONLY.get(family, set())
     assert sync_surface - async_surface == expected_sync_only
-    assert async_surface - sync_surface == ASYNC_ONLY[family]
+    assert async_surface - sync_surface == ASYNC_ONLY.get(family, set())
 
 
 @pytest.mark.parametrize("family", list(TWINS))
