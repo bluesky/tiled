@@ -6,6 +6,7 @@ Persistent stores are being developed externally to the tiled package.
 
 import base64
 import collections
+import concurrent.futures
 import json
 import math
 import os
@@ -1520,3 +1521,16 @@ def test_append_partition_retry_policy(
         result = client["t"].read()
         assert len(result) == 3
         assert list(result["x"]) == [1, 2, 3]
+
+
+def test_concurrent_creates(tree):
+    "Requests that overlap each run in a database transaction of their own."
+    with Context.from_app(build_app(tree)) as context:
+        client = from_context(context)
+        keys = [f"k{i}" for i in range(32)]
+        with concurrent.futures.ThreadPoolExecutor(16) as executor:
+            nodes = list(
+                executor.map(lambda key: client.write_array([1], key=key), keys)
+            )
+        assert [node.item["id"] for node in nodes] == keys
+        assert sorted(client) == sorted(keys)

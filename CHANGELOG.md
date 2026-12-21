@@ -96,6 +96,11 @@ Write the date in place of the "Unreleased" in the case a new version is release
 - `from_context` with `node_path_parts`, `from_uri` with the URI of a node,
   and `parent` work for a node whose path holds characters that have a
   meaning in a URL, such as `#` or `?`.
+- Requests that overlap on an in-memory SQLite catalog (or authentication
+  database) each run in a transaction of their own. They used to share one
+  connection, so a commit or rollback of one request applied to the
+  half-finished work of the others: concurrent creates failed, lost nodes, or
+  answered with another request's node.
 
 ### Maintenance
 

@@ -6,7 +6,7 @@ from fastapi import Depends
 from sqlalchemy import event
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
-from sqlalchemy.pool import AsyncAdaptedQueuePool, StaticPool
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from ..server.settings import DatabaseSettings, Settings, get_settings
 from ..utils import ensure_specified_sql_driver, safe_json_dump, sanitize_uri
@@ -22,11 +22,16 @@ _connection_pools: dict[DatabaseSettings, AsyncEngine] = {}
 
 def open_database_connection_pool(database_settings: DatabaseSettings) -> AsyncEngine:
     if is_memory_sqlite(database_settings.uri):
+        # An in-memory SQLite database lives in one connection. A connection
+        # runs one transaction at a time, so the pool lends it to one session
+        # at a time and the other sessions wait for it.
         engine = create_async_engine(
             ensure_specified_sql_driver(database_settings.uri),
             echo=DEFAULT_ECHO,
             json_serializer=json_serializer,
-            poolclass=StaticPool,
+            poolclass=AsyncAdaptedQueuePool,
+            pool_size=1,
+            max_overflow=0,
         )
     else:
         engine = create_async_engine(
