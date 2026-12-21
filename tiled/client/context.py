@@ -713,6 +713,7 @@ class Context:
         # Ensure that HTTPS is used if available
         # Logic will follow only one redirect, it is intended ONLY to toggle HTTPS.
         # The redirect will be followed only if the netloc host is identical to the original.
+        # The probe is sent without the query, which may hold an API key.
         if uri.scheme == "http":
             probe_timeout = (
                 httpx.Timeout(**DEFAULT_TIMEOUT_PARAMS) if timeout is None else timeout
@@ -720,12 +721,14 @@ class Context:
             for attempt in retry_context():
                 with attempt:
                     response_from_http = httpx.get(
-                        uri, timeout=probe_timeout, trust_env=trust_env
+                        uri.copy_with(query=None),
+                        timeout=probe_timeout,
+                        trust_env=trust_env,
                     )
             if response_from_http.is_redirect:
                 redirect_uri = httpx.URL(response_from_http.headers["location"])
                 if redirect_uri.scheme == "https" and redirect_uri.host == uri.host:
-                    uri = redirect_uri
+                    uri = redirect_uri.copy_with(query=uri.query)
         api_uri, node_path_parts = split_node_uri(uri)
         context = cls(
             api_uri,

@@ -129,6 +129,8 @@ Write the date in place of the "Unreleased" in the case a new version is release
 - `CompositeClient.read(variables=[])` returned every table column instead
   of an empty dataset. A table none of whose columns is requested is not
   downloaded, and each array is looked up once, not twice.
+- An API key given in the query of a plain-HTTP URI (`?api_key=...`) is not
+  sent with the request that checks whether the server offers HTTPS.
 - Requests that overlap on an in-memory SQLite catalog (or authentication
   database) each run in a transaction of their own. They used to share one
   connection, so a commit or rollback of one request applied to the
