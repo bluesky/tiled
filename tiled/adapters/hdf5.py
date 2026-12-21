@@ -503,6 +503,8 @@ class HDF5ArrayAdapter(ArrayAdapter):
 
     # The catalog may build this adapter with only the files that a read needs, if the
     # data source records how the array is split among its files: see `known_file_layouts`.
+    # A subclass that does not serve the arrays as they are in the files must set this
+    # to False.
     supports_lazy_assets = True
     lazy_assets_property = "chunks"
 
@@ -533,7 +535,8 @@ class HDF5ArrayAdapter(ArrayAdapter):
         chunks = [tuple(dim) for dim in properties.get("chunks") or ()]
         extents = list(properties.get("extents") or (chunks[0] if chunks else ()))
         if (
-            n_files < 2
+            not cls.supports_lazy_assets
+            or n_files < 2
             or not chunks
             or len(extents) != n_files
             or min(extents) < 1
@@ -557,10 +560,12 @@ class HDF5ArrayAdapter(ArrayAdapter):
         remaining = iter(chunks[0])
         for num_rows in extents:
             file_chunks: list[int] = []
-            while sum(file_chunks) < num_rows:
+            dealt = 0
+            while dealt < num_rows:
                 if (chunk := next(remaining, None)) is None:
                     return None
                 file_chunks.append(chunk)
+                dealt += chunk
             if tuple(file_chunks) != split_chunks(num_rows, file_chunks[0]):
                 return None
             file_layouts.append(
@@ -599,10 +604,10 @@ class HDF5ArrayAdapter(ArrayAdapter):
                 break
         else:
             return None
+        # Label each row with the file that holds it, and see which ones are selected.
+        files = numpy.repeat(numpy.arange(n_files), rows).reshape(shape[:ndim])
         selected = NDSlice(slice).expand_for_shape(shape)[:ndim]
-        selected_rows = NDSlice(*selected).flat_indices(shape[:ndim])
-        indices = numpy.searchsorted(numpy.cumsum(rows), selected_rows, side="right")
-        return tuple(numpy.unique(indices).tolist())
+        return tuple(numpy.unique(files[tuple(selected)]).tolist())
 
     @staticmethod
     def lazy_load_hdf5_array(
@@ -807,8 +812,8 @@ class HDF5ArrayAdapter(ArrayAdapter):
         structure = data_source.structure
         # The catalog may pass the list of `data_uris` itself, with only the ones that
         # it is about to read and None for the others. It does so only if
-        # `file_indices_for_slice` could tell which ones are needed, and it does so on
-        # the event loop: no file may be opened here in that case.
+        # `file_indices_for_slice` could tell which ones are needed. No other file is
+        # opened then: the attributes of the first one are left out.
         for_reading_only = data_uris is not None
         if data_uris is None:
             assets = data_source.assets
