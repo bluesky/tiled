@@ -117,7 +117,7 @@ all = [
     "starlette >=0.48.0",
     "strawberry-graphql[fastapi]>=0.315.3",
     "tifffile",
-    "uvicorn[standard]",
+    "uvicorn[standard] >=0.45",  # reset_contextvars
     "watchfiles",
     "xarray",
     "zarr",
@@ -202,7 +202,7 @@ minimal-server = [
     "redis",
     "sqlalchemy[asyncio] >=2",
     "starlette >=0.48.0",
-    "uvicorn[standard]",
+    "uvicorn[standard] >=0.45",  # reset_contextvars
     "zarr",
 ]
 # This is the "kichen sink" fully-featured server dependency set.
@@ -264,7 +264,7 @@ server = [
     "sqlalchemy[asyncio] >=2",
     "starlette >=0.48.0",
     "tifffile",
-    "uvicorn[standard]",
+    "uvicorn[standard] >=0.45",  # reset_contextvars
     "websockets",
     "xarray",
     "zarr",
