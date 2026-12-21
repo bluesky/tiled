@@ -557,10 +557,12 @@ class HDF5ArrayAdapter(ArrayAdapter):
         remaining = iter(chunks[0])
         for num_rows in extents:
             file_chunks: list[int] = []
-            while sum(file_chunks) < num_rows:
+            dealt = 0
+            while dealt < num_rows:
                 if (chunk := next(remaining, None)) is None:
                     return None
                 file_chunks.append(chunk)
+                dealt += chunk
             if tuple(file_chunks) != split_chunks(num_rows, file_chunks[0]):
                 return None
             file_layouts.append(
@@ -599,10 +601,10 @@ class HDF5ArrayAdapter(ArrayAdapter):
                 break
         else:
             return None
+        # Label each row with the file that holds it, and see which ones are selected.
+        files = numpy.repeat(numpy.arange(n_files), rows).reshape(shape[:ndim])
         selected = NDSlice(slice).expand_for_shape(shape)[:ndim]
-        selected_rows = NDSlice(*selected).flat_indices(shape[:ndim])
-        indices = numpy.searchsorted(numpy.cumsum(rows), selected_rows, side="right")
-        return tuple(numpy.unique(indices).tolist())
+        return tuple(numpy.unique(files[tuple(selected)]).tolist())
 
     @staticmethod
     def lazy_load_hdf5_array(
