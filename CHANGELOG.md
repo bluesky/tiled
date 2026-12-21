@@ -17,6 +17,12 @@ Write the date in place of the "Unreleased" in the case a new version is release
   refused, multicast addresses, and the reserved IPv4 ranges `192.0.0.0/24`,
   `198.18.0.0/15` and `240.0.0.0/4`.
 
+### Changed
+
+- The assets of a data source are registered together when a node is created
+  or its data source is updated: a constant number of statements for every 500
+  assets, instead of three statements and a check of the file system for each asset.
+
 ### Added
 
 - The Python client sends the trace context of the application (the
