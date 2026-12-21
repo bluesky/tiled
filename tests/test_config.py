@@ -185,6 +185,15 @@ def test_pydantic_config():
     Config.model_validate({"catalog": {"uri": "sqlite:///:memory:"}})
 
 
+def test_catalog_broker_configuration_is_passed_to_tree():
+    broker = "tiled.broker.user_subprocess_broker.worker:main"
+    config = Config.model_validate(
+        {"catalog": {"uri": "sqlite:///:memory:", "broker": broker}}
+    )
+
+    assert config.trees[0].args["broker"] == broker
+
+
 def test_catalog_adapters_by_mimetype_mapping():
     Config.model_validate(
         {

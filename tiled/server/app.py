@@ -45,6 +45,12 @@ from ..access_control.protocols import AccessPolicy
 from ..access_control.scopes import ScopeName
 from ..adapters.utils import ColumnMismatchError
 from ..authenticators import ProxiedOIDCAuthenticator
+from ..broker._brokers import (
+    BrokerNotFoundError,
+    BrokerPermissionError,
+    BrokerUnsupportedError,
+)
+from ..broker.policy import BrokerRequestContextMiddleware
 from ..catalog.adapter import WouldDeleteData
 from ..config import (
     Authentication,
@@ -469,6 +475,15 @@ def build_app(
             },
         )
 
+    @app.exception_handler(BrokerUnsupportedError)
+    async def broker_unsupported_error_handler(
+        request: Request, exc: BrokerUnsupportedError
+    ):
+        return JSONResponse(
+            status_code=501,
+            content={"detail": str(exc)},
+        )
+
     @app.exception_handler(WouldDeleteData)
     async def would_delete_data_exception_handler(
         request: Request, exc: WouldDeleteData
@@ -508,6 +523,26 @@ def build_app(
         return JSONResponse(
             status_code=HTTP_422_UNPROCESSABLE_CONTENT,
             content={"detail": exc.args[0]},
+        )
+
+    # Translate broker failures without changing how unrelated filesystem
+    # errors from ordinary in-process routes are handled.
+    @app.exception_handler(BrokerPermissionError)
+    async def broker_permission_error_handler(
+        request: Request, exc: BrokerPermissionError
+    ):
+        return JSONResponse(
+            status_code=HTTP_403_FORBIDDEN,
+            content={"detail": str(exc) or "Permission denied"},
+        )
+
+    @app.exception_handler(BrokerNotFoundError)
+    async def broker_not_found_error_handler(
+        request: Request, exc: BrokerNotFoundError
+    ):
+        return JSONResponse(
+            status_code=HTTP_404_NOT_FOUND,
+            content={"detail": str(exc) or "Not found"},
         )
 
     # This list will be mutated when settings are processed at app startup.
@@ -1200,6 +1235,7 @@ def build_app(
         header_name="X-Tiled-Request-ID",
         generator=lambda: secrets.token_hex(8),
     )
+    app.add_middleware(BrokerRequestContextMiddleware)
 
     _setup_opentelemetry_tracing(app)
 
