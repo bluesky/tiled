@@ -45,6 +45,7 @@ from ..utils import (
     TiledResponse,
     _LoggingAttempt,
     handle_error,
+    inject_trace_context,
     resolve_api_key,
     should_retry,
     should_retry_if_unprocessed,
@@ -54,6 +55,11 @@ from ..utils import (
 # The URI under which an in-process app is addressed. The host is arbitrary:
 # requests never leave the process.
 IN_PROCESS_APP_URI = "http://local-tiled-app/api/v1"
+
+
+async def _inject_trace_context(request: httpx.Request) -> None:
+    "Send the trace context of the application, as the synchronous client does."
+    inject_trace_context(request)
 
 
 async def _log_request(request: httpx.Request) -> None:
@@ -176,7 +182,10 @@ class AsyncContext:
             headers=headers,
             timeout=timeout,
             follow_redirects=True,
-            event_hooks={"request": [_log_request], "response": [_log_response]},
+            event_hooks={
+                "request": [_inject_trace_context, _log_request],
+                "response": [_log_response],
+            },
             **client_kwargs,
         )
         self.max_connections = max_connections

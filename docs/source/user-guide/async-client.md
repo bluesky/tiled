@@ -169,6 +169,10 @@ A context belongs to the event loop it is used on. An in-process app
 Requests, responses and retries are reported to the `tiled.client` logger,
 as for the synchronous client (see `tiled.client.show_logs`).
 
+When the application records an OpenTelemetry trace, each request carries
+its trace context, as with the synchronous client (see {doc}`tracing`).
+This includes the requests of a fan-out.
+
 ## Registering a custom async client
 
 Just as packages can register custom synchronous clients under the
