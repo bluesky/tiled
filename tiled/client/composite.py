@@ -160,11 +160,13 @@ class CompositeClient(Container):
         # Table: always eager (npartitions fetches).
         # Awkward: always eager (1 fetch).
         total_fetches = 0
+        array_clients = {}  # looked up once, used for counting and for reading
+        table_columns = {}  # the requested columns of each table that has any
         for part, item in contents.items():
             sf = item["attributes"]["structure_family"]
             if sf in {StructureFamily.array, StructureFamily.sparse}:
                 if (variables is None) or (part in variables):
-                    array_client = self.base[part]
+                    array_client = array_clients[part] = self.base[part]
                     if isinstance(array_client, ArrayClient):
                         # Building the lazy read fetches nothing.
                         total_fetches += count_fetches(
@@ -176,8 +178,13 @@ class CompositeClient(Container):
             elif sf == StructureFamily.table:
                 structure = item["attributes"]["structure"]
                 columns = structure.get("columns", [])
-                requested = set(variables or columns).intersection(columns)
+                requested = [
+                    column
+                    for column in columns
+                    if (variables is None) or (column in variables)
+                ]
                 if requested:
+                    table_columns[part] = requested
                     total_fetches += structure.get("npartitions", 1)
 
         with self.context.tracking_progress(total=total_fetches):
@@ -202,7 +209,7 @@ class CompositeClient(Container):
                     StructureFamily.sparse,
                 }:
                     if (variables is None) or (part in variables):
-                        array_client = self.base[part]
+                        array_client = array_clients[part]
                         data_vars[part] = array_client.read()
                         array_dims[part] = array_client.dims
                 elif item["attributes"]["structure_family"] == StructureFamily.awkward:
@@ -230,11 +237,10 @@ class CompositeClient(Container):
                     # For now, greedily load tabular data. We cannot know the shape
                     # of the columns without reading them. Future work may enable
                     # this to be lazy.
-                    table_client = self.base[part]
-                    columns = set(variables or table_client.columns).intersection(
-                        table_client.columns
-                    )
-                    df = table_client.read(list(columns))
+                    columns = table_columns.get(part)
+                    if not columns:
+                        continue  # No column of this table is requested.
+                    df = self.base[part].read(columns)
                     if hasattr(df, "compute"):
                         df = df.compute()
                     for column in columns:
