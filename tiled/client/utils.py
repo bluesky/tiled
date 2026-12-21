@@ -1,4 +1,5 @@
 import builtins
+import importlib.util
 import logging
 import os
 import sys
@@ -79,6 +80,29 @@ def raise_for_status(response) -> None:
     error_type = error_types.get(status_class, "Invalid status code")
     message = message.format(response, error_type=error_type, lookup=lookup)
     raise httpx.HTTPStatusError(message, request=request, response=response)
+
+
+# Send the tracing context of the application with each request, if the OpenTelemetry
+# API is installed. `opentelemetry` is a namespace package shared by all
+# `opentelemetry-*` distributions, so check for the `propagate` module itself.
+if importlib.util.find_spec("opentelemetry") and importlib.util.find_spec(
+    "opentelemetry.propagate"
+):
+    from opentelemetry import propagate as _otel_propagate
+else:
+    _otel_propagate = None
+
+
+def inject_trace_context(request: httpx.Request) -> None:
+    """Request hook: send the trace context of the application with the request.
+
+    While the application records a trace (it has configured OpenTelemetry tracing
+    and a span is in progress), the request carries the `traceparent` header, so a
+    Tiled server with tracing enabled adds its spans to that trace instead of
+    starting one of its own for the request. Otherwise nothing is sent.
+    """
+    if _otel_propagate is not None:
+        _otel_propagate.inject(request.headers)
 
 
 def handle_error(response):

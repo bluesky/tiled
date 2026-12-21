@@ -5,6 +5,13 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 ## Unreleased
 
+### Added
+
+- The Python client sends the trace context of the application (the
+  `traceparent` header) with its requests when the application records an
+  OpenTelemetry trace, so a server with tracing enabled adds its spans to the
+  trace of the application instead of starting one per request.
+
 ### Fixed
 
 - The server handles each request in a fresh context (uvicorn's
