@@ -25,6 +25,30 @@ Write the date in place of the "Unreleased" in the case a new version is release
   keep-alive connection, a request could inherit the context of the previous
   request, so that its trace was recorded as part of the previous one.
 
+### Security
+
+- The GraphQL list queries `entities` and `links`, and the `outgoingLinks` and
+  `incomingLinks` of an entity, returned graph records to requests without the
+  `read:metadata` scope, including requests with no credentials at all to a
+  server that requires them. Without an access policy every record was
+  returned; with one, the records that the policy's tags allow. Affects
+  0.2.15 through 0.2.24. Reported by Zackary Loevseth.
+- The GraphQL mutations of existing records check the `write:metadata` scope
+  before looking up the record, so they no longer reveal whether it exists.
+  They also require `read:metadata`: as in the REST API, a record that the
+  requester may not read does not exist for them, so `updateEntity` and
+  `updateLink` return null and `deleteEntity` and `deleteLink` return false
+  (previously an error or, for a credential with `write:metadata` only, the
+  updated record), and `createLink` reports such an entity as not found.
+- Binding an entity to a catalog node (`nodePathParts` in `createEntity` and
+  `updateEntity`) requires `write:metadata` on that node, and a node that the
+  requester may not read is reported as not found. Previously any credential
+  with the `write:metadata` scope could attach entities to any node, where
+  everyone who can read the node sees them, and could tell from the error
+  whether a catalog path exists.
+- The GraphQL list queries reject a `limit` that is negative (which meant no
+  limit on SQLite) or greater than 1000, and a negative `offset`.
+
 ### Maintenance
 
 - Run the CI and documentation workflows on the `merge_group` event, so pull
