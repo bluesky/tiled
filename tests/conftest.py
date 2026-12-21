@@ -1,4 +1,5 @@
 import io
+import logging
 import os
 import secrets
 import sys
@@ -94,6 +95,43 @@ def reset_settings():
     """
     get_settings.cache_clear()
     yield
+
+
+@pytest.fixture(autouse=True)
+def restore_tiled_loggers():
+    """
+    Undo the changes that a test makes to the "tiled" loggers.
+
+    Logging configuration is global to the process. A server started with the
+    logging configuration of Tiled, as `SimpleTiledServer` does, gives the
+    "tiled" logger handlers of its own and stops it from propagating. A later
+    test on the same worker would then find no "tiled" records in `caplog`.
+    """
+
+    def own_handlers(logger):
+        # pytest attaches handlers of its own and removes them itself.
+        return [
+            h for h in logger.handlers if not type(h).__module__.startswith("_pytest.")
+        ]
+
+    logging.getLogger("tiled")  # so that the logger exists
+    saved = [
+        (logger, logger.level, logger.propagate, logger.disabled, own_handlers(logger))
+        for name, logger in list(logging.root.manager.loggerDict.items())
+        if name.split(".")[0] == "tiled" and isinstance(logger, logging.Logger)
+    ]
+    yield
+    for logger, level, propagate, disabled, handlers in saved:
+        logger.setLevel(level)
+        logger.propagate = propagate
+        logger.disabled = disabled
+        for handler in own_handlers(logger):
+            if handler not in handlers:
+                logger.removeHandler(handler)
+                handler.close()
+        for handler in handlers:
+            if handler not in logger.handlers:
+                logger.addHandler(handler)
 
 
 @pytest.fixture(autouse=True)
