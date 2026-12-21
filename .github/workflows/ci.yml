@@ -200,8 +200,18 @@ jobs:
       run: uv run pytest -v -n logical --durations=25
 
   container_canary:
-    name: Build and validate container
-    runs-on: ubuntu-latest
+    name: Build and validate container (${{ matrix.arch }})
+    # Build each platform on a native runner instead of emulating arm64
+    # with QEMU on an amd64 runner; the two jobs run in parallel.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
     - name: Checkout
       uses: actions/checkout@v7
@@ -209,9 +219,16 @@ jobs:
         fetch-depth: 0  # get full history for `git describe` to produce version
 
     - name: Install Container Canary
+      env:
+        CANARY_VERSION: v0.5.0
       run: |
-        curl -L https://github.com/NVIDIA/container-canary/releases/download/v0.2.1/canary_linux_amd64 > /usr/local/bin/canary
-        chmod +x /usr/local/bin/canary
+        cd "$RUNNER_TEMP"
+        asset=canary_linux_${{ matrix.arch }}
+        base=https://github.com/NVIDIA/container-canary/releases/download/$CANARY_VERSION
+        curl -fsSL "$base/$asset" -o "$asset"
+        curl -fsSL "$base/$asset.sha256sum" -o "$asset.sha256sum"
+        sha256sum --check --strict "$asset.sha256sum"
+        sudo install -m 0755 "$asset" /usr/local/bin/canary
 
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
@@ -225,27 +242,22 @@ jobs:
         TILED_VERSION=$(echo $TILED_VERSION | sed 's/-\([0-9]\+\)-g\([0-9a-f]\+\)/.dev\1+\2/')
         echo "TILED_VERSION=$TILED_VERSION" >> $GITHUB_OUTPUT
 
-    - name: Build Docker image on multiple arch
+    - name: Build Docker image
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
       with:
         context: .
         file: Containerfile
-        platforms: linux/amd64,linux/arm64
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
-        build-args: |
-          TILED_VERSION=${{ steps.version.outputs.TILED_VERSION }}
-
-    - name: Tag and load Docker image on single arch for testing (will use cache)
-      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
-      with:
-        context: .
-        file: Containerfile
+        platforms: linux/${{ matrix.arch }}
+        # Load the image into Docker so Container Canary can run it.
         load: true
         push: false
         tags: ${{ env.TEST_TAG }}
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
+        # One cache scope per platform, so the two jobs don't overwrite
+        # each other's cache in the shared default scope.
+        cache-from: type=gha,scope=container-${{ matrix.arch }}
+        cache-to: type=gha,mode=max,scope=container-${{ matrix.arch }}
+        build-args: |
+          TILED_VERSION=${{ steps.version.outputs.TILED_VERSION }}
 
     - name: Validate container
       run: |
