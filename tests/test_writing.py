@@ -1534,3 +1534,13 @@ def test_concurrent_creates(tree):
             )
         assert [node.item["id"] for node in nodes] == keys
         assert sorted(client) == sorted(keys)
+
+
+def test_len_after_delete_contents(tree):
+    with Context.from_app(build_app(tree)) as context:
+        client = from_context(context)
+        for i in range(3):
+            client.create_container(f"c{i}")
+        # The count that comes with the keys to delete is not the length.
+        client.delete_contents()
+        assert len(client) == 0

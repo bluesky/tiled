@@ -3,6 +3,7 @@ import math
 import pytest
 
 from tiled.client import Context, from_context, record_history
+from tiled.queries import Key
 from tiled.server.app import build_app
 from tiled.server.settings import get_settings
 
@@ -572,3 +573,26 @@ def test_listing_complete_when_count_is_lower_bound(
     assert actual == [str(i) for i in range(N)][:: sorting[1]]
     # No request is spent on an empty page past the end.
     assert len(history.requests) == math.ceil(N / page_size)
+
+
+@pytest.mark.parametrize(
+    "search, fetch_page",
+    [
+        ("search", lambda c: next(iter(c))),
+        ("search", repr),
+        ("search", lambda c: c.keys().first()),
+        ("search", lambda c: c.values().first()),
+        ("search", lambda c: c["3"]),
+        ("search_deep", lambda c: c.values().first()),
+    ],
+    ids=["iter", "repr", "keys", "values", "lookup", "deep"],
+)
+def test_len_is_exact_after_page_fetch(client, lower_bound_count, search, fetch_page):
+    "len() does not take the count from a page response, which may be a lower bound."
+    results = getattr(client, search)(Key("num") >= 0)  # matches all N entries
+    with record_history() as history:
+        fetch_page(results)
+    assert len(history.requests) == 1  # e.g. repr() does not ask for the length
+    with record_history() as history:
+        assert len(results) == N
+    assert len(history.requests) == 1

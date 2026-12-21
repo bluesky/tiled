@@ -255,8 +255,10 @@ class Container(CommonContainer, BaseClient, collections.abc.Mapping, IndexersMi
     def __len__(self):
         # If the contents of this node was provided in-line, there is an
         # implication that the contents are not expected to be dynamic. Used the
-        # count provided in the structure.
-        if contents := self.item["attributes"]["structure"]["contents"]:
+        # count provided in the structure. The in-lined contents are not
+        # filtered, so the count of search results comes from the server.
+        contents = self.item["attributes"]["structure"]["contents"]
+        if contents and not self._queries:
             return len(contents)
 
         if (length := self._length_from_cache()) is not None:
@@ -266,8 +268,10 @@ class Container(CommonContainer, BaseClient, collections.abc.Mapping, IndexersMi
         return self._cache_length(ChildrenSearchBuilder.parse_response_count(content))
 
     def __length_hint__(self):
-        # TODO The server should provide an estimated count.
-        # https://www.python.org/dev/peps/pep-0424/
+        # The count that came with a page of entries is good enough for a
+        # hint, and using it saves a request.
+        if (hint := self._length_hint_from_cache()) is not None:
+            return hint
         return len(self)
 
     def __iter__(self, _ignore_inlined_contents=False):
@@ -306,7 +310,6 @@ class Container(CommonContainer, BaseClient, collections.abc.Mapping, IndexersMi
                 key, include_data_sources=self._include_data_sources
             )
             content = self._send(draft).json()
-            self._cache_length(ChildrenSearchBuilder.parse_response_count(content))
             data = content["data"]
             if not data:
                 raise KeyError(key)
@@ -439,7 +442,7 @@ class Container(CommonContainer, BaseClient, collections.abc.Mapping, IndexersMi
                 direction=direction,
             )
             content = self._send(draft).json()
-            self._cache_length(ChildrenSearchBuilder.parse_response_count(content))
+            self._cache_length_hint(ChildrenSearchBuilder.parse_response_count(content))
             for item in content["data"]:
                 yield item["id"]
                 if stop is not None and next(item_counter) == stop - 1:
@@ -482,7 +485,7 @@ class Container(CommonContainer, BaseClient, collections.abc.Mapping, IndexersMi
                 direction=direction,
             )
             content = self._send(draft).json()
-            self._cache_length(ChildrenSearchBuilder.parse_response_count(content))
+            self._cache_length_hint(ChildrenSearchBuilder.parse_response_count(content))
             for item in content["data"]:
                 key = item["id"]
                 yield (
@@ -1413,7 +1416,6 @@ class DeepSearchResults(CommonDeepSearchResults, collections.abc.Mapping):
             content = send_request_draft(
                 self.context, self._pages_builder.draft_request_read_page(next_page_url)
             ).json()
-            self._cache_length(self._pages_builder.parse_response_count(content))
             for item in content["data"]:
                 key = self._result_key(item)
                 yield (

@@ -36,6 +36,9 @@ Write the date in place of the "Unreleased" in the case a new version is release
   surfaces it as-is, instead of rewriting URL-query phrasing into Python
   keyword phrasing. Against servers older than this release, the client
   now shows the server's original ("Use ?extend=true ...") message.
+- `len()` of a container asks the server for the count, also right after
+  entries were listed. The count that comes with a page of entries may be a
+  lower bound, so it is used only for the approximate count in the `repr`.
 - The server gives no `next` link for a page requested with `page[limit]=0`.
   The link used to point at the same empty page.
 
@@ -104,6 +107,13 @@ Write the date in place of the "Unreleased" in the case a new version is release
   `delete_contents()` on a sorted container left entries behind. The server
   built the `next` link from a count that is only a lower bound for such
   containers. It reads one entry past the page instead.
+- `len()` of a container with more than `exact_count_limit` entries returned
+  101 for one second after its keys were listed or its `repr` was shown.
+  `len()` of search results returned 0 or 1 for one second after a key was
+  looked up in them, and the number of deleted entries after
+  `delete_contents()` without keys.
+- `len()` of search results on a node whose contents come in-line (an xarray
+  dataset) counted all the contents, not the results.
 - Requests that overlap on an in-memory SQLite catalog (or authentication
   database) each run in a transaction of their own. They used to share one
   connection, so a commit or rollback of one request applied to the
