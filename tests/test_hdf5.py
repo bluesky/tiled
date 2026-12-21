@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import numpy
 import pytest
+from starlette.status import HTTP_503_SERVICE_UNAVAILABLE
 
 from tiled.adapters import hdf5 as hdf5_adapters
 from tiled.adapters.hdf5 import HDF5Adapter, HDF5ArrayAdapter
@@ -16,6 +17,8 @@ from tiled.structures.core import StructureFamily
 from tiled.structures.data_source import Asset, DataSource, Management
 from tiled.utils import BrokenLink, ensure_uri, path_from_uri, safe_json_dump
 from tiled.utils import tree as tree_util
+
+from .utils import fail_with_status_code
 
 
 @pytest.fixture(scope="module")
@@ -935,3 +938,67 @@ def test_files_opened_and_closed(example_files_with_chunked_arrays, swmr):
 
     h5py.File(file_paths[0], "r", swmr=not swmr).close()
     h5py.File(file_paths[1], "r", swmr=not swmr).close()
+
+
+@pytest.mark.parametrize("chunk_rows", [None, 2])
+def test_only_the_files_that_are_read_are_opened(tmp_path, chunk_rows):
+    """
+    If a data source records the chunks of the array as it is stored in its files, and
+    each file is one chunk along the first axis, an array spanning them is built without
+    opening them: only the files that hold the requested data are opened. If a file has
+    several chunks, they are all opened.
+    """
+    h5py = pytest.importorskip("h5py")
+    rows = [4, 6, 2]
+    arrays = [numpy.full((num_rows, 3), num) for num, num_rows in enumerate(rows)]
+    for num, array in enumerate(arrays):
+        with h5py.File(tmp_path / f"{num}.h5", "w") as file:
+            file.create_dataset(
+                "x", data=array, chunks=(chunk_rows, 3) if chunk_rows else None
+            )
+    data_uris = [ensure_uri(tmp_path / f"{num}.h5") for num in range(len(rows))]
+    expected = numpy.concatenate(arrays)
+    structure = HDF5Adapter.from_uris(*data_uris, dataset="x").structure()
+
+    catalog = in_memory(readable_storage=[str(tmp_path)])
+    with Context.from_app(build_app(catalog)) as context:
+        client = from_context(context)
+        array = client.new(
+            structure_family=StructureFamily.array,
+            data_sources=[
+                DataSource(
+                    mimetype="application/x-hdf5",
+                    assets=[
+                        Asset(
+                            data_uri=data_uri,
+                            is_directory=False,
+                            parameter="data_uris",
+                            num=num,
+                        )
+                        for num, data_uri in enumerate(data_uris)
+                    ],
+                    structure_family=StructureFamily.array,
+                    structure=structure,
+                    parameters={"dataset": "x"},
+                    properties={"chunks": structure.chunks},
+                    management=Management.external,
+                )
+            ],
+            key="x",
+        )
+        for slice_ in (0, numpy.s_[3:6], numpy.s_[-1, :2], ...):
+            with patch(
+                "tiled.adapters.hdf5.h5open", wraps=hdf5_adapters.h5open
+            ) as mock_h5open:
+                result = array[slice_]
+            numpy.testing.assert_array_equal(result, expected[slice_])
+            # Each element of the array is the number of the file that holds it
+            needed = range(len(rows)) if chunk_rows else numpy.unique(result)
+            opened = {call.args[0].name for call in mock_h5open.call_args_list}
+            assert opened == {f"{num}.h5" for num in needed}
+
+        # A file that is shorter than recorded, having just been written, is not ready.
+        with h5py.File(tmp_path / "0.h5", "w") as file:
+            file.create_dataset("x", data=arrays[0][:1])
+        with fail_with_status_code(HTTP_503_SERVICE_UNAVAILABLE):
+            array.read()

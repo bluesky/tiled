@@ -12,6 +12,12 @@ Write the date in place of the "Unreleased" in the case a new version is release
   links. `HDF5ArrayAdapter` no longer takes the `soft_link` argument or has
   the `soft_link` attribute, both added in v0.2.22: a link is an entry of the
   group that holds it, not a property of the array that it points to.
+- An array that spans several HDF5 files is read without opening every one of
+  them, if its data source has the `chunks` property (the chunks of the array
+  as it is stored in the files) and each file holds a single chunk along the
+  first axis. Only the files that hold the requested data are then opened, and
+  only their assets are loaded from the catalog. Otherwise the files are all
+  opened for every read, as before.
 
 ### Added
 
