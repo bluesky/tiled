@@ -5,6 +5,12 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 ## Unreleased
 
+### Changed
+
+- The assets of a data source are registered together when a node is created
+  or its data source is updated: a constant number of statements for every 500
+  assets, instead of three statements and a check of the file system for each asset.
+
 ### Added
 
 - The Python client sends the trace context of the application (the
