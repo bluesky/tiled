@@ -55,7 +55,10 @@ and `assets`, describes the format,  structure, and location of the data.
   to the Adapter
 - `properties` --- JSON object with additional properties of the native data format,
   such as compression type, chunking, column names, etc. These are not passed to the Adapter,
-  but are stored for informational purposes.
+  but are stored for informational purposes. Some Adapters use `chunks` (the chunks of
+  the array as it is stored in the files, whatever the shape and chunks of the structure)
+  and `extents` (the length of the array in each file) to read data that spans many
+  files without opening every file.
 - `management` --- enum indicating whether the data is registered `"external"` data
   or `"writable"` data managed by Tiled
 - `structure_family` --- enum of structure types (`"container"`, `"array"`, `"table"`, ...)
