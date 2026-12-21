@@ -1,7 +1,10 @@
+import math
+
 import pytest
 
 from tiled.client import Context, from_context, record_history
 from tiled.server.app import build_app
+from tiled.server.settings import get_settings
 
 N = 10  # number of items generated in sample
 
@@ -459,17 +462,19 @@ def test_plus_prefix_reverse_does_not_produce_malformed_sort(sorted_client):
     assert resp.status_code == 200, "'-id' (correct reversal of '+id') must be accepted"
 
 
-def test_limit_zero_returns_empty(sorted_client):
+@pytest.mark.parametrize("sort", [None, "letter"])
+def test_limit_zero_returns_empty(sorted_client, sort):
     """page[limit]=0 must return an empty page with no error, but still include links."""
     resp = sorted_client.context.http_client.get(
         sorted_client.uri.replace("/api/v1/metadata/", "/api/v1/search/"),
-        params={"page[limit]": 0},
+        params={"page[limit]": 0, "fields": ""} | ({"sort": sort} if sort else {}),
     )
     assert resp.status_code == 200
     body = resp.json()
     assert body["data"] == []
     assert "first" in body["links"]
-    assert "next" in body["links"]
+    # The next page would be this page again.
+    assert body["links"]["next"] is None
 
 
 def test_cursor_for_offset_past_end(sorted_client):
@@ -541,3 +546,29 @@ def test_slice_by_offset_has_next():
     result, next_offset = slice_by_offset(items, offset=0, limit=3)
     assert result == [1, 2, 3]
     assert next_offset == 3
+
+
+@pytest.fixture
+def lower_bound_count(client, monkeypatch):
+    """Make the server count at most 2 entries exactly.
+
+    The count in a page of the keys of `client` (N entries) is then a lower
+    bound, as it is for a container with more than 100 entries by default.
+    """
+    app = client.context.http_client.app
+    settings = app.dependency_overrides[get_settings]()
+    monkeypatch.setattr(settings, "exact_count_limit", 2)
+
+
+@pytest.mark.parametrize("sorting", [("", 1), ("num", 1), ("num", -1)], ids=str)
+@pytest.mark.parametrize("page_size", [1, 3, N])
+def test_listing_complete_when_count_is_lower_bound(
+    client, lower_bound_count, sorting, page_size
+):
+    "Every key is listed, in order, when the page count is only a lower bound."
+    keys = client.sort(sorting).keys().page_size(page_size)
+    with record_history() as history:
+        actual = [key for key in keys]
+    assert actual == [str(i) for i in range(N)][:: sorting[1]]
+    # No request is spent on an empty page past the end.
+    assert len(history.requests) == math.ceil(N / page_size)

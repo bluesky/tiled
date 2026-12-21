@@ -58,6 +58,14 @@ def test_sort(client, key, sorted_list):
     assert sorted_descending == list(reversed(sorted_list))
 
 
+def test_sorted_listing_in_several_pages(client):
+    by_letter = client.sort(("letter", 1))
+    expected = list(by_letter)  # one page
+    assert len(expected) > 3
+    assert list(by_letter.keys().page_size(3)) == expected
+    assert [key for key, _ in by_letter.items().page_size(3)] == expected
+
+
 def test_sort_two_columns(client):
     # Sort by (repeated) letter, then by number.
     client_sorted = client.sort(("repeated_letter", 1), ("number", 1))

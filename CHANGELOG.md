@@ -36,6 +36,8 @@ Write the date in place of the "Unreleased" in the case a new version is release
   surfaces it as-is, instead of rewriting URL-query phrasing into Python
   keyword phrasing. Against servers older than this release, the client
   now shows the server's original ("Use ?extend=true ...") message.
+- The server gives no `next` link for a page requested with `page[limit]=0`.
+  The link used to point at the same empty page.
 
 ### Removed
 
@@ -96,6 +98,12 @@ Write the date in place of the "Unreleased" in the case a new version is release
 - `from_context` with `node_path_parts`, `from_uri` with the URI of a node,
   and `parent` work for a node whose path holds characters that have a
   meaning in a URL, such as `#` or `?`.
+- A listing of keys in a non-default sort order was cut short when the
+  container holds more entries than `exact_count_limit` (100 by default):
+  `list(c.sort(("color", 1)))` returned 200 keys at most, and
+  `delete_contents()` on a sorted container left entries behind. The server
+  built the `next` link from a count that is only a lower bound for such
+  containers. It reads one entry past the page instead.
 - Requests that overlap on an in-memory SQLite catalog (or authentication
   database) each run in a transaction of their own. They used to share one
   connection, so a commit or rollback of one request applied to the
