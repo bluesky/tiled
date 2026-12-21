@@ -98,10 +98,23 @@ _STANDARD_BLOCKED_NETWORKS: list[ipaddress.IPv4Network | ipaddress.IPv6Network] 
     ipaddress.ip_network("169.254.0.0/16"),  # link-local / cloud metadata
     ipaddress.ip_network("100.64.0.0/10"),  # shared address space (CGNAT)
     ipaddress.ip_network("0.0.0.0/8"),  # "this" network
+    ipaddress.ip_network("192.0.0.0/24"),  # IETF protocol assignments
+    ipaddress.ip_network("198.18.0.0/15"),  # benchmarking of network devices
+    ipaddress.ip_network("224.0.0.0/4"),  # multicast
+    ipaddress.ip_network("240.0.0.0/4"),  # reserved, and limited broadcast
     ipaddress.ip_network("::1/128"),  # IPv6 loopback
     ipaddress.ip_network("::/128"),  # IPv6 unspecified
     ipaddress.ip_network("fc00::/7"),  # IPv6 unique local
     ipaddress.ip_network("fe80::/10"),  # IPv6 link-local
+    ipaddress.ip_network("ff00::/8"),  # IPv6 multicast
+]
+
+# The prefixes under which a NAT64 gateway reaches IPv4 hosts: the well-known one
+# (RFC 6052) and the one for local use (RFC 8215), with the IPv4 address in the last
+# 32 bits.
+_NAT64_NETWORKS = [
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
 ]
 
 
@@ -110,8 +123,8 @@ def _embedded_ipv4(
 ) -> ipaddress.IPv4Address | None:
     """The IPv4 address that an IPv6 address stands for, if any.
 
-    An IPv4-mapped (::ffff:a.b.c.d), IPv4-compatible (::a.b.c.d), 6to4 or
-    Teredo address reaches an IPv4 host, so it is judged as that host too.
+    An IPv4-mapped (::ffff:a.b.c.d), IPv4-compatible (::a.b.c.d), 6to4, Teredo
+    or NAT64 address reaches an IPv4 host, so it is judged as that host too.
     """
     if not isinstance(addr, ipaddress.IPv6Address):
         return None
@@ -122,6 +135,8 @@ def _embedded_ipv4(
     if addr.teredo is not None:
         return addr.teredo[1]
     if int(addr) >> 32 == 0:  # IPv4-compatible, deprecated but routable
+        return ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+    if any(addr in net for net in _NAT64_NETWORKS):
         return ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
     return None
 

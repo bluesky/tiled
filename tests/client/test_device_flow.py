@@ -291,6 +291,60 @@ def test_whoami_endpoint(
 
 
 @patch("tiled.authenticators.OIDCAuthenticator.decode_token")
+def test_provider_subject_need_not_be_a_uuid(
+    decode_token: MagicMock,
+    context,
+    tokens_response: dict[str, str],
+    tmp_path: Path,
+    decoded_token: dict[str, Any],
+):
+    # The provider's subject identifies the user to the provider, not to Tiled.
+    # It can be anything, such as an ORCID iD.
+    decoded_token = {**decoded_token, "sub": "0000-0002-1825-0097"}
+    decode_token.return_value = decoded_token
+    context._token_cache = tmp_path
+    TiledAuth(
+        context.server_info.authentication.links.refresh_session,
+        context.http_client.cookies["tiled_csrf"],
+        context._token_directory(),
+        context.client_id,
+    ).sync_tokens(tokens_response)
+    client = from_context(context)
+
+    assert client.context.whoami()["identities"][0]["id"] == decoded_token["sub"]
+    assert list(client) == []  # Requires a scope, so looks up the principal's roles.
+
+
+@patch("tiled.authenticators.OIDCAuthenticator.decode_token")
+def test_roles_apply_to_provider_tokens(
+    decode_token: MagicMock,
+    mock_oidc_server: MockRouter,
+    oidc_config: dict[str, Any],
+    tokens_response: dict[str, str],
+    tmp_path: Path,
+    decoded_token: dict[str, Any],
+):
+    # An admin is named by their identity at the provider. Their role's scopes,
+    # which the provider's token does not carry, must still be granted.
+    orcid = "0000-0002-1825-0097"
+    oidc_config["authentication"]["tiled_admins"] = [
+        {"provider": "keycloak_oidc", "id": orcid}
+    ]
+    decode_token.return_value = {**decoded_token, "sub": orcid}
+    with Context.from_app(build_app_from_config(oidc_config)) as context:
+        context._token_cache = tmp_path
+        TiledAuth(
+            context.server_info.authentication.links.refresh_session,
+            context.http_client.cookies["tiled_csrf"],
+            context._token_directory(),
+            context.client_id,
+        ).sync_tokens(tokens_response)
+        client = from_context(context)
+        principals = client.context.admin.list_principals()  # Needs the admin role.
+    assert [p["identities"][0]["id"] for p in principals] == [orcid]
+
+
+@patch("tiled.authenticators.OIDCAuthenticator.decode_token")
 def test_client_refresh(
     decode_token: MagicMock,
     context,

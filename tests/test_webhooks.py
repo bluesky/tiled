@@ -691,6 +691,13 @@ def test_ssrf_private_ip_rejected(http: httpx.Client) -> None:
         ("https://v6/hook", "::a9fe:a9fe"),  # IPv4-compatible metadata
         ("https://v6/hook", "2002:a9fe:a9fe::1"),  # 6to4 metadata
         ("https://v6/hook", "2001:0:0:0:0:0:5601:5601"),  # Teredo, metadata
+        ("https://v6/hook", "64:ff9b::a9fe:a9fe"),  # NAT64 metadata
+        ("https://v6/hook", "64:ff9b:1::a9fe:a9fe"),  # NAT64 for local use, metadata
+        ("https://reserved/hook", "192.0.0.8"),  # IETF protocol assignments
+        ("https://reserved/hook", "198.18.0.1"),  # benchmarking
+        ("https://reserved/hook", "224.0.0.1"),  # multicast
+        ("https://reserved/hook", "255.255.255.255"),  # limited broadcast
+        ("https://v6/hook", "ff02::1"),  # IPv6 multicast
     ],
 )
 def test_ssrf_check_blocks_private_ips(url: str, blocked_ip: str) -> None:
@@ -708,11 +715,16 @@ def test_ssrf_check_blocks_private_ips(url: str, blocked_ip: str) -> None:
             check_url_ssrf_safety(url)
 
 
-def test_ssrf_check_allows_public_ip() -> None:
+@pytest.mark.parametrize(
+    "public_ip",
+    ["93.184.216.34", "64:ff9b::5db8:d822"],  # the latter is the former through NAT64
+)
+def test_ssrf_check_allows_public_ip(public_ip: str) -> None:
     """check_url_ssrf_safety does not raise for a public IP."""
 
     def _fake(host, port, *args, **kwargs):
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+        family = socket.AF_INET6 if ":" in public_ip else socket.AF_INET
+        return [(family, socket.SOCK_STREAM, 6, "", (public_ip, 0))]
 
     with patch("tiled.server.webhooks.socket.getaddrinfo", side_effect=_fake):
         check_url_ssrf_safety("https://example.com/hook")  # must not raise

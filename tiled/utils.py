@@ -779,7 +779,12 @@ def node_repr(tree, sample) -> str:
             break
         out += ", " + sample_repr
         counter += 1
-    approx_len = operator.length_hint(tree)  # cheaper to compute than len(tree)
+    # A hint is cheaper to compute than len(tree). Ask for it directly,
+    # because operator.length_hint tries len(tree) first.
+    if hasattr(tree, "__length_hint__"):
+        approx_len = tree.__length_hint__()
+    else:
+        approx_len = operator.length_hint(tree)
     # Are there more in the tree that what we displayed above?
     if approx_len > counter:
         out += f", ...}} ~{approx_len} entries>"

@@ -229,10 +229,13 @@ def serve_directory(
     import uvicorn
 
     from ..client import from_uri as client_from_uri
+    from ..server.settings import UVICORN_DEFAULTS
 
     print_server_info(web_app, host=host, port=port, include_api_key=generated)
     log_config = _setup_log_config(log_config, log_timestamps)
-    config = uvicorn.Config(web_app, host=host, port=port, log_config=log_config)
+    config = uvicorn.Config(
+        web_app, host=host, port=port, log_config=log_config, **UVICORN_DEFAULTS
+    )
     server = uvicorn.Server(config)
 
     async def run_server():
@@ -527,8 +530,12 @@ or use an existing one:
 
     import uvicorn
 
+    from ..server.settings import UVICORN_DEFAULTS
+
     log_config = _setup_log_config(log_config, log_timestamps)
-    uvicorn.run(web_app, host=host, port=port, log_config=log_config)
+    uvicorn.run(
+        web_app, host=host, port=port, log_config=log_config, **UVICORN_DEFAULTS
+    )
 
 
 serve_app.command("catalog")(serve_catalog)
@@ -597,8 +604,12 @@ def serve_pyobject(
 
     import uvicorn
 
+    from ..server.settings import UVICORN_DEFAULTS
+
     log_config = _setup_log_config(log_config, log_timestamps)
-    uvicorn.run(web_app, host=host, port=port, log_config=log_config)
+    uvicorn.run(
+        web_app, host=host, port=port, log_config=log_config, **UVICORN_DEFAULTS
+    )
 
 
 @serve_app.command("demo")
@@ -625,7 +636,9 @@ def serve_demo(
 
     import uvicorn
 
-    uvicorn.run(web_app, host=host, port=port)
+    from ..server.settings import UVICORN_DEFAULTS
+
+    uvicorn.run(web_app, host=host, port=port, **UVICORN_DEFAULTS)
 
 
 @serve_app.command("config")
@@ -702,9 +715,10 @@ def serve_config(
     # Delay this import so that we can fail faster if config-parsing fails above.
 
     from ..server.app import build_app_from_config, logger, print_server_info
+    from ..server.settings import UVICORN_DEFAULTS
 
-    # Extract config for uvicorn.
-    uvicorn_kwargs = parsed_config.uvicorn
+    # Extract config for uvicorn; the configuration may override the defaults.
+    uvicorn_kwargs = {**UVICORN_DEFAULTS, **parsed_config.uvicorn}
     # If --host is given, it overrides host in config. Same for --port and --log-config.
     uvicorn_kwargs["host"] = host or uvicorn_kwargs.get("host", "127.0.0.1")
     if port is None:

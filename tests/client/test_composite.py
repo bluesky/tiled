@@ -10,7 +10,7 @@ import xarray
 from starlette.status import HTTP_409_CONFLICT
 
 from tiled.catalog import in_memory
-from tiled.client import Context, from_context
+from tiled.client import Context, from_context, record_history
 from tiled.client.composite import CompositeClient
 from tiled.client.container import Container
 from tiled.client.utils import ClientError
@@ -380,6 +380,35 @@ def test_read_selective(context_for_reading):
 
     assert isinstance(ds, xarray.Dataset)
     assert set(ds.data_vars) == {"arr1", "arr2", "A", "B", "sps"}
+
+
+@pytest.mark.parametrize(
+    "variables, parts, columns",
+    [
+        ([], [], []),
+        (["arr1"], ["arr1"], []),
+        (["A"], ["df1"], [["A"]]),
+        (["arr1", "C", "D"], ["arr1", "df2"], [["C", "D"]]),
+    ],
+    ids=["nothing", "array", "column", "array-and-columns"],
+)
+def test_read_fetches_only_the_requested_parts(
+    context_for_reading, variables, parts, columns
+):
+    client = from_context(context_for_reading)
+    with record_history() as history:
+        ds = client["x"].read(variables=variables)
+    assert set(ds.data_vars) == set(variables)
+    # Each requested part is looked up once and read. No other part is touched.
+    urls = [request.url for request in history.requests]
+    looked_up = [url.path.split("/")[-1] for url in urls if "/metadata/x/" in url.path]
+    assert sorted(looked_up) == parts
+    read = [url for url in urls if "/array/" in url.path or "/table/" in url.path]
+    assert sorted(url.path.split("/")[-1] for url in read) == parts
+    # Only the requested columns of a table are downloaded.
+    assert [
+        url.params.get_list("column") for url in read if "/table/" in url.path
+    ] == columns
 
 
 @pytest.mark.parametrize("dim0", ["time", "col1"])

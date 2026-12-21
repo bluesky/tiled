@@ -57,6 +57,8 @@ logger = logging.getLogger(__name__)
 # deep and expensive resolution. Introspection queries are exempt (the limiter
 # ignores them by default), so the GraphiQL "Docs" panel is unaffected.
 MAX_QUERY_DEPTH = 10
+# The most records a listing returns at once; clients page with `offset`.
+MAX_PAGE_SIZE = 1000
 
 # ---------------------------------------------------------------------------
 # JSON scalar — pass arbitrary dicts / lists / primitives through GraphQL
@@ -84,16 +86,26 @@ async def _resolve_node_binding(
 
     The provided node path is resolved to the id of an internal node in the catalog
     (so clients never handle catalog integer ids). Returns None when node_path_parts
-    is None (an unbound, external entity). Raises if the path names no existing node.
+    is None (an unbound, external entity).
+
+    An entity bound to a node shows up alongside it for everyone who can read the
+    node, so the requester must be allowed to write to the node. Raises if they are
+    not, or if the path names no existing node; a node that the requester can not
+    read does not exist for them, as in the REST API.
     """
     if node_path_parts is None:
         return None
     resolved = await _store(info).resolve_node_id(node_path_parts)
-    if resolved is None:
+    node_tags = (
+        None if resolved is None else await _store(info).get_node_access_tags(resolved)
+    )
+    access_tags = normalize_access_tags(node_tags or ())
+    if node_tags is None or not await _is_allowed(info, access_tags, "read:metadata"):
         raise GraphQLError(
             f"No catalog node found at path {node_path_parts!r}.",
             extensions={"code": "NODE_NOT_FOUND"},
         )
+    await _assert_allowed(info, access_tags, "write:metadata")
     return resolved
 
 
@@ -138,9 +150,36 @@ async def _effective_access_tags(info: Info, record: EntityRecord) -> AccessTags
     return normalize_access_tags(record.access_tags or ())
 
 
+async def _assert_link_endpoint(info: Info, id: strawberry.ID, role: str) -> None:
+    """
+    Raise unless the requester may link the entity, as the subject or object of a
+    link: this requires write access to it. As in the REST API, an entity that
+    they can not read does not exist for them.
+    """
+    record = await _store(info).get_entity(str(id))
+    if record is not None:
+        access_tags = await _effective_access_tags(info, record)
+    if record is None or not await _is_allowed(info, access_tags, "read:metadata"):
+        raise GraphQLError(f"{role} entity '{id}' not found")
+    await _assert_allowed(info, access_tags, "write:metadata")
+
+
 def _assert_authn_scope(info: Info, scope: str) -> None:
     if scope not in info.context["authn_scopes"]:
         raise GraphQLError("Not permitted")
+
+
+def _check_page(limit: int, offset: int) -> None:
+    "Reject a page that is out of bounds, e.g. a negative `limit` (no limit in SQLite)."
+    if not 0 <= limit <= MAX_PAGE_SIZE:
+        raise GraphQLError(
+            f"limit must be between 0 and {MAX_PAGE_SIZE}; use offset to get more.",
+            extensions={"code": "BAD_USER_INPUT"},
+        )
+    if offset < 0:
+        raise GraphQLError(
+            "offset must not be negative.", extensions={"code": "BAD_USER_INPUT"}
+        )
 
 
 async def _policy_access_filters(info: Info, scope: str) -> object:
@@ -152,6 +191,10 @@ async def _policy_access_filters(info: Info, scope: str) -> object:
     page of results after the fact (which would return fewer than `limit`
     rows even when more visible rows exist).
     """
+    # Object-level policy filters must not replace credential scope checks.
+    if scope not in info.context["authn_scopes"]:
+        return NO_ACCESS
+
     policy = info.context.get("access_policy")
     if policy is None or not hasattr(policy, "filters"):
         return []
@@ -250,6 +293,7 @@ class Entity:
         limit: int = 100,
         offset: int = 0,
     ) -> list[Link]:
+        _check_page(limit, offset)
         access_filters = await _policy_access_filters(info, "read:metadata")
         if access_filters is NO_ACCESS:
             return []
@@ -272,6 +316,7 @@ class Entity:
         limit: int = 100,
         offset: int = 0,
     ) -> list[Link]:
+        _check_page(limit, offset)
         access_filters = await _policy_access_filters(info, "read:metadata")
         if access_filters is NO_ACCESS:
             return []
@@ -428,6 +473,7 @@ class Query:
         limit: int = 100,
         offset: int = 0,
     ) -> list[Entity]:
+        _check_page(limit, offset)
         access_filters = await _policy_access_filters(info, "read:metadata")
         if access_filters is NO_ACCESS:
             return []
@@ -468,6 +514,7 @@ class Query:
         limit: int = 100,
         offset: int = 0,
     ) -> list[Link]:
+        _check_page(limit, offset)
         access_filters = await _policy_access_filters(info, "read:metadata")
         if access_filters is NO_ACCESS:
             return []
@@ -533,18 +580,8 @@ class Mutation:
     async def create_link(self, info: Info, input: CreateLinkInput) -> Link:
         _assert_authn_scope(info, "write:metadata")
         namespaces = await _namespaces(info)
-        subject = await _store(info).get_entity(str(input.subject_id))
-        if not subject:
-            raise GraphQLError(f"Subject entity '{input.subject_id}' not found")
-        await _assert_allowed(
-            info, await _effective_access_tags(info, subject), "write:metadata"
-        )
-        object_ = await _store(info).get_entity(str(input.object_id))
-        if not object_:
-            raise GraphQLError(f"Object entity '{input.object_id}' not found")
-        await _assert_allowed(
-            info, await _effective_access_tags(info, object_), "write:metadata"
-        )
+        await _assert_link_endpoint(info, input.subject_id, "Subject")
+        await _assert_link_endpoint(info, input.object_id, "Object")
         access_tags = await _init_access_tags(
             info,
             (
@@ -573,12 +610,16 @@ class Mutation:
         description="Delete an entity and all its attached links. Returns true if found."
     )
     async def delete_entity(self, info: Info, id: strawberry.ID) -> bool:
+        _assert_authn_scope(info, "write:metadata")
         record = await _store(info).get_entity(str(id))
         if not record:
             return False
-        await _assert_allowed(
-            info, await _effective_access_tags(info, record), "write:metadata"
-        )
+        access_tags = await _effective_access_tags(info, record)
+        # As in the REST API, an entity that the requester can not read does not
+        # exist for them.
+        if not await _is_allowed(info, access_tags, "read:metadata"):
+            return False
+        await _assert_allowed(info, access_tags, "write:metadata")
         deleted = await _store(info).delete_entity(str(id))
         if deleted:
             logger.info("Deleted entity id=%s", id)
@@ -588,12 +629,16 @@ class Mutation:
     async def update_entity(
         self, info: Info, id: strawberry.ID, input: UpdateEntityInput
     ) -> Entity | None:
+        _assert_authn_scope(info, "write:metadata")
         current = await _store(info).get_entity(str(id))
         if current is None:
             return None
-        await _assert_allowed(
-            info, await _effective_access_tags(info, current), "write:metadata"
-        )
+        current_access_tags = await _effective_access_tags(info, current)
+        # As in the REST API, an entity that the requester can not read does not
+        # exist for them (and the updated entity is returned).
+        if not await _is_allowed(info, current_access_tags, "read:metadata"):
+            return None
+        await _assert_allowed(info, current_access_tags, "write:metadata")
         # Resolve the requested node binding into a tri-state on the internal
         # node id: UNSET (leave), None (detach), or an int (bind).
         # node_path_parts is resolved to the id, so the store never sees a path.
@@ -645,12 +690,15 @@ class Mutation:
 
     @strawberry.mutation(description="Delete a single link. Returns true if found.")
     async def delete_link(self, info: Info, id: strawberry.ID) -> bool:
+        _assert_authn_scope(info, "write:metadata")
         record = await _store(info).get_link(str(id))
         if not record:
             return False
-        await _assert_allowed(
-            info, normalize_access_tags(record.access_tags), "write:metadata"
-        )
+        access_tags = normalize_access_tags(record.access_tags)
+        # A link that the requester can not read does not exist for them.
+        if not await _is_allowed(info, access_tags, "read:metadata"):
+            return False
+        await _assert_allowed(info, access_tags, "write:metadata")
         deleted = await _store(info).delete_link(str(id))
         if deleted:
             logger.info("Deleted link id=%s", id)
@@ -660,12 +708,15 @@ class Mutation:
     async def update_link(
         self, info: Info, id: strawberry.ID, input: UpdateLinkInput
     ) -> Link | None:
+        _assert_authn_scope(info, "write:metadata")
         current = await _store(info).get_link(str(id))
         if current is None:
             return None
-        await _assert_allowed(
-            info, normalize_access_tags(current.access_tags), "write:metadata"
-        )
+        current_access_tags = normalize_access_tags(current.access_tags)
+        # A link that the requester can not read does not exist for them.
+        if not await _is_allowed(info, current_access_tags, "read:metadata"):
+            return None
+        await _assert_allowed(info, current_access_tags, "write:metadata")
         namespaces = await _namespaces(info)
         access_tags = UNSET
         if input.access_tags is not UNSET:

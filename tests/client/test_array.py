@@ -21,7 +21,7 @@ from tiled.adapters.utils import (
     force_reshape,
 )
 from tiled.client import Context, from_context, record_history
-from tiled.client.array import ArrayClient
+from tiled.client.array import ArrayClient, DaskArrayClient
 from tiled.ndslice import NDSlice
 from tiled.serialization.array import as_buffer
 from tiled.server.app import build_app
@@ -194,6 +194,21 @@ def test_dask(context):
     assert numpy.array_equal(client.read().compute(), expected)
     assert numpy.array_equal(client.compute(), expected)
     assert numpy.array_equal(client[:].compute(), expected)
+    # The client that returns in-memory arrays has `compute` too.
+    assert numpy.array_equal(
+        from_context(context)["cube/tiny_cube"].compute(), expected
+    )
+
+
+def test_dask_slices_computed_together(context, monkeypatch):
+    # Each slice is split into several requests (one per frame). The two dask
+    # graphs must not share task names, or one slice is returned for both.
+    monkeypatch.setattr(DaskArrayClient, "RESPONSE_BYTESIZE_LIMIT", 300 * 400 * 8)
+    client = from_context(context, "dask")["cube/chunked"]
+    expected = numpy.asarray(cube_cases["chunked"])
+    first, second = dask.compute(client[:5], client[5:])
+    numpy.testing.assert_equal(first, expected[:5])
+    numpy.testing.assert_equal(second, expected[5:])
 
 
 def test_array_format_shape_from_cube(context):

@@ -27,6 +27,7 @@ from .utils import (
     MSGPACK_MIME_TYPE,
     StandaloneRetryIndicator,
     handle_error,
+    inject_trace_context,
     polling_retry_context,
     resolve_api_key,
     retry_context,
@@ -243,6 +244,7 @@ class Context:
                 follow_redirects=True,
                 auth=auth,
                 cookies=cookies,
+                event_hooks={"request": [inject_trace_context]},
             )
             # Do this in the setter to avoid being overwritten.
             client.headers = headers
@@ -271,6 +273,7 @@ class Context:
             client.headers = headers
             client.auth = auth
             client.cookies = cookies
+            client.event_hooks = {"request": [inject_trace_context]}
             # Do this in the setter to avoid being overwritten.
             client.follow_redirects = True
             client._transport = Transport(transport=client._transport, cache=cache)
@@ -447,6 +450,7 @@ class Context:
             headers=headers,
             follow_redirects=True,
             auth=auth,
+            event_hooks={"request": [inject_trace_context]},
         )
         self._token_cache = token_cache
         self._cache = cache
@@ -713,6 +717,7 @@ class Context:
         # Ensure that HTTPS is used if available
         # Logic will follow only one redirect, it is intended ONLY to toggle HTTPS.
         # The redirect will be followed only if the netloc host is identical to the original.
+        # The probe is sent without the query, which may hold an API key.
         if uri.scheme == "http":
             probe_timeout = (
                 httpx.Timeout(**DEFAULT_TIMEOUT_PARAMS) if timeout is None else timeout
@@ -720,12 +725,14 @@ class Context:
             for attempt in retry_context():
                 with attempt:
                     response_from_http = httpx.get(
-                        uri, timeout=probe_timeout, trust_env=trust_env
+                        uri.copy_with(query=None),
+                        timeout=probe_timeout,
+                        trust_env=trust_env,
                     )
             if response_from_http.is_redirect:
                 redirect_uri = httpx.URL(response_from_http.headers["location"])
                 if redirect_uri.scheme == "https" and redirect_uri.host == uri.host:
-                    uri = redirect_uri
+                    uri = redirect_uri.copy_with(query=uri.query)
         api_uri, node_path_parts = split_node_uri(uri)
         context = cls(
             api_uri,

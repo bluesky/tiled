@@ -18,6 +18,7 @@ from tiled.adapters.mapping import MapAdapter
 from tiled.client import Context, from_context, from_profile, from_uri, record_history
 from tiled.client.logger import hide_logs, show_logs
 from tiled.client.utils import retry_context
+from tiled.config import Authentication
 from tiled.profiles import load_profiles, paths
 from tiled.queries import Key
 from tiled.server.app import build_app
@@ -37,6 +38,43 @@ def test_configurable_max_connections():
     "max_connections is reflected in the semaphore on the Context."
     with Context.from_app(build_app(tree), max_connections=3) as context:
         assert context.max_connections == 3
+
+
+@pytest.mark.parametrize(
+    "location, expected_scheme",
+    [
+        # A server that serves HTTPS redirects plain HTTP to it.
+        ("https://example.org/api/v1/metadata/a/b", "https"),
+        # A redirect to another host is not an upgrade.
+        ("https://elsewhere.org/api/v1/metadata/a/b", "http"),
+        # No redirect: the server serves plain HTTP.
+        (None, "http"),
+    ],
+    ids=["https-same-host", "other-host", "no-redirect"],
+)
+def test_https_probe_carries_no_api_key(monkeypatch, location, expected_scheme):
+    probes = []
+
+    def probe(url, **kwargs):
+        probes.append(httpx.URL(url))
+        request = httpx.Request("GET", url)
+        if location is None:
+            return httpx.Response(200, request=request)
+        return httpx.Response(307, headers={"location": location}, request=request)
+
+    monkeypatch.setattr(httpx, "get", probe)
+    app = build_app(tree, Authentication(single_user_api_key="secret"))
+    context, node_path_parts = Context.from_any_uri(
+        "http://example.org/api/v1/metadata/a/b?api_key=secret", app=app
+    )
+    with context:
+        # The key is not sent in the clear to a server that serves HTTPS.
+        (probe_url,) = probes
+        assert probe_url.query == b""
+        # It is used on the connection that the probe settles on.
+        assert context.api_uri == f"{expected_scheme}://example.org/api/v1/"
+        assert context.api_key == "secret"
+        assert node_path_parts == ["a", "b"]
 
 
 def test_from_uri_deprecated_parameters_warn():

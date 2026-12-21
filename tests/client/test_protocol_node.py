@@ -114,11 +114,6 @@ def test_normalize_specs_patch(content_type, specs_patch, expected):
     assert normalize_specs_patch(normalized, content_type) == expected
 
 
-def test_apply_patch_rejects_unknown_content_type():
-    with pytest.raises(ValueError):
-        apply_patch({}, {}, "application/x-unknown-patch")
-
-
 @pytest.mark.parametrize(
     "content_type, specs_patch, expected_specs, retry_policy",
     [
@@ -180,6 +175,8 @@ def test_apply_patch():
     assert apply_patch(
         {"color": "blue"}, {"color": "red"}, patch_mimetypes.MERGE_PATCH
     ) == {"color": "red"}
+    with pytest.raises(ValueError):
+        apply_patch({}, {}, "application/x-unknown-patch")
 
 
 LOCAL_OUTCOMES = {

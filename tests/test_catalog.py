@@ -1670,3 +1670,73 @@ def test_access_predicate_uses_in_list_on_sqlite():
         )
     )
     assert "IN (1, 2)" in sql
+
+
+@pytest.mark.asyncio
+async def test_assets_are_registered_in_bulk(a, tmpdir):
+    """
+    The assets of a data source are found, created and associated together, so
+    the number of statements does not grow with the number of assets.
+    """
+    arr_adapter = ArrayAdapter.from_array([1, 2, 3])
+
+    def assets(nums, size=None):
+        # The files need not exist, but they must be where the catalog may read.
+        return [
+            Asset(
+                data_uri=ensure_uri(tmpdir / f"image{num}.tiff"),
+                is_directory=False,
+                parameter="data_uris",
+                num=num,
+                size=size,
+            )
+            for num in nums
+        ]
+
+    def data_source(assets, id=None):
+        return DataSource(
+            id=id,
+            structure_family=arr_adapter.structure_family,
+            mimetype="multipart/related;type=image/tiff",
+            structure=arr_adapter.structure(),
+            parameters={},
+            management=Management.external,
+            assets=assets,
+        )
+
+    statements = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    count = 1200  # more than one batch
+    event.listen(a.context.engine.sync_engine, "before_cursor_execute", record)
+    try:
+        node = await a.create_node(
+            key="test",
+            structure_family=arr_adapter.structure_family,
+            metadata={},
+            data_sources=[data_source(assets(range(count)))],
+        )
+        assert len(statements) < 30
+        (created,) = await node.data_sources(include_assets=True)
+        assert [asset.num for asset in created.assets] == list(range(count))
+        assert {asset.size for asset in created.assets} == {None}
+
+        # Register the same assets again, now with a size, and as many new ones.
+        # An asset given twice is associated once, as it is first given.
+        statements.clear()
+        repeated = assets([0], size=7)[0].model_copy(update={"num": 2 * count})
+        updated = data_source(
+            assets(range(2 * count), size=7) + [repeated], id=created.id
+        )
+        await node.put_data_source(updated, patch=None)
+        assert len(statements) < 30
+    finally:
+        event.remove(a.context.engine.sync_engine, "before_cursor_execute", record)
+    (stored,) = await node.data_sources(include_assets=True)
+    assert [asset.num for asset in stored.assets] == list(range(2 * count))
+    assert {asset.size for asset in stored.assets} == {7}
+    assert [asset.id for asset in stored.assets[:count]] == [
+        asset.id for asset in created.assets
+    ]

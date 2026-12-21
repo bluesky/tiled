@@ -49,10 +49,15 @@ class LengthCacheMixin:
     """Maintain a cached collection length with a TTL.
 
     Mutating operations invalidate it by setting `_cached_len = None`.
+
+    A page of entries comes with a count that may be a lower bound or an
+    estimate, because an exact count of a large container is expensive. That
+    count is kept apart, as a hint (see `Container.__length_hint__`).
     """
 
     # (length, monotonic deadline) or None
     _cached_len: "tuple[int, float] | None" = None
+    _cached_len_hint: "tuple[int, float] | None" = None
 
     def _length_from_cache(self) -> "int | None":
         "The cached collection length, or None if it has expired or was never set."
@@ -65,6 +70,19 @@ class LengthCacheMixin:
     def _cache_length(self, length: int) -> int:
         "Cache a collection length (with a TTL) and return it."
         self._cached_len = (length, time.monotonic() + LENGTH_CACHE_TTL)
+        return length
+
+    def _cache_length_hint(self, count: int) -> None:
+        "Keep the count that came with a page of entries (with a TTL), as a hint."
+        self._cached_len_hint = (count, time.monotonic() + LENGTH_CACHE_TTL)
+
+    def _length_hint_from_cache(self) -> "int | None":
+        "The cached length or, failing that, the count of the last page of entries."
+        length = self._length_from_cache()
+        if length is None and self._cached_len_hint is not None:
+            count, deadline = self._cached_len_hint
+            if time.monotonic() < deadline:
+                return count
         return length
 
 

@@ -9,6 +9,7 @@ import xarray.testing
 from tiled.adapters.mapping import MapAdapter
 from tiled.adapters.xarray import DatasetAdapter
 from tiled.client import Context, from_context, record_history
+from tiled.queries import Key
 from tiled.serialization.xarray import serialize_json
 from tiled.server.app import build_app
 from tiled.structures.core import Spec
@@ -81,6 +82,16 @@ def test_xarray_dataset(client, key):
     expected = EXPECTED[key]
     actual = client[key].read().load()
     xarray.testing.assert_identical(actual, expected)
+
+
+def test_search_is_not_answered_from_inlined_contents(client):
+    "The variables come in-line with the dataset, but they are not filtered."
+    dataset = client["image"]
+    with record_history() as history:
+        assert len(dataset) == len(list(dataset)) > 0
+    assert history.requests == []
+    results = dataset.search(Key("no_such_key") == 1)
+    assert len(results) == len(list(results)) == 0
 
 
 def test_specs(client):
