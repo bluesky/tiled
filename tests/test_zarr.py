@@ -23,7 +23,8 @@ from tiled.adapters.array import ArrayAdapter
 from tiled.adapters.dataframe import DataFrameAdapter
 from tiled.adapters.mapping import MapAdapter
 from tiled.adapters.zarr import ZARR_LIB_V2
-from tiled.client import Context
+from tiled.catalog import in_memory
+from tiled.client import Context, from_context
 from tiled.config import Authentication
 from tiled.server.app import build_app
 from tiled.server.zarr import zarr_codec
@@ -230,17 +231,29 @@ async def test_zarr_array_routes(prefix, path, app):
             assert response.status_code == HTTP_200_OK
 
 
-@pytest.fixture(scope="module")
-def block_client(app):
-    """An HTTP client and the paths of the arrays `chunked_2d` and `zero`."""
-    with Context.from_app(app, api_key="secret") as context:
-        yield (
-            context.http_client,
-            {
-                "chunked_2d": "/nested/array/chunked_2d",
-                "zero": "/zero/example",
-            },
+@pytest.fixture(scope="module", params=["tree", "catalog"])
+def block_client(request, app, tmp_path_factory):
+    """An HTTP client and the paths of the arrays `chunked_2d` and `zero`, that are
+    either served from a tree in memory or stored by a catalog (which can not store
+    an array without elements)."""
+    if request.param == "tree":
+        with Context.from_app(app, api_key="secret") as context:
+            yield (
+                context.http_client,
+                {
+                    "chunked_2d": "/nested/array/chunked_2d",
+                    "zero": "/zero/example",
+                },
+            )
+        return
+    catalog = in_memory(writable_storage=str(tmp_path_factory.mktemp("catalog")))
+    with Context.from_app(build_app(catalog)) as context:
+        client = from_context(context)
+        client.write_array(
+            dask.array.from_array(array_cases["chunked_2d"], chunks=(4, 5)),
+            key="chunked_2d",
         )
+        yield context.http_client, {"chunked_2d": "/chunked_2d"}
 
 
 @pytest.mark.parametrize(
@@ -270,6 +283,8 @@ def test_zarr_blocks(prefix, block_client, name, block, expected):
     # the size of a block, as the last block is: that would allocate memory in
     # proportion to the index requested.
     http_client, paths = block_client
+    if name not in paths:
+        pytest.skip("The array is not stored by the catalog.")
     if prefix == "/zarr/v2":
         url = f"{prefix}{paths[name]}/{'.'.join(map(str, block))}"
     else:

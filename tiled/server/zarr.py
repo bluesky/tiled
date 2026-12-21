@@ -15,6 +15,7 @@ from starlette.status import (
 )
 
 from ..adapters.utils import DataNotReadyError, ShapeMismatchError
+from ..ndslice import NDSlice
 from ..structures.core import StructureFamily
 from ..type_aliases import AccessTags, Scopes
 from ..utils import ensure_awaitable
@@ -61,7 +62,7 @@ def convert_chunks_for_zarr(tiled_chunks: tuple[tuple[int]]):
 
 def zarr_block_slices(
     block_indx: list[int], block_spec: list[int], shape: tuple[int, ...]
-) -> tuple[slice, ...]:
+) -> NDSlice:
     """The slice of the array, along each dimension, that makes up a zarr block
 
     The last block along a dimension may reach beyond the end of the array, and
@@ -74,7 +75,7 @@ def zarr_block_slices(
                 status_code=HTTP_400_BAD_REQUEST,
                 detail=f"Index of zarr block {block_indx} is out of range.",
             )
-    return tuple(slice(i * c, (i + 1) * c) for i, c in zip(block_indx, block_spec))
+    return NDSlice(*(slice(i * c, (i + 1) * c) for i, c in zip(block_indx, block_spec)))
 
 
 def get_zarr_router_v2() -> APIRouter:
