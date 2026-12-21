@@ -5,6 +5,14 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 ## Unreleased
 
+### Changed
+
+- The soft links in an HDF5 group are told by its adapter, with the new method
+  `HDF5Adapter.soft_links`, which the export to HDF5 uses to write them as
+  links. `HDF5ArrayAdapter` no longer takes the `soft_link` argument or has
+  the `soft_link` attribute, both added in v0.2.22: a link is an entry of the
+  group that holds it, not a property of the array that it points to.
+
 ### Added
 
 - The Python client sends the trace context of the application (the

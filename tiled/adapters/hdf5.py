@@ -398,33 +398,7 @@ def get_hdf5_attrs(
     readable_directories: Sequence[str | Path] | None = None,
 ) -> JSON:
     """Get attributes of an HDF5 dataset"""
-    d, _ = get_hdf5_attrs_and_soft_link(
-        file_uri,
-        dataset,
-        swmr=swmr,
-        libver=libver,
-        locking=locking,
-        readable_directories=readable_directories,
-    )
-    return d
-
-
-def get_hdf5_attrs_and_soft_link(
-    file_uri: str,
-    dataset: str | None = None,
-    swmr: bool = SWMR_DEFAULT,
-    libver: str = "latest",
-    locking: bool | str | None = None,
-    readable_directories: Sequence[str | Path] | None = None,
-) -> tuple[JSON, str | None]:
-    """Get attributes of an HDF5 dataset and the target of the soft link it is reached through
-
-    The target is returned relative to the group containing the link, so that it
-    still resolves when the tree is written out to a different location, e.g. by
-    an export. Soft links that are already relative are returned unchanged.
-    """
     file_path = path_from_uri(file_uri)
-    key = dataset.strip("/") if dataset else ""
     opened = h5open(
         file_path,
         swmr=swmr,
@@ -433,14 +407,13 @@ def get_hdf5_attrs_and_soft_link(
         readable_directories=readable_directories,
     )
     with opened as file:
-        link = file.get(key, getlink=True) if key else None
         node = file[dataset] if dataset else file
         opened.guard.check(node)
-        d = dict(getattr(node, "attrs", {}))
-        for k, v in d.items():
+        result = dict(getattr(node, "attrs", {}))
+        for k, v in result.items():
             if isinstance(v, h5py.Empty):
                 # An attribute with a null dataspace has no value.
-                d[k] = None
+                result[k] = None
             elif isinstance(v, bytes):
                 # Convert any bytes to str. HDF5 strings are only tagged ASCII
                 # or UTF-8, but older instrument software often wrote
@@ -448,16 +421,11 @@ def get_hdf5_attrs_and_soft_link(
                 # comes last.
                 for encoding in ("utf-8", "cp1252", "latin-1"):
                     try:
-                        d[k] = v.decode(encoding)
+                        result[k] = v.decode(encoding)
                         break
                     except UnicodeDecodeError:
                         pass
-    if not isinstance(link, h5py.SoftLink):
-        return d, None
-    if not link.path.startswith("/"):
-        return d, link.path
-    parent = posixpath.dirname("/" + key)
-    return d, posixpath.relpath(link.path, parent)
+    return result
 
 
 class h5open(h5py.File):  # type: ignore
@@ -524,28 +492,10 @@ class HDF5ArrayAdapter(ArrayAdapter):
 
     This adapter lazily loads array data from HDF5 files using Dask. Supports reading from datasets spanning
     multiple files.
-
-    Parameters
-    ----------
-    soft_link : str or bool, optional
-        The target of the soft link this dataset is reached through, relative to the
-        group that holds the link. False by default, so an export writes the data.
     """
 
     # The catalog passes the directories of its readable storage to from_catalog as `readable_directories`.
     accepts_readable_directories = True
-
-    def __init__(
-        self,
-        array: NDArray[Any],
-        structure: ArrayStructure,
-        *,
-        metadata: JSON | None = None,
-        specs: list[Spec] | None = None,
-        soft_link: str | bool = False,
-    ) -> None:
-        self.soft_link = soft_link
-        super().__init__(array, structure, metadata=metadata, specs=specs)
 
     @staticmethod
     def lazy_load_hdf5_array(
@@ -767,7 +717,7 @@ class HDF5ArrayAdapter(ArrayAdapter):
         # array = dask.array.rechunk(array, chunks=structure.chunks)
 
         # Pull additional metadata from the file attributes
-        attrs, soft_link = get_hdf5_attrs_and_soft_link(
+        attrs = get_hdf5_attrs(
             data_uris[0],
             dataset,
             swmr=swmr,
@@ -778,13 +728,7 @@ class HDF5ArrayAdapter(ArrayAdapter):
         metadata = copy.deepcopy(node.metadata_)
         metadata.update(attrs)
 
-        return cls(
-            array,
-            structure,
-            metadata=metadata,
-            specs=node.specs,
-            soft_link=soft_link or False,
-        )
+        return cls(array, structure, metadata=metadata, specs=node.specs)
 
     @classmethod
     def from_uris(
@@ -819,7 +763,7 @@ class HDF5ArrayAdapter(ArrayAdapter):
 
         # Construct the structure and pull additional metadata from the file attributes
         structure = ArrayStructure.from_array(array)
-        attrs, soft_link = get_hdf5_attrs_and_soft_link(
+        attrs = get_hdf5_attrs(
             data_uris[0],
             dataset,
             swmr=swmr,
@@ -828,7 +772,7 @@ class HDF5ArrayAdapter(ArrayAdapter):
             readable_directories=readable_directories,
         )
 
-        return cls(array, structure, metadata=attrs, soft_link=soft_link or False)
+        return cls(array, structure, metadata=attrs)
 
 
 class HDF5Adapter(ContainerAdapter["HDF5Adapter | HDF5ArrayAdapter"], IndexersMixin):
@@ -1015,6 +959,31 @@ class HDF5Adapter(ContainerAdapter["HDF5Adapter | HDF5ArrayAdapter"], IndexersMi
             readable_directories=self._kwargs.get("readable_directories"),
         )
         return {**d, **super().metadata()}
+
+    def soft_links(self) -> dict[str, str]:
+        """The targets of the soft links among the entries of this group, by key
+
+        A target is given relative to this group, so that it still resolves when the
+        tree is written out to a different location, e.g. by an export. Soft links that
+        are already relative are given unchanged. The file is opened to find them.
+        """
+        open_kwargs = {
+            key: self._kwargs[key]
+            for key in ("swmr", "libver", "locking", "readable_directories")
+            if key in self._kwargs
+        }
+        with h5open(path_from_uri(self.uris[0]), self.dataset, **open_kwargs) as group:
+            links = {key: group.get(key, getlink=True) for key in group}
+        group_path = "/" + (self.dataset or "").strip("/")
+        return {
+            key: (
+                posixpath.relpath(link.path, group_path)
+                if link.path.startswith("/")
+                else link.path
+            )
+            for key, link in links.items()
+            if isinstance(link, h5py.SoftLink)
+        }
 
     def __iter__(self) -> Iterator[Any]:
         """Iterate over the keys of the tree"""
