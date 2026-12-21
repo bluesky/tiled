@@ -5,6 +5,14 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 ## Unreleased
 
+### Security
+
+- The Zarr routes (`/zarr/v2` and `/zarr/v3`) refuse a block that starts beyond
+  the end of the array, with a 400. Such a block was padded with zeros to
+  the size of a block counted from the start of the array, so that a single
+  request with a large block index, from anyone who may read the array, made
+  the server allocate memory in proportion to that index.
+
 ### Added
 
 - The Python client sends the trace context of the application (the

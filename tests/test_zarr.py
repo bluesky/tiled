@@ -12,6 +12,7 @@ from fsspec.implementations.http import HTTPFileSystem
 from httpx2 import ASGITransport, AsyncClient
 from starlette.status import (
     HTTP_200_OK,
+    HTTP_400_BAD_REQUEST,
     HTTP_401_UNAUTHORIZED,
     HTTP_404_NOT_FOUND,
     HTTP_422_UNPROCESSABLE_CONTENT,
@@ -22,8 +23,10 @@ from tiled.adapters.array import ArrayAdapter
 from tiled.adapters.dataframe import DataFrameAdapter
 from tiled.adapters.mapping import MapAdapter
 from tiled.adapters.zarr import ZARR_LIB_V2
+from tiled.client import Context
 from tiled.config import Authentication
 from tiled.server.app import build_app
+from tiled.server.zarr import zarr_codec
 
 from .utils import Server
 
@@ -62,7 +65,15 @@ scalar_cases = {
 }
 for v in scalar_cases.values():
     assert v.shape == ()
-array_tree = MapAdapter({k: ArrayAdapter.from_array(v) for k, v in array_cases.items()})
+# An array in several chunks, the last of which along the first axis is a partial one
+array_cases["chunked_2d"] = rng.random((10, 10))
+array_chunks = {"chunked_2d": ((4, 4, 2), (5, 5))}
+array_tree = MapAdapter(
+    {
+        k: ArrayAdapter.from_array(v, chunks=array_chunks.get(k))
+        for k, v in array_cases.items()
+    }
+)
 scalar_tree = MapAdapter(
     {k: ArrayAdapter.from_array(v) for k, v in scalar_cases.items()}
 )
@@ -217,6 +228,59 @@ async def test_zarr_array_routes(prefix, path, app):
             indx = ".".join(["0"] * max(ndim, 0))
             response = await client.get(prefix + path + f"/{indx}")
             assert response.status_code == HTTP_200_OK
+
+
+@pytest.fixture(scope="module")
+def block_client(app):
+    """An HTTP client and the paths of the arrays `chunked_2d` and `zero`."""
+    with Context.from_app(app, api_key="secret") as context:
+        yield (
+            context.http_client,
+            {
+                "chunked_2d": "/nested/array/chunked_2d",
+                "zero": "/zero/example",
+            },
+        )
+
+
+@pytest.mark.parametrize(
+    "name, block, expected",
+    [
+        ("chunked_2d", (0, 0), array_cases["chunked_2d"][:4, :5]),
+        # The last block is a partial one, padded to the size of a block
+        (
+            "chunked_2d",
+            (2, 1),
+            numpy.pad(array_cases["chunked_2d"][8:, 5:], [(0, 2), (0, 0)]),
+        ),
+        ("chunked_2d", (3, 0), None),
+        ("chunked_2d", (0, 2), None),
+        ("chunked_2d", (20_000_000, 0), None),
+        ("chunked_2d", (20_000_000, 20_000_000), None),
+        (
+            "zero",
+            (0, 0, 0, 0),
+            numpy.zeros((1, 100, 1, 10)),
+        ),  # an array without elements
+        ("zero", (1, 0, 0, 0), None),
+    ],
+)
+def test_zarr_blocks(prefix, block_client, name, block, expected):
+    # A block that starts beyond the end of the array is refused. It is not padded to
+    # the size of a block, as the last block is: that would allocate memory in
+    # proportion to the index requested.
+    http_client, paths = block_client
+    if prefix == "/zarr/v2":
+        url = f"{prefix}{paths[name]}/{'.'.join(map(str, block))}"
+    else:
+        url = f"{prefix}{paths[name]}/c/{'/'.join(map(str, block))}"
+    response = http_client.get(url)
+    if expected is None:
+        assert response.status_code == HTTP_400_BAD_REQUEST
+        return
+    assert response.status_code == HTTP_200_OK
+    decoded = numpy.frombuffer(zarr_codec.decode(response.content), dtype="float64")
+    assert numpy.array_equal(decoded.reshape(expected.shape), expected)
 
 
 @pytest.mark.parametrize("path", ["/pathological/structure_ahead"])

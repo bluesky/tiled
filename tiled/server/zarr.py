@@ -59,6 +59,24 @@ def convert_chunks_for_zarr(tiled_chunks: tuple[tuple[int]]):
     return [min(ZARR_BLOCK_SIZE, max(*tc, 1)) for tc in tiled_chunks]
 
 
+def zarr_block_slices(
+    block_indx: list[int], block_spec: list[int], shape: tuple[int, ...]
+) -> tuple[slice, ...]:
+    """The slice of the array, along each dimension, that makes up a zarr block
+
+    The last block along a dimension may reach beyond the end of the array, and
+    is then padded to the size of a block. A block that starts beyond the end
+    is refused: padding it would allocate memory in proportion to its index.
+    """
+    for i, c, sh in zip(block_indx, block_spec, shape):
+        if i * c >= max(sh, 1):
+            raise HTTPException(
+                status_code=HTTP_400_BAD_REQUEST,
+                detail=f"Index of zarr block {block_indx} is out of range.",
+            )
+    return tuple(slice(i * c, (i + 1) * c) for i, c in zip(block_indx, block_spec))
+
+
 def get_zarr_router_v2() -> APIRouter:
     router = APIRouter()
 
@@ -246,11 +264,8 @@ def get_zarr_router_v2() -> APIRouter:
                     )
 
                 # Indices of the array slices in each dimension that correspond to the requested zarr block
-                block_slices = tuple(
-                    [
-                        slice(i * c, (i + 1) * c)
-                        for i, c in zip(zarr_block_indx, zarr_block_spec)
-                    ]
+                block_slices = zarr_block_slices(
+                    zarr_block_indx, zarr_block_spec, entry.structure().shape
                 )
                 try:
                     with record_timing(request.state.metrics, "read"):
@@ -440,11 +455,8 @@ def get_zarr_router_v3() -> APIRouter:
                 )
 
             # Indices of the array slices in each dimension that correspond to the requested zarr block
-            block_slices = tuple(
-                [
-                    slice(i * c, (i + 1) * c)
-                    for i, c in zip(zarr_block_indx, zarr_block_spec)
-                ]
+            block_slices = zarr_block_slices(
+                zarr_block_indx, zarr_block_spec, entry.structure().shape
             )
             try:
                 with record_timing(request.state.metrics, "read"):
