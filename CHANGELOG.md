@@ -12,6 +12,10 @@ Write the date in place of the "Unreleased" in the case a new version is release
   the size of a block counted from the start of the array, so that a single
   request with a large block index, from anyone who may read the array, made
   the server allocate memory in proportion to that index.
+- The check of webhook URLs also refuses addresses that reach an IPv4 host
+  through NAT64 (`64:ff9b::/96` and `64:ff9b:1::/48`) when that host is
+  refused, multicast addresses, and the reserved IPv4 ranges `192.0.0.0/24`,
+  `198.18.0.0/15` and `240.0.0.0/4`.
 
 ### Added
 
