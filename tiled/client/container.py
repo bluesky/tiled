@@ -77,7 +77,8 @@ class CommonContainer(CommonBaseClient):
         # If the user has not specified a sorting, give the server the opportunity
         # to tell us the default sorting.
         if sorting:
-            self._sorting = sorting
+            # A direction may be 1, -1, ASCENDING or DESCENDING.
+            self._sorting = [(key, int(direction)) for key, direction in sorting]
         else:
             # In the Python API we encode sorting as (key, direction).
             # This order-based "record" notion does not play well with OpenAPI.

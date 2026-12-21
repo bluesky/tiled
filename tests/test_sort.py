@@ -7,7 +7,7 @@ import pytest
 
 from tiled.adapters.array import ArrayAdapter
 from tiled.adapters.mapping import MapAdapter
-from tiled.client import Context, from_context
+from tiled.client import ASCENDING, DESCENDING, Context, from_context
 from tiled.server.app import build_app
 
 sorted_letters = list(string.ascii_lowercase)[:10]
@@ -56,6 +56,11 @@ def test_sort(client, key, sorted_list):
     assert sorted_ascending == sorted_list
     sorted_descending = [node.metadata[key] for node in client.sort((key, -1)).values()]
     assert sorted_descending == list(reversed(sorted_list))
+    # The named directions are synonyms of 1 and -1.
+    for named, direction in [(ASCENDING, 1), (DESCENDING, -1)]:
+        by_name = client.sort((key, named))
+        assert by_name.sorting == [(key, direction)]
+        assert list(by_name) == list(client.sort((key, direction)))
 
 
 def test_sorted_listing_in_several_pages(client):

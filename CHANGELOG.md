@@ -120,6 +120,8 @@ Write the date in place of the "Unreleased" in the case a new version is release
 - An empty slice of `keys()`, `values()` or `items()`, such as `[0:0]`,
   `head(0)` or `tail(0)`, sent requests without end. It returns an empty list
   and sends none.
+- `sort()` accepts `ASCENDING` and `DESCENDING`, as documented. It raised a
+  `TypeError`.
 - Requests that overlap on an in-memory SQLite catalog (or authentication
   database) each run in a transaction of their own. They used to share one
   connection, so a commit or rollback of one request applied to the
