@@ -807,8 +807,8 @@ class HDF5ArrayAdapter(ArrayAdapter):
         structure = data_source.structure
         # The catalog may pass the list of `data_uris` itself, with only the ones that
         # it is about to read and None for the others. It does so only if
-        # `file_indices_for_slice` could tell which ones are needed, and it does so on
-        # the event loop: no file may be opened here in that case.
+        # `file_indices_for_slice` could tell which ones are needed. No other file is
+        # opened then: the attributes of the first one are left out.
         for_reading_only = data_uris is not None
         if data_uris is None:
             assets = data_source.assets

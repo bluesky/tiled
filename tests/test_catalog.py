@@ -500,9 +500,17 @@ async def test_lazy_reshaped_sequence_selects_correct_assets(
 
         # The lazy adapter must be used (not a fallback) and must be given
         # exactly the files this slice touches -- no more, no fewer.
+        # It is built in a worker thread: that may take long for an array of many chunks.
         adapter_cls = adapter.context.adapters_by_mimetype[mimetype]
+        build = adapter_cls.from_catalog
+
+        def off_event_loop(*args, **kwargs):
+            with pytest.raises(RuntimeError):
+                asyncio.get_running_loop()
+            return build(*args, **kwargs)
+
         with patch.object(
-            adapter_cls, "from_catalog", wraps=adapter_cls.from_catalog
+            adapter_cls, "from_catalog", side_effect=off_event_loop
         ) as from_catalog:
             lazy = await x._get_lazy_adapter(slice=slice_input)
         assert lazy is not None
