@@ -503,6 +503,8 @@ class HDF5ArrayAdapter(ArrayAdapter):
 
     # The catalog may build this adapter with only the files that a read needs, if the
     # data source records how the array is split among its files: see `known_file_layouts`.
+    # A subclass that does not serve the arrays as they are in the files must set this
+    # to False.
     supports_lazy_assets = True
     lazy_assets_property = "chunks"
 
@@ -533,7 +535,8 @@ class HDF5ArrayAdapter(ArrayAdapter):
         chunks = [tuple(dim) for dim in properties.get("chunks") or ()]
         extents = list(properties.get("extents") or (chunks[0] if chunks else ()))
         if (
-            n_files < 2
+            not cls.supports_lazy_assets
+            or n_files < 2
             or not chunks
             or len(extents) != n_files
             or min(extents) < 1
