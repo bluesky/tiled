@@ -199,6 +199,8 @@ with trace.get_tracer("my_app").start_as_current_span("load data"):
 Nothing is sent otherwise, so an application that has not configured tracing is
 unaffected.
 
+The asynchronous client (`tiled.client.aio`) sends the header in the same way.
+
 The client only links its requests to the trace; it does not record a span for
 the request itself, so the trace shows the server's processing of each request
 but not the time the client spent waiting for it (connecting, transferring,

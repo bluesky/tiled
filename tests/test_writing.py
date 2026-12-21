@@ -6,6 +6,7 @@ Persistent stores are being developed externally to the tiled package.
 
 import base64
 import collections
+import concurrent.futures
 import json
 import math
 import os
@@ -1286,40 +1287,23 @@ def test_create_table_with_custom_name(
             assert x.read()["column_name"].to_list() == [1, 2, 3]
 
 
-def test_deprecated_argument_order_raises_warning(tree: CatalogContainerAdapter):
+def test_data_before_partition_is_rejected(tree: CatalogContainerAdapter):
+    "The write methods take (partition, dataframe); the reverse order is an error."
     table = pyarrow.Table.from_arrays([[1, 2, 3]], ["column_name"])
     with Context.from_app(build_app(tree)) as context:
         client = from_context(context, include_data_sources=True)
 
-        # Writable table
         df = pandas.DataFrame({"A": [1, 2, 3], "B": [4, 5, 6]})
-        structure = TableStructure.from_pandas(df)
+        writable = client.write_table(df)
+        with pytest.raises(TypeError, match=r"\(partition, dataframe\)"):
+            writable.write_partition(df, 0)
+        writable.write_partition(0, df)
 
-        for mimetype in [
-            PARQUET_MIMETYPE,
-            "text/csv",
-            APACHE_ARROW_FILE_MIME_TYPE,
-        ]:
-            x = client.new(
-                "table",
-                [
-                    DataSource(
-                        structure_family=StructureFamily.table,
-                        structure=structure,
-                        mimetype=mimetype,
-                    ),
-                ],
-            )
-            with pytest.warns(DeprecationWarning, match=r"The order of arguments"):
-                x.write_partition(df, 0)  # this argument order is deprecated
-            x.refresh()
-            assert x.read() is not None
-
-        # Appendable table
-        x = client.create_appendable_table(table.schema)
-        with pytest.warns(DeprecationWarning, match=r"The order of arguments"):
-            x.append_partition(table, 0)  # this argument order is deprecated
-        assert x.read() is not None
+        appendable = client.create_appendable_table(table.schema)
+        with pytest.raises(TypeError, match=r"\(partition, dataframe\)"):
+            appendable.append_partition(table, 0)
+        # Nothing was appended.
+        assert len(appendable.read()) == 0
 
 
 # Tests for retried non-idempotent write requests
@@ -1537,3 +1521,26 @@ def test_append_partition_retry_policy(
         result = client["t"].read()
         assert len(result) == 3
         assert list(result["x"]) == [1, 2, 3]
+
+
+def test_concurrent_creates(tree):
+    "Requests that overlap each run in a database transaction of their own."
+    with Context.from_app(build_app(tree)) as context:
+        client = from_context(context)
+        keys = [f"k{i}" for i in range(32)]
+        with concurrent.futures.ThreadPoolExecutor(16) as executor:
+            nodes = list(
+                executor.map(lambda key: client.write_array([1], key=key), keys)
+            )
+        assert [node.item["id"] for node in nodes] == keys
+        assert sorted(client) == sorted(keys)
+
+
+def test_len_after_delete_contents(tree):
+    with Context.from_app(build_app(tree)) as context:
+        client = from_context(context)
+        for i in range(3):
+            client.create_container(f"c{i}")
+        # The count that comes with the keys to delete is not the length.
+        client.delete_contents()
+        assert len(client) == 0

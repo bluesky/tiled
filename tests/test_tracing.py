@@ -38,6 +38,8 @@ from opentelemetry.trace import SpanKind
 
 from tiled.catalog import in_memory
 from tiled.client import Context, from_context
+from tiled.client._protocol.request import RequestDraft
+from tiled.client.aio import AsyncContext
 from tiled.client.utils import handle_error
 from tiled.config import Authentication, WebhooksConfig
 from tiled.server.app import build_app, build_app_from_config
@@ -547,4 +549,27 @@ def test_client_sends_trace_context(client_context, span_exporter):
 
     trace_id = trace.format_trace_id(span.context.trace_id)
     assert [h and h.split("-")[1] for h in sent] == [trace_id, None]
+    assert response.headers["x-tiled-trace-id"] == trace_id
+
+
+async def test_async_client_sends_trace_context(monkeypatch, span_exporter):
+    """The asynchronous client sends the trace of the application too, also with
+    the requests of a fan-out, which run in tasks of their own."""
+    sent = []
+
+    async def record(request):
+        sent.append(request.headers.get("traceparent"))
+
+    async with await AsyncContext.from_app(_build_app(monkeypatch)) as context:
+        # Appended after the hook that sets the header, so it sees it
+        context.http_client.event_hooks["request"].append(record)
+        draft = RequestDraft("GET", str(context.api_uri.join("metadata/")))
+
+        with trace.get_tracer(__name__).start_as_current_span("application") as span:
+            response = await context.send(draft)
+            await context.gather(context.send(draft) for _ in range(2))
+        await context.send(draft)
+
+    trace_id = trace.format_trace_id(span.context.trace_id)
+    assert [h and h.split("-")[1] for h in sent] == [trace_id] * 3 + [None]
     assert response.headers["x-tiled-trace-id"] == trace_id

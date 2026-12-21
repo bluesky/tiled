@@ -4,6 +4,7 @@ import itertools
 import math
 import re
 from collections.abc import Iterable
+from typing import Self
 
 from ndindex import ndindex
 
@@ -592,7 +593,7 @@ class NDSlice(tuple):
         "Check if this NDSlice is valid for an array of the given shape"
         return (not self) or ndindex(self).isvalid(shape)
 
-    def expand_for_shape(self, shape: tuple[int, ...]) -> "NDSlice":
+    def expand_for_shape(self, shape: tuple[int, ...]) -> Self:
         "Expand this NDSlice (remove ':' or '...') for an array of the given shape"
         return self.__class__(*ndindex(self).expand(shape).raw)
 
@@ -631,7 +632,7 @@ class NDSlice(tuple):
             *(builtins.slice(s, s + 1, 1) if isinstance(s, int) else s for s in self)
         )
 
-    def is_scalar(self, shape: tuple[int, ...]) -> bool:
+    def is_scalar(self, shape: tuple[int | None, ...]) -> bool:
         "Check if this NDSlice selects a single element (scalar) from an array of the given shape"
         return (len(self) == len(shape)) and all(
             _is_scalar_slice(s, length=n) for s, n in zip(self, shape)

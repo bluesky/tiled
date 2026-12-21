@@ -8,6 +8,7 @@ import sys
 import pytest
 
 
+@pytest.mark.parametrize("package", ["tiled.client", "tiled.client.aio"])
 @pytest.mark.parametrize(
     "module",
     [
@@ -16,6 +17,6 @@ import pytest
         "xarray",
     ],
 )
-def test_no_heavy_imports(module):
-    code = f"import tiled.client; import sys; assert '{module}' not in sys.modules"
+def test_no_heavy_imports(package, module):
+    code = f"import {package}; import sys; assert '{module}' not in sys.modules"
     subprocess.check_call([sys.executable, "-c", code])
