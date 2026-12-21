@@ -940,13 +940,22 @@ def test_files_opened_and_closed(example_files_with_chunked_arrays, swmr):
     h5py.File(file_paths[1], "r", swmr=not swmr).close()
 
 
-@pytest.mark.parametrize("chunk_rows", [None, 2])
-def test_only_the_files_that_are_read_are_opened(tmp_path, chunk_rows):
+@pytest.mark.parametrize(
+    "chunk_rows, extents, lazy",
+    [
+        (None, None, True),  # one chunk in each file
+        (2, None, False),  # several chunks in a file, which do not tell where it ends
+        (2, [4, 6, 2], True),  # ... unless the length of each file is recorded
+        (2, [3, 7, 2], False),  # lengths that do not agree with the chunks
+        (2, [6, 6], False),  # ... or with the number of files
+    ],
+)
+def test_only_the_files_that_are_read_are_opened(tmp_path, chunk_rows, extents, lazy):
     """
     If a data source records the chunks of the array as it is stored in its files, and
-    each file is one chunk along the first axis, an array spanning them is built without
-    opening them: only the files that hold the requested data are opened. If a file has
-    several chunks, they are all opened.
+    which of them are in which file, an array spanning them is built without opening
+    them: only the files that hold the requested data are opened. Otherwise, they are
+    all opened.
     """
     h5py = pytest.importorskip("h5py")
     rows = [4, 6, 2]
@@ -980,7 +989,8 @@ def test_only_the_files_that_are_read_are_opened(tmp_path, chunk_rows):
                     structure_family=StructureFamily.array,
                     structure=structure,
                     parameters={"dataset": "x"},
-                    properties={"chunks": structure.chunks},
+                    properties={"chunks": structure.chunks}
+                    | ({"extents": extents} if extents else {}),
                     management=Management.external,
                 )
             ],
@@ -993,7 +1003,7 @@ def test_only_the_files_that_are_read_are_opened(tmp_path, chunk_rows):
                 result = array[slice_]
             numpy.testing.assert_array_equal(result, expected[slice_])
             # Each element of the array is the number of the file that holds it
-            needed = range(len(rows)) if chunk_rows else numpy.unique(result)
+            needed = numpy.unique(result) if lazy else range(len(rows))
             opened = {call.args[0].name for call in mock_h5open.call_args_list}
             assert opened == {f"{num}.h5" for num in needed}
 

@@ -57,7 +57,8 @@ and `assets`, describes the format,  structure, and location of the data.
   such as compression type, chunking, column names, etc. These are not passed to the Adapter,
   but are stored for informational purposes. Some Adapters use `chunks` (the chunks of
   the array as it is stored in the files, whatever the shape and chunks of the structure)
-  to read data that spans many files without opening every file.
+  and `extents` (the length of the array in each file) to read data that spans many
+  files without opening every file.
 - `management` --- enum indicating whether the data is registered `"external"` data
   or `"writable"` data managed by Tiled
 - `structure_family` --- enum of structure types (`"container"`, `"array"`, `"table"`, ...)

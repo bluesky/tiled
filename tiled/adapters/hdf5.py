@@ -517,22 +517,26 @@ class HDF5ArrayAdapter(ArrayAdapter):
         """The shape, the chunk shape and the data type of the array in each file, as
         recorded in a data source of several files, without opening them.
 
-        This relies on the `chunks` property of the data source: the chunks of the array
-        as it is stored in the files, whatever the shape and the chunks of the structure.
-        A chunk does not span files, so if there are as many chunks along the first axis
-        as there are files, each of them is the array in one file.
+        This relies on two properties of the data source. `chunks` are the chunks of
+        the array as it is stored in the files, whatever the shape and the chunks of
+        the structure. `extents`, which is optional, are the lengths of the array in
+        each file: a chunk does not span files, so they tell which chunks along the
+        first axis are in which file. Without them, each file is taken to hold one
+        chunk, if there are as many chunks as there are files.
 
-        Returns None, in which case the files have to be opened, if the property is not
-        there, if any file holds several chunks along the first axis, and for the kinds
-        of data that are not read as they are stored: sliced or squeezed, strings, and
-        empty or scalar arrays.
+        Returns None, in which case the files have to be opened, if the properties are
+        not there or do not agree with each other, and for the kinds of data that are
+        not read as they are stored: sliced or squeezed, strings, and empty or scalar
+        arrays.
         """
         properties, parameters = properties or {}, parameters or {}
         chunks = [tuple(dim) for dim in properties.get("chunks") or ()]
+        extents = list(properties.get("extents") or (chunks[0] if chunks else ()))
         if (
             n_files < 2
             or not chunks
-            or len(chunks[0]) != n_files
+            or len(extents) != n_files
+            or min(extents) < 1
             or any(0 in dim or not dim for dim in chunks)
             or parameters.get("slice")
             or parameters.get("squeeze")
@@ -548,10 +552,23 @@ class HDF5ArrayAdapter(ArrayAdapter):
             return None
         rest_shape = tuple(sum(dim) for dim in rest_chunks)
         rest_chunk_shape = tuple(dim[0] for dim in rest_chunks)
-        return [
-            ((num_rows, *rest_shape), (num_rows, *rest_chunk_shape), dtype)
-            for num_rows in chunks[0]
-        ]
+        # Deal out the chunks along the first axis to the files, in order.
+        file_layouts = []
+        remaining = iter(chunks[0])
+        for num_rows in extents:
+            file_chunks: list[int] = []
+            while sum(file_chunks) < num_rows:
+                if (chunk := next(remaining, None)) is None:
+                    return None
+                file_chunks.append(chunk)
+            if tuple(file_chunks) != split_chunks(num_rows, file_chunks[0]):
+                return None
+            file_layouts.append(
+                ((num_rows, *rest_shape), (file_chunks[0], *rest_chunk_shape), dtype)
+            )
+        if next(remaining, None) is not None:
+            return None
+        return file_layouts
 
     @classmethod
     def file_indices_for_slice(
