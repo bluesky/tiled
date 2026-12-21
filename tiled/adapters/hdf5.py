@@ -2,6 +2,7 @@ import builtins
 import copy
 import functools
 import itertools
+import math
 import os
 import posixpath
 import sys
@@ -9,7 +10,7 @@ import threading
 import warnings
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import cachetools
 import dask
@@ -28,13 +29,13 @@ from ..catalog.orm import Node
 from ..iterviews import ItemsView, KeysView, ValuesView
 from ..ndslice import NDSlice
 from ..server.core import NoEntry
-from ..structures.array import ArrayStructure
+from ..structures.array import ArrayStructure, BuiltinDtype
 from ..structures.core import Spec, StructureFamily
 from ..structures.data_source import DataSource
 from ..type_aliases import JSON
 from ..utils import BrokenLink, Sentinel, node_repr, path_from_uri
 from .array import ArrayAdapter
-from .utils import split_chunks
+from .utils import DataNotReadyError, split_chunks
 
 SWMR_DEFAULT = bool(int(os.getenv("TILED_HDF5_SWMR_DEFAULT", "0")))
 INLINED_DEPTH = int(os.getenv("TILED_HDF5_INLINED_CONTENTS_MAX_DEPTH", "7"))
@@ -42,6 +43,9 @@ INLINED_DEPTH = int(os.getenv("TILED_HDF5_INLINED_CONTENTS_MAX_DEPTH", "7"))
 HDF5_DATASET = Sentinel("HDF5_DATASET")
 HDF5_BROKEN_LINK = Sentinel("HDF5_BROKEN_LINK")
 MIN_CHUNK_SIZE = 1  # Minimum chunk size along the concatenation axis
+
+# The shape, the chunk shape and the data type of the array in one file.
+FileLayout = tuple[tuple[int, ...], tuple[int, ...], numpy.dtype]
 
 # Limits on following a virtual dataset through its sources.
 MAX_VIRTUAL_DEPTH = 16
@@ -398,33 +402,7 @@ def get_hdf5_attrs(
     readable_directories: Sequence[str | Path] | None = None,
 ) -> JSON:
     """Get attributes of an HDF5 dataset"""
-    d, _ = get_hdf5_attrs_and_soft_link(
-        file_uri,
-        dataset,
-        swmr=swmr,
-        libver=libver,
-        locking=locking,
-        readable_directories=readable_directories,
-    )
-    return d
-
-
-def get_hdf5_attrs_and_soft_link(
-    file_uri: str,
-    dataset: str | None = None,
-    swmr: bool = SWMR_DEFAULT,
-    libver: str = "latest",
-    locking: bool | str | None = None,
-    readable_directories: Sequence[str | Path] | None = None,
-) -> tuple[JSON, str | None]:
-    """Get attributes of an HDF5 dataset and the target of the soft link it is reached through
-
-    The target is returned relative to the group containing the link, so that it
-    still resolves when the tree is written out to a different location, e.g. by
-    an export. Soft links that are already relative are returned unchanged.
-    """
     file_path = path_from_uri(file_uri)
-    key = dataset.strip("/") if dataset else ""
     opened = h5open(
         file_path,
         swmr=swmr,
@@ -433,14 +411,13 @@ def get_hdf5_attrs_and_soft_link(
         readable_directories=readable_directories,
     )
     with opened as file:
-        link = file.get(key, getlink=True) if key else None
         node = file[dataset] if dataset else file
         opened.guard.check(node)
-        d = dict(getattr(node, "attrs", {}))
-        for k, v in d.items():
+        result = dict(getattr(node, "attrs", {}))
+        for k, v in result.items():
             if isinstance(v, h5py.Empty):
                 # An attribute with a null dataspace has no value.
-                d[k] = None
+                result[k] = None
             elif isinstance(v, bytes):
                 # Convert any bytes to str. HDF5 strings are only tagged ASCII
                 # or UTF-8, but older instrument software often wrote
@@ -448,16 +425,11 @@ def get_hdf5_attrs_and_soft_link(
                 # comes last.
                 for encoding in ("utf-8", "cp1252", "latin-1"):
                     try:
-                        d[k] = v.decode(encoding)
+                        result[k] = v.decode(encoding)
                         break
                     except UnicodeDecodeError:
                         pass
-    if not isinstance(link, h5py.SoftLink):
-        return d, None
-    if not link.path.startswith("/"):
-        return d, link.path
-    parent = posixpath.dirname("/" + key)
-    return d, posixpath.relpath(link.path, parent)
+    return result
 
 
 class h5open(h5py.File):  # type: ignore
@@ -524,37 +496,123 @@ class HDF5ArrayAdapter(ArrayAdapter):
 
     This adapter lazily loads array data from HDF5 files using Dask. Supports reading from datasets spanning
     multiple files.
-
-    Parameters
-    ----------
-    soft_link : str or bool, optional
-        The target of the soft link this dataset is reached through, relative to the
-        group that holds the link. False by default, so an export writes the data.
     """
 
     # The catalog passes the directories of its readable storage to from_catalog as `readable_directories`.
     accepts_readable_directories = True
 
-    def __init__(
-        self,
-        array: NDArray[Any],
+    # The catalog may build this adapter with only the files that a read needs, if the
+    # data source records how the array is split among its files: see `known_file_layouts`.
+    supports_lazy_assets = True
+    lazy_assets_property = "chunks"
+
+    @classmethod
+    def known_file_layouts(
+        cls,
         structure: ArrayStructure,
-        *,
-        metadata: JSON | None = None,
-        specs: list[Spec] | None = None,
-        soft_link: str | bool = False,
-    ) -> None:
-        self.soft_link = soft_link
-        super().__init__(array, structure, metadata=metadata, specs=specs)
+        n_files: int,
+        properties: dict[str, Any] | None = None,
+        parameters: dict[str, Any] | None = None,
+    ) -> list[FileLayout] | None:
+        """The shape, the chunk shape and the data type of the array in each file, as
+        recorded in a data source of several files, without opening them.
+
+        This relies on two properties of the data source. `chunks` are the chunks of
+        the array as it is stored in the files, whatever the shape and the chunks of
+        the structure. `extents`, which is optional, are the lengths of the array in
+        each file: a chunk does not span files, so they tell which chunks along the
+        first axis are in which file. Without them, each file is taken to hold one
+        chunk, if there are as many chunks as there are files.
+
+        Returns None, in which case the files have to be opened, if the properties are
+        not there or do not agree with each other, and for the kinds of data that are
+        not read as they are stored: sliced or squeezed, strings, and empty or scalar
+        arrays.
+        """
+        properties, parameters = properties or {}, parameters or {}
+        chunks = [tuple(dim) for dim in properties.get("chunks") or ()]
+        extents = list(properties.get("extents") or (chunks[0] if chunks else ()))
+        if (
+            n_files < 2
+            or not chunks
+            or len(extents) != n_files
+            or min(extents) < 1
+            or any(0 in dim or not dim for dim in chunks)
+            or parameters.get("slice")
+            or parameters.get("squeeze")
+            or not isinstance(structure.data_type, BuiltinDtype)
+        ):
+            return None
+        dtype = structure.data_type.to_numpy_dtype()
+        # The chunks along the other axes are the same in all files.
+        rest_chunks = chunks[1:]
+        if dtype.kind not in "biufc" or any(
+            dim != split_chunks(sum(dim), dim[0]) for dim in rest_chunks
+        ):
+            return None
+        rest_shape = tuple(sum(dim) for dim in rest_chunks)
+        rest_chunk_shape = tuple(dim[0] for dim in rest_chunks)
+        # Deal out the chunks along the first axis to the files, in order.
+        file_layouts = []
+        remaining = iter(chunks[0])
+        for num_rows in extents:
+            file_chunks: list[int] = []
+            while sum(file_chunks) < num_rows:
+                if (chunk := next(remaining, None)) is None:
+                    return None
+                file_chunks.append(chunk)
+            if tuple(file_chunks) != split_chunks(num_rows, file_chunks[0]):
+                return None
+            file_layouts.append(
+                ((num_rows, *rest_shape), (file_chunks[0], *rest_chunk_shape), dtype)
+            )
+        if next(remaining, None) is not None:
+            return None
+        return file_layouts
+
+    @classmethod
+    def file_indices_for_slice(
+        cls,
+        structure: ArrayStructure,
+        n_files: int,
+        slice: Any = ...,
+        properties: dict[str, Any] | None = None,
+        parameters: dict[str, Any] | None = None,
+    ) -> tuple[int, ...] | None:
+        """Return the indices of the files needed to read `slice` of the array.
+
+        Returns None if this can not be told without opening the files (see
+        `known_file_layouts`), signalling the catalog to load all of them.
+        """
+        file_layouts = cls.known_file_layouts(
+            structure, n_files, properties, parameters
+        )
+        if file_layouts is None:
+            return None
+        rows = [shape[0] for shape, _, _ in file_layouts]
+        rest_shape = file_layouts[0][0][1:]
+        # The array may be stored with its leading dimensions flattened into one: find
+        # the leading dimensions of the structure that enumerate the rows in the files.
+        shape = tuple(structure.shape)
+        for ndim in range(1, len(shape) + 1):
+            if math.prod(shape[:ndim]) == sum(rows) and shape[ndim:] == rest_shape:
+                break
+        else:
+            return None
+        selected = NDSlice(slice).expand_for_shape(shape)[:ndim]
+        selected_rows = NDSlice(*selected).flat_indices(shape[:ndim])
+        indices = numpy.searchsorted(numpy.cumsum(rows), selected_rows, side="right")
+        return tuple(numpy.unique(indices).tolist())
 
     @staticmethod
     def lazy_load_hdf5_array(
-        *file_paths: str | Path,
+        *file_paths: str | Path | None,
         dataset: str | None = None,
         swmr: bool = SWMR_DEFAULT,
         libver: str = "latest",
         locking: bool | str | None = None,
         readable_directories: Sequence[str | Path] | None = None,
+        file_layouts: Sequence[FileLayout] | None = None,
     ) -> dask.array.Array:
         """Lazily load arrays from possibly multiple HDF5 files and concatenate them along the first axis
 
@@ -563,7 +621,8 @@ class HDF5ArrayAdapter(ArrayAdapter):
         Parameters
         ----------
         file_paths : list
-            A list of file paths pointing to the HDF5 files
+            A list of file paths pointing to the HDF5 files. If `file_layouts` are given,
+            the path of a file that will not be read may be None.
         dataset : str
             The dataset to read from the files, for example, "/path/to/dataset" within the file
         swmr : bool
@@ -575,7 +634,13 @@ class HDF5ArrayAdapter(ArrayAdapter):
         readable_directories : list, optional
             If given, data that the files refer to in other files is read
             only from these directories. See ReferenceGuard.
+        file_layouts : list, optional
+            The shape, the chunk shape and the data type of the array in each file. If
+            not given, every file is opened to find them; if given, a file is opened
+            only when its data is read.
         """
+        # Only a file that is never read may be None
+        paths = cast("tuple[str | Path, ...]", file_paths)
         open_kwargs: dict[str, Any] = dict(
             swmr=swmr,
             libver=libver,
@@ -588,17 +653,21 @@ class HDF5ArrayAdapter(ArrayAdapter):
             fpath: str | Path, slice: tuple[builtins.slice, ...]
         ) -> NDArray:
             with h5open(fpath, dataset, **open_kwargs) as ds:
+                if slice and ds.shape[0] < slice[0].stop:
+                    # The file is shorter than the given `file_layouts` say.
+                    raise DataNotReadyError(
+                        f"Expected at least {slice[0].stop} rows in {fpath}, but only "
+                        f"{ds.shape[0]} are currently available."
+                    )
                 return ds[slice]
 
-        def _get_hdf5_specs(
-            fpath: str | Path,
-        ) -> tuple[tuple[int, ...], tuple[int, ...], numpy.dtype]:
+        def _get_hdf5_layout(fpath: str | Path) -> FileLayout:
             with h5open(fpath, dataset, **open_kwargs) as ds:
                 result = ds.shape, ds.chunks or ds.shape, ds.dtype
             return result
 
         # Need to know shapes/dtypes of constituent arrays to load them lazily
-        shapes_chunks_dtypes = [_get_hdf5_specs(fpath) for fpath in file_paths]
+        shapes_chunks_dtypes = file_layouts or [_get_hdf5_layout(fp) for fp in paths]
         dtype = shapes_chunks_dtypes[0][2]
         if dtype == numpy.dtype("O"):
             # h5py uses NumPy's object dtype to represent variable-length
@@ -634,7 +703,7 @@ class HDF5ArrayAdapter(ArrayAdapter):
                     # of the same shape (zero-length bytes).
                     return numpy.empty(ds.shape, dtype="S0")
 
-            arrays = [_read_as_bytes(fp) for fp in file_paths]
+            arrays = [_read_as_bytes(fp) for fp in paths]
             # Mirror the empty/scalar vs. multi-dim behavior of the
             # non-object branch below: stack (adding a leading axis) only
             # for true scalars; otherwise concatenate along axis 0.
@@ -648,7 +717,7 @@ class HDF5ArrayAdapter(ArrayAdapter):
 
         if all((not shp) or (0 in shp) for shp, _, _ in shapes_chunks_dtypes):
             # Treat empty arrays and scalars separately: all shapes are empty or has 0
-            array = dask.array.stack([_read_hdf5_array(fp, ()) for fp in file_paths])
+            array = dask.array.stack([_read_hdf5_array(fp, ()) for fp in paths])
 
         else:
             # Use delayed loading to read and conactenate arrays from multiple files
@@ -696,10 +765,10 @@ class HDF5ArrayAdapter(ArrayAdapter):
                 )
 
             # Define the Dask tasks for loading each chunk from the files
-            name = "hdf5-stack-" + str(hash(tuple([dataset, *file_paths])))
+            name = "hdf5-stack-" + str(hash(tuple([dataset, *paths])))
             dsk = {}  # mapping of (name: task + args) for delayed read task
             dim0_chunk_idx = 0  # global chunk index along the leftmost dimension
-            for fpath, dim0_chunks in zip(file_paths, file_chunks):
+            for fpath, dim0_chunks in zip(paths, file_chunks):
                 # Main loop over the chunks for the leftmost dimension for each file
                 dim0_start = 0
                 for dim0_chunk_size in dim0_chunks:
@@ -733,13 +802,20 @@ class HDF5ArrayAdapter(ArrayAdapter):
         libver: str = "latest",
         locking: bool | str | None = None,
         readable_directories: Sequence[str | Path] | None = None,
+        data_uris: list[str | None] | None = None,
     ) -> "HDF5ArrayAdapter":
         structure = data_source.structure
-        assets = data_source.assets
-        data_uris = [
-            ast.data_uri for ast in assets if ast.parameter == "data_uris"
-        ] or [assets[0].data_uri]
-        file_paths = [path_from_uri(uri) for uri in data_uris]
+        # The catalog may pass the list of `data_uris` itself, with only the ones that
+        # it is about to read and None for the others. It does so only if
+        # `file_indices_for_slice` could tell which ones are needed, and it does so on
+        # the event loop: no file may be opened here in that case.
+        for_reading_only = data_uris is not None
+        if data_uris is None:
+            assets = data_source.assets
+            data_uris = [
+                ast.data_uri for ast in assets if ast.parameter == "data_uris"
+            ] or [assets[0].data_uri]
+        file_paths = [path_from_uri(uri) if uri else None for uri in data_uris]
 
         array = cls.lazy_load_hdf5_array(
             *file_paths,
@@ -748,6 +824,13 @@ class HDF5ArrayAdapter(ArrayAdapter):
             libver=libver,
             locking=locking,
             readable_directories=readable_directories,
+            # If recorded, there is no need to open every file to build the array.
+            file_layouts=cls.known_file_layouts(
+                structure,
+                len(file_paths),
+                data_source.properties,
+                {"slice": slice, "squeeze": squeeze},
+            ),
         )
 
         if slice:
@@ -763,28 +846,21 @@ class HDF5ArrayAdapter(ArrayAdapter):
                 f"{array.dtype} != {structure.data_type.to_numpy_dtype()}"
             )
 
-        # TODO: Possibly rechunk according to structure.chunks? Is it expensive/necessary?
-        # array = dask.array.rechunk(array, chunks=structure.chunks)
-
         # Pull additional metadata from the file attributes
-        attrs, soft_link = get_hdf5_attrs_and_soft_link(
-            data_uris[0],
-            dataset,
-            swmr=swmr,
-            libver=libver,
-            locking=locking,
-            readable_directories=readable_directories,
-        )
+        attrs: JSON = {}
+        if not for_reading_only:
+            attrs = get_hdf5_attrs(
+                cast(str, data_uris[0]),
+                dataset,
+                swmr=swmr,
+                libver=libver,
+                locking=locking,
+                readable_directories=readable_directories,
+            )
         metadata = copy.deepcopy(node.metadata_)
         metadata.update(attrs)
 
-        return cls(
-            array,
-            structure,
-            metadata=metadata,
-            specs=node.specs,
-            soft_link=soft_link or False,
-        )
+        return cls(array, structure, metadata=metadata, specs=node.specs)
 
     @classmethod
     def from_uris(
@@ -819,7 +895,7 @@ class HDF5ArrayAdapter(ArrayAdapter):
 
         # Construct the structure and pull additional metadata from the file attributes
         structure = ArrayStructure.from_array(array)
-        attrs, soft_link = get_hdf5_attrs_and_soft_link(
+        attrs = get_hdf5_attrs(
             data_uris[0],
             dataset,
             swmr=swmr,
@@ -828,7 +904,7 @@ class HDF5ArrayAdapter(ArrayAdapter):
             readable_directories=readable_directories,
         )
 
-        return cls(array, structure, metadata=attrs, soft_link=soft_link or False)
+        return cls(array, structure, metadata=attrs)
 
 
 class HDF5Adapter(ContainerAdapter["HDF5Adapter | HDF5ArrayAdapter"], IndexersMixin):
@@ -867,6 +943,11 @@ class HDF5Adapter(ContainerAdapter["HDF5Adapter | HDF5ArrayAdapter"], IndexersMi
 
     # The catalog passes the directories of its readable storage to from_catalog as `readable_directories`.
     accepts_readable_directories = True
+
+    # A data source of this adapter may be an array, read by an HDF5ArrayAdapter.
+    supports_lazy_assets = True
+    lazy_assets_property = HDF5ArrayAdapter.lazy_assets_property
+    file_indices_for_slice = HDF5ArrayAdapter.file_indices_for_slice
 
     def __init__(
         self,
@@ -1015,6 +1096,31 @@ class HDF5Adapter(ContainerAdapter["HDF5Adapter | HDF5ArrayAdapter"], IndexersMi
             readable_directories=self._kwargs.get("readable_directories"),
         )
         return {**d, **super().metadata()}
+
+    def soft_links(self) -> dict[str, str]:
+        """The targets of the soft links among the entries of this group, by key
+
+        A target is given relative to this group, so that it still resolves when the
+        tree is written out to a different location, e.g. by an export. Soft links that
+        are already relative are given unchanged. The file is opened to find them.
+        """
+        open_kwargs = {
+            key: self._kwargs[key]
+            for key in ("swmr", "libver", "locking", "readable_directories")
+            if key in self._kwargs
+        }
+        with h5open(path_from_uri(self.uris[0]), self.dataset, **open_kwargs) as group:
+            links = {key: group.get(key, getlink=True) for key in group}
+        group_path = "/" + (self.dataset or "").strip("/")
+        return {
+            key: (
+                posixpath.relpath(link.path, group_path)
+                if link.path.startswith("/")
+                else link.path
+            )
+            for key, link in links.items()
+            if isinstance(link, h5py.SoftLink)
+        }
 
     def __iter__(self) -> Iterator[Any]:
         """Iterate over the keys of the tree"""

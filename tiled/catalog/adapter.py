@@ -1035,6 +1035,11 @@ class CatalogNodeAdapter:
             return None
         if not getattr(adapter_cls, "supports_lazy_assets", False):
             return None
+        # An adapter may need a property of the data source for this: without it,
+        # there is no point in asking the database about the assets.
+        required_property = getattr(adapter_cls, "lazy_assets_property", None)
+        if required_property and not (ds.properties or {}).get(required_property):
+            return None
 
         # Data source meta only (no assets); the structure is enough (with the
         # file count) to compute the file geometry.
