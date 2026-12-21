@@ -596,3 +596,28 @@ def test_len_is_exact_after_page_fetch(client, lower_bound_count, search, fetch_
     with record_history() as history:
         assert len(results) == N
     assert len(history.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "empty_slice",
+    [
+        lambda c: c.keys()[0:0],
+        lambda c: c.keys().head(0),
+        lambda c: c.values().tail(0),
+        lambda c: c.items()[3:3],
+        lambda c: c.sort(("num", 1)).keys()[0:0],
+    ],
+    ids=["keys", "head", "tail", "middle", "sorted"],
+)
+def test_empty_slice_makes_no_request(client, empty_slice):
+    with record_history() as history:
+        assert empty_slice(client) == []
+    assert history.requests == []
+
+
+@pytest.mark.parametrize("page_size", [0, -1])
+@pytest.mark.parametrize("view", ["keys", "values", "items"])
+def test_page_size_must_be_positive(client, view, page_size):
+    "A page of no entries would never reach the end of the listing."
+    with pytest.raises(ValueError, match="page_size"):
+        getattr(client, view)().page_size(page_size)

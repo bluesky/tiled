@@ -7,6 +7,9 @@ class IterViewBase:
     __slots__ = ("_get_length", "_page_size")
 
     def __init__(self, get_length) -> None:
+        # A page of no entries would never reach the end of the listing.
+        if self._page_size is not None and self._page_size < 1:
+            raise ValueError(f"page_size must be at least 1, not {self._page_size}")
         self._get_length = get_length
 
     def __repr__(self):
@@ -72,6 +75,8 @@ class KeysView(IterViewBase):
             return key
         elif isinstance(index_or_slice, slice):
             start, stop, direction = slice_to_interval(index_or_slice)
+            if start == stop:
+                return []  # An empty slice needs no request.
             if stop is not None:
                 page_size = abs(start - stop)
                 if self._page_size is not None:
@@ -124,6 +129,8 @@ class ItemsView(IterViewBase):
             return item
         elif isinstance(index_or_slice, slice):
             start, stop, direction = slice_to_interval(index_or_slice)
+            if start == stop:
+                return []  # An empty slice needs no request.
             if stop is not None:
                 page_size = abs(start - stop)
                 if self._page_size is not None:
@@ -177,6 +184,8 @@ class ValuesView(IterViewBase):
             return value
         elif isinstance(index_or_slice, slice):
             start, stop, direction = slice_to_interval(index_or_slice)
+            if start == stop:
+                return []  # An empty slice needs no request.
             if stop is not None:
                 page_size = abs(start - stop)
                 if self._page_size is not None:

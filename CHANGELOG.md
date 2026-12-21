@@ -36,6 +36,9 @@ Write the date in place of the "Unreleased" in the case a new version is release
   surfaces it as-is, instead of rewriting URL-query phrasing into Python
   keyword phrasing. Against servers older than this release, the client
   now shows the server's original ("Use ?extend=true ...") message.
+- `keys()`, `values()` and `items()` of a container reject a `page_size`
+  below 1 with a `ValueError`. A page size of 0 used to send requests without
+  end.
 - `len()` of a container asks the server for the count, also right after
   entries were listed. The count that comes with a page of entries may be a
   lower bound, so it is used only for the approximate count in the `repr`.
@@ -114,6 +117,9 @@ Write the date in place of the "Unreleased" in the case a new version is release
   `delete_contents()` without keys.
 - `len()` of search results on a node whose contents come in-line (an xarray
   dataset) counted all the contents, not the results.
+- An empty slice of `keys()`, `values()` or `items()`, such as `[0:0]`,
+  `head(0)` or `tail(0)`, sent requests without end. It returns an empty list
+  and sends none.
 - Requests that overlap on an in-memory SQLite catalog (or authentication
   database) each run in a transaction of their own. They used to share one
   connection, so a commit or rollback of one request applied to the
