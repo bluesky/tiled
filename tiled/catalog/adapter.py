@@ -11,6 +11,7 @@ import shutil
 import time
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime
 from functools import partial, reduce
@@ -165,6 +166,60 @@ def is_unique_violation(exc: IntegrityError) -> bool:
     return "UNIQUE constraint failed" in str(orig)  # SQLite
 
 
+# Looking at one file is a round trip on a network filesystem (a millisecond or more),
+# while the listing of a directory gives the type of its entries for a few microseconds
+# each. When this many of the files are in one directory, the directory is listed.
+LISTING_MIN_FILES = 64
+# The directory may hold many more files than the ones asked about. Its listing is abandoned after
+# this many entries per file asked about, and the files not seen by then are looked at one by one.
+LISTING_ENTRIES_PER_FILE = 50
+# When this many files are left to be looked at one by one, in any number of
+# directories, they are looked at in this many threads.
+LSTAT_MIN_FILES = 64
+LSTAT_THREADS = 16
+
+
+def _links_in_listing(directory, names):
+    """Find the names in the listing of the directory.
+
+    Returns the names that are symbolic links and the names that were found.
+    A name that was not found is not known to be absent: the listing may have
+    been abandoned, the type of the entry may not have been told, or the filesystem
+    may match names more loosely than Python compares them (ignoring case, for example).
+    """
+    links, found = set(), set()
+    limit = LISTING_ENTRIES_PER_FILE * len(names)
+    try:
+        with os.scandir(directory) as entries:
+            for count, entry in enumerate(entries, start=1):
+                if entry.name in names:
+                    try:
+                        # Where the listing does not give the type of the
+                        # entries, this looks at the file, and may fail.
+                        is_link = entry.is_symlink()
+                    except OSError:
+                        pass
+                    else:
+                        found.add(entry.name)
+                        if is_link:
+                            links.add(entry.name)
+                        if len(found) == len(names):
+                            break
+                if count >= limit:
+                    break
+    except OSError:
+        pass  # Not a directory that can be listed.
+    return links, found
+
+
+def _is_link(path):
+    "Tell whether the path is a symbolic link; None if that cannot be told."
+    try:
+        return path.is_symlink()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 def file_uris_outside_directories(data_uris, directories):
     """Return the `file://` URIs that do not lead into one of the directories.
 
@@ -177,32 +232,72 @@ def file_uris_outside_directories(data_uris, directories):
             resolved_directories.append(Path(directory).resolve())
         except (OSError, RuntimeError):
             continue
-    resolved_parents = {}
-    outside = []
-    for data_uri in data_uris:
+
+    def is_outside(resolved):
+        return not any(
+            resolved.is_relative_to(directory) for directory in resolved_directories
+        )
+
+    outside = set()  # positions in data_uris
+    # The files of one data source tend to share a directory. It is resolved
+    # once, and each file is then looked at only for a link.
+    files_by_parent = {}
+    for position, data_uri in enumerate(data_uris):
         if urlparse(data_uri).scheme != "file":
             continue  # not a path
         try:
             path = path_from_uri(data_uri)
             if path.name in ("", ".", ".."):
-                resolved = path.resolve()
+                if is_outside(path.resolve()):
+                    outside.add(position)
             else:
-                # The files of one data source tend to share a directory.
-                # Resolve it once, then look at each file only for a link.
-                if path.parent not in resolved_parents:
-                    resolved_parents[path.parent] = path.parent.resolve()
-                resolved = resolved_parents[path.parent] / path.name
-                if resolved.is_symlink():
-                    resolved = resolved.resolve()
+                files_by_parent.setdefault(path.parent, []).append(
+                    (position, path.name)
+                )
         except (OSError, RuntimeError, ValueError):
             # For example a loop of symbolic links, or a null byte.
-            outside.append(data_uri)
+            outside.add(position)
+    resolved_parents = {}
+    links = set()  # (parent, name)
+    unseen = []  # (parent, name) of the files that no listing showed
+    for parent, files in files_by_parent.items():
+        try:
+            resolved_parents[parent] = parent.resolve()
+        except (OSError, RuntimeError, ValueError):
+            outside.update(position for position, _ in files)
             continue
-        if not any(
-            resolved.is_relative_to(directory) for directory in resolved_directories
-        ):
-            outside.append(data_uri)
-    return outside
+        names = {name for _, name in files}
+        found = set()
+        if len(names) >= LISTING_MIN_FILES:
+            listed_links, found = _links_in_listing(resolved_parents[parent], names)
+            links.update((parent, name) for name in listed_links)
+        unseen.extend((parent, name) for name in names - found)
+    # These are looked at one by one.
+    paths = [resolved_parents[parent] / name for parent, name in unseen]
+    if len(paths) >= LSTAT_MIN_FILES:
+        with ThreadPoolExecutor(LSTAT_THREADS) as pool:
+            answers = list(pool.map(_is_link, paths))
+    else:
+        answers = [_is_link(path) for path in paths]
+    unknown = {file for file, answer in zip(unseen, answers) if answer is None}
+    links.update(file for file, answer in zip(unseen, answers) if answer)
+    for parent, resolved_parent in resolved_parents.items():
+        for position, name in files_by_parent[parent]:
+            if (parent, name) in unknown:
+                outside.add(position)
+                continue
+            resolved = resolved_parent / name
+            if (parent, name) in links:
+                try:
+                    resolved = resolved.resolve()
+                except (OSError, RuntimeError, ValueError):
+                    outside.add(position)
+                    continue
+            if is_outside(resolved):
+                outside.add(position)
+    return [
+        data_uri for position, data_uri in enumerate(data_uris) if position in outside
+    ]
 
 
 # When a read fails because the catalog structure shape is ahead of the data

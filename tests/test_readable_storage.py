@@ -2,6 +2,7 @@
 External files are served only from the server's readable storage.
 """
 
+import os
 import sqlite3
 
 import pandas
@@ -9,7 +10,7 @@ import pytest
 import zarr
 from starlette.status import HTTP_200_OK, HTTP_403_FORBIDDEN
 
-from tiled.catalog import from_uri
+from tiled.catalog import adapter, from_uri
 from tiled.catalog.adapter import file_uris_outside_directories
 from tiled.client import Context, from_context
 from tiled.client.utils import ClientError
@@ -262,17 +263,25 @@ def test_asset_in_readable_object_storage(database, data_uri, accepted):
         assert ("x" in client) is accepted
 
 
+def data_source_of(client, key):
+    (data_source,) = client.context.http_client.get(
+        f"/api/v1/metadata/{key}", params={"include_data_sources": "true"}
+    ).json()["data"]["attributes"]["data_sources"]
+    return data_source
+
+
+def put_data_source(client, key, data_source):
+    return client.context.http_client.put(
+        f"/api/v1/data_source/{key}", json={"data_source": data_source}
+    )
+
+
 def test_data_source_cannot_be_changed_to_file_outside_readable_storage(client, layout):
     register_csv(client, "x", ensure_uri(layout / "readable" / "ok.csv"))
-    http_client = client.context.http_client
-    (data_source,) = http_client.get(
-        "/api/v1/metadata/x", params={"include_data_sources": "true"}
-    ).json()["data"]["attributes"]["data_sources"]
+    data_source = data_source_of(client, "x")
     data_source["assets"][0]["data_uri"] = ensure_uri(layout / "outside" / "secret.csv")
 
-    response = http_client.put(
-        "/api/v1/data_source/x", json={"data_source": data_source}
-    )
+    response = put_data_source(client, "x", data_source)
 
     assert response.status_code == HTTP_403_FORBIDDEN
     assert client["x"].read().equals(df)
@@ -317,3 +326,173 @@ def test_file_uris_outside_directories(layout):
     assert file_uris_outside_directories(uris[:1], []) == uris[:1]
     # Both directories are readable.
     assert file_uris_outside_directories(uris, [readable, layout / "outside"]) == []
+
+
+@pytest.fixture
+def crowded(layout):
+    """
+    The layout, with many files in the readable directory, and a few in each
+    of several directories in it.
+
+    readable/
+        000.csv ... 199.csv
+        inside.csv           -> ok.csv
+        dangling-inside.csv  -> nothing.csv        (in readable/, does not exist)
+        dangling-outside.csv -> ../outside/nothing.csv
+        scan_0/ ... scan_11/
+            0.csv ... 4.csv
+            link.csv         -> ../../outside/secret.csv
+    """
+    readable = layout / "readable"
+    for i in range(200):
+        (readable / f"{i:03d}.csv").write_text("x\n1\n")
+    (readable / "inside.csv").symlink_to(readable / "ok.csv")
+    (readable / "dangling-inside.csv").symlink_to(readable / "nothing.csv")
+    (readable / "dangling-outside.csv").symlink_to(layout / "outside" / "nothing.csv")
+    for i in range(12):
+        (readable / f"scan_{i}").mkdir()
+        for j in range(5):
+            (readable / f"scan_{i}" / f"{j}.csv").write_text("x\n1\n")
+        (readable / f"scan_{i}" / "link.csv").symlink_to(
+            layout / "outside" / "secret.csv"
+        )
+    return layout
+
+
+# Names of files in readable/ that are asked about: every other one of the
+# numbered files, so that a listing that is abandoned has not shown them all.
+CROWDED = [f"{i:03d}.csv" for i in range(0, 200, 2)]
+CROWDED[10:10] = ["link.csv", "inside.csv", "missing.csv"]
+CROWDED += ["dangling-inside.csv", "dangling-outside.csv"]
+LINKS = {"link.csv", "inside.csv", "dangling-inside.csv", "dangling-outside.csv"}
+
+
+def crowded_uris(layout):
+    "URIs of files in and below readable/, and the ones that lead outside of it."
+    names = CROWDED + ["linked/secret.csv"]
+    for i in range(12):
+        names += [f"scan_{i}/{j}.csv" for j in range(5)] + [f"scan_{i}/link.csv"]
+    # A directory that does not exist is judged by where it would be.
+    names += [f"new/{i}.csv" for i in range(3)]
+    names += [f"../outside/new/{i}.csv" for i in range(3)]
+    outside = [
+        name
+        for name in names
+        if name.endswith("link.csv")
+        or name == "dangling-outside.csv"
+        or name.startswith(("linked/", "../"))
+    ]
+    readable = layout / "readable"
+    return (
+        [ensure_uri(readable / name) for name in names],
+        [ensure_uri(readable / name) for name in outside],
+    )
+
+
+def listing_without_types(untold):
+    """A stand-in for `os.scandir` on a filesystem whose listing does not give
+    the type of its entries. Telling it reads the file, which fails for the
+    names in `untold`."""
+    scandir = os.scandir
+
+    def fail():
+        raise PermissionError
+
+    class Entry:
+        def __init__(self, entry):
+            self.name = entry.name
+            self.is_symlink = fail if entry.name in untold else entry.is_symlink
+
+    class Listing:
+        def __init__(self, path):
+            self.entries = scandir(path)
+
+        def __enter__(self):
+            return map(Entry, self.entries.__enter__())
+
+        def __exit__(self, *args):
+            return self.entries.__exit__(*args)
+
+    return Listing
+
+
+UNTOLD = {"link.csv", "inside.csv", "002.csv"}
+# The ways in which many files are looked at, as attributes of the module.
+WAYS = {
+    "listing": {},
+    "listing-abandoned": {"LISTING_MIN_FILES": 1, "LISTING_ENTRIES_PER_FILE": 1},
+    "listing-of-every-directory": {"LISTING_MIN_FILES": 1},
+    "listing-shows-nothing": {"_links_in_listing": lambda *args: (set(), set())},
+    "listing-without-types": {"os.scandir": listing_without_types(UNTOLD)},
+    "one-by-one-in-threads": {"LISTING_MIN_FILES": 1000},
+    "one-by-one": {"LISTING_MIN_FILES": 1000, "LSTAT_MIN_FILES": 1000},
+}
+
+
+@pytest.fixture
+def way(request, monkeypatch):
+    for name, value in WAYS[request.param].items():
+        monkeypatch.setattr(f"tiled.catalog.adapter.{name}", value)
+    return request.param
+
+
+@pytest.mark.parametrize("way", WAYS, indirect=True)
+def test_files_are_judged_alike_however_they_are_looked_at(crowded, way):
+    readable = crowded / "readable"
+    uris, expected = crowded_uris(crowded)
+
+    assert file_uris_outside_directories(uris, [readable]) == expected
+    # A URI given twice is reported twice, in the order given.
+    assert (
+        file_uris_outside_directories(uris + expected[:1], [readable])
+        == expected + expected[:1]
+    )
+    assert file_uris_outside_directories(uris, []) == uris
+
+
+@pytest.mark.parametrize(
+    "way, hidden",
+    [
+        ("listing", set()),
+        ("listing-without-types", UNTOLD),
+        ("listing-abandoned", None),  # some of the names; which ones varies
+    ],
+    indirect=["way"],
+)
+def test_listing_tells_links_among_the_names_that_it_shows(crowded, way, hidden):
+    present = set(CROWDED) - {"missing.csv"}
+
+    links, found = adapter._links_in_listing(crowded / "readable", set(CROWDED))
+
+    assert links == LINKS & found
+    if hidden is None:
+        assert found < present
+    else:
+        assert found == present - hidden
+
+
+@pytest.mark.parametrize(
+    "way, hidden",
+    [("listing", set()), ("listing-without-types", UNTOLD)],
+    indirect=["way"],
+)
+def test_file_that_the_listing_does_not_show_is_looked_at(
+    crowded, monkeypatch, way, hidden
+):
+    "It may still be a link. If it cannot be looked at either, it is refused."
+    readable = crowded / "readable"
+    uris, expected = crowded_uris(crowded)
+    looked_at = []
+    is_link = adapter._is_link
+    monkeypatch.setattr(
+        adapter, "_is_link", lambda path: looked_at.append(path) or is_link(path)
+    )
+
+    assert file_uris_outside_directories(uris, [readable]) == expected
+    names = {path.name for path in looked_at if path.parent == readable.resolve()}
+    assert names == hidden | {"missing.csv"}
+
+    monkeypatch.setattr(adapter, "_is_link", lambda path: None)
+    refused = file_uris_outside_directories(uris, [readable])
+    assert {ensure_uri(readable / name) for name in names} <= set(refused)
+    assert ensure_uri(readable / "000.csv") not in refused

@@ -3,6 +3,16 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The check that the files of a data source are in readable storage reads the
+  listing of a directory that holds many of them, instead of looking at each
+  file, and looks at the remaining files in several threads. On a network
+  filesystem, where looking at a file takes a millisecond or more, registering
+  or reading a data source of thousands of files spent most of its time there.
+
 ## v0.2.25 (2026-12-21)
 
 ### Changed
