@@ -12,6 +12,9 @@ Write the date in place of the "Unreleased" in the case a new version is release
   file, and looks at the remaining files in several threads. On a network
   filesystem, where looking at a file takes a millisecond or more, registering
   or reading a data source of thousands of files spent most of its time there.
+- When a data source is updated, only the assets that it does not have yet
+  are checked to be in readable storage. An asset that it already has was
+  checked when it was registered, and is checked again whenever it is read.
 
 ## v0.2.25 (2026-12-21)
 

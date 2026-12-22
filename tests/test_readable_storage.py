@@ -287,6 +287,58 @@ def test_data_source_cannot_be_changed_to_file_outside_readable_storage(client, 
     assert client["x"].read().equals(df)
 
 
+def test_only_new_assets_are_judged_when_data_source_is_updated(
+    client, layout, monkeypatch
+):
+    "A client may send all the assets of a data source with every update."
+    readable = layout / "readable"
+    register_csv(client, "x", ensure_uri(readable / "ok.csv"))
+    judged = []
+    monkeypatch.setattr(
+        adapter,
+        "file_uris_outside_directories",
+        lambda data_uris, directories: (
+            judged.extend(data_uris)
+            or file_uris_outside_directories(data_uris, directories)
+        ),
+    )
+
+    def add_asset(data_source, path):
+        data_source["assets"].append(
+            {
+                "data_uri": ensure_uri(path),
+                "is_directory": False,
+                "parameter": "data_uris",
+                "num": len(data_source["assets"]),
+            }
+        )
+        return put_data_source(client, "x", data_source)
+
+    df.to_csv(readable / "more.csv", index=False)
+    data_source = data_source_of(client, "x")
+    assert add_asset(data_source, readable / "more.csv").status_code == HTTP_200_OK
+    assert judged == [ensure_uri(readable / "more.csv")]
+    # A new asset is refused as before, among any number of registered ones.
+    response = add_asset(data_source_of(client, "x"), layout / "outside" / "secret.csv")
+    assert response.status_code == HTTP_403_FORBIDDEN
+    assert len(data_source_of(client, "x")["assets"]) == 2
+
+    # A registered asset that has come to lead outside is not noticed by an
+    # update, which changes nothing about it...
+    (readable / "ok.csv").unlink()
+    (readable / "ok.csv").symlink_to(layout / "outside" / "secret.csv")
+    del judged[:]
+    data_source = data_source_of(client, "x")
+    assert put_data_source(client, "x", data_source).status_code == HTTP_200_OK
+    assert judged == []
+    # ...and is still not served.
+    response = client.context.http_client.get(
+        "/api/v1/table/full/x", params={"format": "text/csv"}
+    )
+    assert response.status_code == HTTP_403_FORBIDDEN
+    assert b"7,8.0" not in response.content
+
+
 def test_readable_storage_reached_through_a_link(tmp_path):
     "The storage directory may itself be a symbolic link."
     real = tmp_path / "real"
