@@ -1520,7 +1520,7 @@ class CatalogNodeAdapter:
             return type(self)(self.context, refreshed_node)
 
     async def _put_assets(
-        self, db: AsyncSession, assets, registered=frozenset()
+        self, db: AsyncSession, assets, data_source_id=None
     ) -> dict[str, int]:
         """Find the given assets, creating those that do not exist yet.
 
@@ -1528,9 +1528,26 @@ class CatalogNodeAdapter:
         together, in batches, so that the number of statements does not grow
         with the number of assets: a data source may have thousands of them.
 
-        The locations in `registered` are those of assets that the data source
-        already has. They are not judged again here.
+        The assets are for the data source with the given id, if it exists
+        already. The locations of the assets that it has are not checked
+        again: they were checked when the assets were registered, and are
+        checked whenever they are read. A client that sends all the assets
+        with every update thus has only the new ones looked at.
         """
+        registered = set()
+        if data_source_id is not None:
+            registered.update(
+                await db.scalars(
+                    select(orm.Asset.data_uri)
+                    .join(
+                        orm.DataSourceAssetAssociation,
+                        orm.DataSourceAssetAssociation.asset_id == orm.Asset.id,
+                    )
+                    .where(
+                        orm.DataSourceAssetAssociation.data_source_id == data_source_id
+                    )
+                )
+            )
         # The locations come from the client when it registers external data.
         await self._require_readable(
             [asset.data_uri for asset in assets if asset.data_uri not in registered]
@@ -1632,27 +1649,17 @@ class CatalogNodeAdapter:
                     ),
                 )
             # Add assets and associate them with the data_source. An asset
-            # that is already associated with it is left as it is. Its
-            # location was judged when it was registered and is judged again
-            # whenever it is read, so a client that sends all the assets with
-            # every update has only the new ones looked at.
-            registered = {
-                data_uri: asset_id
-                for data_uri, asset_id in await db.execute(
-                    select(orm.Asset.data_uri, orm.Asset.id)
-                    .join(
-                        orm.DataSourceAssetAssociation,
-                        orm.DataSourceAssetAssociation.asset_id == orm.Asset.id,
-                    )
-                    .where(
+            # that is already associated with it is left as it is.
+            asset_ids = await self._put_assets(
+                db, data_source.assets, data_source_id=data_source.id
+            )
+            associated = set(
+                await db.scalars(
+                    select(orm.DataSourceAssetAssociation.asset_id).where(
                         orm.DataSourceAssetAssociation.data_source_id == data_source.id
                     )
                 )
-            }
-            asset_ids = await self._put_assets(
-                db, data_source.assets, registered=registered.keys()
             )
-            associated = set(registered.values())
             associations = []
             for asset in data_source.assets:
                 asset_id = asset_ids[asset.data_uri]
