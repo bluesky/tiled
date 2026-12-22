@@ -10,8 +10,8 @@ import pytest
 import zarr
 from starlette.status import HTTP_200_OK, HTTP_403_FORBIDDEN
 
+from tiled import utils
 from tiled.catalog import adapter, from_uri
-from tiled.catalog.adapter import file_uris_outside_directories
 from tiled.client import Context, from_context
 from tiled.client.utils import ClientError
 from tiled.server.app import build_app
@@ -19,7 +19,7 @@ from tiled.structures.array import ArrayStructure
 from tiled.structures.core import StructureFamily
 from tiled.structures.data_source import Asset, DataSource, Management
 from tiled.structures.table import TableStructure
-from tiled.utils import ensure_uri
+from tiled.utils import ensure_uri, file_uris_outside_directories
 
 from .utils import fail_with_status_code
 
@@ -484,7 +484,7 @@ WAYS = {
 @pytest.fixture
 def way(request, monkeypatch):
     for name, value in WAYS[request.param].items():
-        monkeypatch.setattr(f"tiled.catalog.adapter.{name}", value)
+        monkeypatch.setattr(f"tiled.utils.{name}", value)
     return request.param
 
 
@@ -514,7 +514,7 @@ def test_files_are_judged_alike_however_they_are_looked_at(crowded, way):
 def test_listing_tells_links_among_the_names_that_it_shows(crowded, way, hidden):
     present = set(CROWDED) - {"missing.csv"}
 
-    links, found = adapter._links_in_listing(crowded / "readable", set(CROWDED))
+    links, found = utils._links_in_listing(crowded / "readable", set(CROWDED))
 
     assert links == LINKS & found
     if hidden is None:
@@ -535,16 +535,16 @@ def test_file_that_the_listing_does_not_show_is_looked_at(
     readable = crowded / "readable"
     uris, expected = crowded_uris(crowded)
     looked_at = []
-    is_link = adapter._is_link
+    is_link = utils._is_link
     monkeypatch.setattr(
-        adapter, "_is_link", lambda path: looked_at.append(path) or is_link(path)
+        utils, "_is_link", lambda path: looked_at.append(path) or is_link(path)
     )
 
     assert file_uris_outside_directories(uris, [readable]) == expected
     names = {path.name for path in looked_at if path.parent == readable.resolve()}
     assert names == hidden | {"missing.csv"}
 
-    monkeypatch.setattr(adapter, "_is_link", lambda path: None)
+    monkeypatch.setattr(utils, "_is_link", lambda path: None)
     refused = file_uris_outside_directories(uris, [readable])
     assert {ensure_uri(readable / name) for name in names} <= set(refused)
     assert ensure_uri(readable / "000.csv") not in refused
