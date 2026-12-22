@@ -48,7 +48,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB, REGCONFIG, TEXT
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased, selectinload
+from sqlalchemy.orm import aliased, joinedload, selectinload
 from sqlalchemy.sql.expression import cast as sql_cast
 from sqlalchemy.sql.sqltypes import MatchType
 from starlette.status import (
@@ -509,9 +509,11 @@ class CatalogNodeAdapter:
             self.default_sorting_direction,
         ) = construct_order_by_clauses(self.sorting)
         self.conditions = conditions or []
-        # (AccessTagsFilter, compiled clause) pairs kept separate from
-        # `conditions`. In non-deep mode `apply_conditions` appends each clause;
-        # in deep mode `_scope_statement` applies the query along the path.
+        # AccessTagsFilter queries, kept separate from `conditions`. Their
+        # clauses are built when a statement needs them, because many adapters
+        # are only passed through on the way down a path. In non-deep mode
+        # `apply_conditions` appends a clause for each query; in deep mode
+        # `_scope_statement` applies the query along the path.
         self.access_filters = access_filters or []
         self.queries = queries or []
         # When True, listing/counting methods below scope to ALL descendants
@@ -682,10 +684,14 @@ class CatalogNodeAdapter:
             return DataSource.from_orm(data_sources[0], include_assets=False).structure
         return None
 
-    def apply_conditions(self, statement):
+    def apply_conditions(self, statement, access_filters=True):
         conditions = list(self.conditions)
-        if not self.deep:
-            conditions.extend(clause for _, clause in self.access_filters)
+        if access_filters and not self.deep:
+            dialect_name = self.context.engine.dialect.name
+            conditions.extend(
+                _access_tags_predicate(query, orm.Node, self.node.id, dialect_name)
+                for query in self.access_filters
+            )
         # IF this is a sqlite database and we are doing a full text MATCH
         # query, we need a JOIN with the FTS5 virtual table.
         if (self.context.engine.dialect.name == "sqlite") and any(
@@ -832,13 +838,29 @@ class CatalogNodeAdapter:
             return await first_level.lookup_adapter(segments[1:])
 
         statement = node_from_segments(segments, root_id=self.node.id)
-        statement = self.apply_conditions(statement)  # Conditions on the child node
+        # Conditions on the child node. The access filters are checked below,
+        # on the one node found, instead of in the query: the filter of a
+        # principal with thousands of tags is large, and sending it to the
+        # database to select a single node costs far more than the lookup.
+        statement = self.apply_conditions(statement, access_filters=False)
+        # One node is selected, so its data sources and access tags are read
+        # in the same query, with joins, instead of in one more query each.
         statement = statement.options(
-            selectinload(orm.Node.data_sources).selectinload(orm.DataSource.structure)
+            joinedload(orm.Node.data_sources).joinedload(orm.DataSource.structure),
+            joinedload(orm.Node.access_tags),
         )
 
         async with self.context.session() as db:
-            node = (await db.execute(statement)).scalar()
+            node = (await db.execute(statement)).unique().scalar()
+        if (
+            node is not None
+            and not self.deep
+            and not all(
+                node_carries_access_tag(node, query) for query in self.access_filters
+            )
+        ):
+            # To the requester, a node that they may not see does not exist.
+            node = None
         if node is None:
             # Maybe the node does not exist, or maybe we have jumped _inside_ a file
             # whose internal contents are not indexed.
@@ -1272,7 +1294,7 @@ class CatalogNodeAdapter:
         if self.max_depth is not None:
             statement = statement.where(orm.NodesClosure.depth <= self.max_depth)
         dialect_name = self.context.engine.dialect.name
-        for query, _ in self.access_filters:
+        for query in self.access_filters:
             statement = statement.where(
                 _access_tags_predicate(query, orm.Node, orm.Node.parent, dialect_name)
             )
@@ -3162,12 +3184,7 @@ def _access_tags_predicate(query, node, parent, dialect_name):
 
 
 def access_tags_filter(query, tree):
-    condition = _access_tags_predicate(
-        query, orm.Node, tree.node.id, tree.context.engine.dialect.name
-    )
-    return tree.new_variation(
-        access_filters=tree.access_filters + [(query, condition)],
-    )
+    return tree.new_variation(access_filters=tree.access_filters + [query])
 
 
 def in_or_not_in_sqlite(query, tree, method):
@@ -3234,6 +3251,16 @@ _IN_OR_NOT_IN_DIALECT_DISPATCH: dict[str, Callable] = {
     "sqlite": in_or_not_in_sqlite,
     "postgresql": in_or_not_in_postgresql,
 }
+
+
+def node_carries_access_tag(node: orm.Node, query: AccessTagsFilter) -> bool:
+    """Whether a loaded node carries one of the query's tags.
+
+    This is `_access_tags_predicate` for a node that was already read from the
+    database, with its access tags. Tags are compared by name.
+    """
+    names = {tag.name for tag in node.access_tags}
+    return not names.isdisjoint(query.tags)
 
 
 def in_or_not_in(query, tree, method):

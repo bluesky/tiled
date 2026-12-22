@@ -24,6 +24,9 @@ Write the date in place of the "Unreleased" in the case a new version is release
   dependencies of a route again on every request. Code that read the settings
   from `app.dependency_overrides[get_settings]()` should call
   `app.state.get_settings()`.
+- Looking up a node by its path no longer sends the access tags of the
+  principal to the database for each segment of the path. Each node on the way
+  is read in one query and checked by the names of its own tags.
 
 ## v0.2.24 (2026-12-12)
 

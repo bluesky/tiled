@@ -67,6 +67,8 @@ async def get_entry(
         entry = entry.with_session_state(session_state)
     # start at the root
     # filter and keep only what we are allowed to see from here
+    # Every entry above the requested one is used only to look up the next
+    # segment of the path.
     entry = await filter_for_access(
         entry,
         access_policy,
@@ -75,6 +77,7 @@ async def get_entry(
         authn_scopes,
         ["read:metadata"],
         metrics,
+        lookup_only=bool(path_parts),
     )
     try:
         for i, segment in enumerate(path_parts):
@@ -101,6 +104,7 @@ async def get_entry(
                 authn_scopes,
                 ["read:metadata"],
                 metrics,
+                lookup_only=i < len(path_parts) - 1,
             )
 
         # Now check that we have the requested scope according to the access policy
