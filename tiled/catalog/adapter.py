@@ -3183,6 +3183,16 @@ def _access_tags_predicate(query, node, parent, dialect_name):
     )
 
 
+def node_carries_access_tag(node: orm.Node, query: AccessTagsFilter) -> bool:
+    """Whether a loaded node carries one of the query's tags.
+
+    This is `_access_tags_predicate` for a node that was already read from the
+    database, with its access tags. Tags are compared by name.
+    """
+    names = {tag.name for tag in node.access_tags}
+    return not names.isdisjoint(query.tags)
+
+
 def access_tags_filter(query, tree):
     return tree.new_variation(access_filters=tree.access_filters + [query])
 
@@ -3251,16 +3261,6 @@ _IN_OR_NOT_IN_DIALECT_DISPATCH: dict[str, Callable] = {
     "sqlite": in_or_not_in_sqlite,
     "postgresql": in_or_not_in_postgresql,
 }
-
-
-def node_carries_access_tag(node: orm.Node, query: AccessTagsFilter) -> bool:
-    """Whether a loaded node carries one of the query's tags.
-
-    This is `_access_tags_predicate` for a node that was already read from the
-    database, with its access tags. Tags are compared by name.
-    """
-    names = {tag.name for tag in node.access_tags}
-    return not names.isdisjoint(query.tags)
 
 
 def in_or_not_in(query, tree, method):
