@@ -130,6 +130,15 @@ class StreamingCache:
     async def close(self, node_id):
         await self._datastore.close(node_id)
 
+    async def close_many(self, node_ids):
+        "Close the streams of several nodes, in the given order."
+        close_many = getattr(self._datastore, "close_many", None)
+        if close_many is not None:
+            await close_many(node_ids)
+        else:
+            for node_id in node_ids:
+                await self._datastore.close(node_id)
+
     def make_ws_handler(self, websocket, formatter, uri, node_id, schema):
         return self._datastore.make_ws_handler(
             websocket, formatter, uri, node_id, schema
@@ -552,6 +561,10 @@ class TTLCacheDatastore(StreamingDatastore):
 
 @register_datastore("redis")
 class RedisStreamingDatastore(StreamingDatastore):
+    # How many streams `close_many` closes in one transaction, which Redis
+    # executes without serving any other client.
+    CLOSE_MANY_BATCH_SIZE = 500
+
     def __init__(self, settings: dict[str, Any]):
         self._settings = settings
         self._client = _build_redis_client(settings)
@@ -611,6 +624,31 @@ class RedisStreamingDatastore(StreamingDatastore):
         pipeline.expire(self._key(f"sequence:{node_id}"), 1 + self.data_ttl)
         pipeline.publish(self._key(f"notify:{node_id}"), sequence)
         await pipeline.execute()
+
+    async def close_many(self, node_ids):
+        """
+        The same as `close` for each of the nodes, in two round trips for
+        every CLOSE_MANY_BATCH_SIZE of them instead of two for each.
+        """
+        metadata = safe_json_dump(
+            {"timestamp": datetime.now().isoformat(), "end_of_stream": True}
+        )
+        for start in range(0, len(node_ids), self.CLOSE_MANY_BATCH_SIZE):
+            batch = node_ids[start : start + self.CLOSE_MANY_BATCH_SIZE]
+            pipeline = self.client.pipeline()
+            for node_id in batch:
+                pipeline.incr(self._key(f"sequence:{node_id}"))
+            sequences = await pipeline.execute()
+            pipeline = self.client.pipeline()
+            for node_id, sequence in zip(batch, sequences):
+                data_key = self._key(f"data:{node_id}:{sequence}")
+                pipeline.hset(
+                    data_key, mapping={"sequence": sequence, "metadata": metadata}
+                )
+                pipeline.expire(data_key, self.data_ttl)
+                pipeline.expire(self._key(f"sequence:{node_id}"), 1 + self.data_ttl)
+                pipeline.publish(self._key(f"notify:{node_id}"), sequence)
+            await pipeline.execute()
 
     async def get(self, key, *fields):
         return await self.client.hmget(self._key(key), *fields)

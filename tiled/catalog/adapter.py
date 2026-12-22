@@ -53,6 +53,7 @@ from sqlalchemy.orm import aliased, selectinload
 from sqlalchemy.sql.expression import cast as sql_cast
 from sqlalchemy.sql.sqltypes import MatchType
 from starlette.status import (
+    HTTP_400_BAD_REQUEST,
     HTTP_403_FORBIDDEN,
     HTTP_404_NOT_FOUND,
     HTTP_405_METHOD_NOT_ALLOWED,
@@ -221,6 +222,10 @@ DELETE_ASSETS_WORK_MEM = os.getenv("TILED_DELETE_ASSETS_WORK_MEM", "256MB")
 # If a data source has many assets, they are registered this many at a time,
 # to keep the number of bound parameters of a statement within what the database accepts.
 ASSETS_BATCH_SIZE = 500
+
+# The largest number of descendants of a node whose streams are closed together
+# with its own, in one request. See CatalogNodeAdapter.close_stream.
+MAX_NODES_OF_RECURSIVE_STREAM_CLOSE = 10_000
 
 # When data is uploaded, how is it saved?
 # TODO: Make this configurable at Catalog construction time.
@@ -2233,7 +2238,18 @@ class CatalogNodeAdapter:
                     node_id=self.node.id,
                 )
 
-    async def close_stream(self):
+    async def close_stream(self, recursive=False):
+        """Declare the end of the stream of writes to this node.
+
+        If `recursive`, the streams of all the nodes below this node are closed
+        as well, the deepest first and this node last. This is meant for the
+        tree of a single dataset, such as a Bluesky run, and is refused for a
+        node with more than MAX_NODES_OF_RECURSIVE_STREAM_CLOSE descendants.
+
+        Returns the number of nodes whose stream was closed.
+        """
+        if recursive:
+            return await self._close_stream_tree()
         if self.context.streaming_cache:
             await self.context.streaming_cache.close(self.node.id)
         if self.context.webhook_dispatcher:
@@ -2248,6 +2264,65 @@ class CatalogNodeAdapter:
                 # directly on this node are included in the ancestor walk.
                 node_id=self.node.id,
             )
+        return 1
+
+    async def _close_stream_tree(self):
+        "Close the streams of the descendants of this node, then its own."
+        below = (
+            orm.NodesClosure.ancestor == self.node.id,
+            orm.NodesClosure.depth >= 1,
+        )
+        # Count the descendants first, and no further than the limit: sorting
+        # them would read all of them, and a container can hold millions.
+        too_many = (
+            select(orm.NodesClosure.descendant)
+            .where(*below)
+            .offset(MAX_NODES_OF_RECURSIVE_STREAM_CLOSE)
+            .limit(1)
+        )
+        statement = (
+            select(orm.Node.id, orm.Node.key, orm.Node.parent)
+            .join(orm.NodesClosure, orm.NodesClosure.descendant == orm.Node.id)
+            .where(*below)
+            .order_by(orm.NodesClosure.depth.desc(), orm.Node.id)
+        )
+        async with self.context.session() as db:
+            if (await db.execute(too_many)).first() is not None:
+                raise HTTPException(
+                    status_code=HTTP_400_BAD_REQUEST,
+                    detail=(
+                        "This node has more than "
+                        f"{MAX_NODES_OF_RECURSIVE_STREAM_CLOSE} descendants. Their "
+                        "streams cannot be closed in one request."
+                    ),
+                )
+            descendants = (await db.execute(statement)).all()
+        node_ids = [node_id for node_id, _, _ in descendants] + [self.node.id]
+        if self.context.streaming_cache:
+            await self.context.streaming_cache.close_many(node_ids)
+        if self.context.webhook_dispatcher:
+            # The path of a node is that of its parent and its own key. Parents
+            # are less deep than their children, so they come later in the list.
+            paths = {self.node.id: list(await self.path_segments())}
+            keys = {self.node.id: self.node.key}
+            for node_id, key, parent in reversed(descendants):
+                paths[node_id] = [*paths[parent], key]
+                keys[node_id] = key
+            timestamp = datetime.now(tz=UTC)
+            await self.context.webhook_dispatcher.dispatch_many(
+                [
+                    (
+                        StreamClosedEvent(
+                            timestamp=timestamp,
+                            key=keys[node_id],
+                            path=paths[node_id],
+                        ),
+                        node_id,
+                    )
+                    for node_id in node_ids
+                ]
+            )
+        return len(node_ids)
 
     def make_ws_handler(self, websocket, formatter, uri):
         schema = self.make_ws_schema()

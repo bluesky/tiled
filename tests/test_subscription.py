@@ -1,9 +1,11 @@
+import contextlib
 import copy
 import sys
 import threading
 import time
 import uuid
 
+import httpx2 as httpx
 import numpy as np
 import pandas as pd
 import pyarrow
@@ -11,6 +13,7 @@ import pytest
 import tifffile
 import websockets.exceptions
 from pandas.testing import assert_frame_equal
+from starlette.status import HTTP_400_BAD_REQUEST
 from starlette.testclient import WebSocketDenialResponse
 
 from tiled.client import from_context
@@ -343,6 +346,81 @@ def test_subscribe_to_stream_closed(
         assert not event.is_set()
         x.close_stream()
         assert event.wait(timeout=10.0), "Timeout waiting for messages"
+
+
+def test_close_stream_recursive(tiled_websocket_context, monkeypatch):
+    """Closing a stream recursively closes those of all the nodes below it"""
+    context = tiled_websocket_context
+    client = from_context(context)
+    unique_key = f"test_close_stream_recursive_{uuid.uuid4().hex[:8]}"
+    run = client.create_container(unique_key)
+    stream = run.create_container("primary")
+    array = stream.write_array(np.arange(3), key="x")
+    other = client.create_container(f"{unique_key}_other")
+
+    def notify(event):
+        def callback(sub):
+            event.set()
+
+        return callback
+
+    with contextlib.ExitStack() as stack:
+        closed = {}
+        callbacks = []  # A subscription does not keep its callbacks alive.
+        for name, node in [
+            ("run", run),
+            ("stream", stream),
+            ("array", array),
+            ("other", other),
+        ]:
+            sub = stack.enter_context(node.subscribe().start_in_thread())
+            closed[name] = threading.Event()
+            callbacks.append(notify(closed[name]))
+            sub.stream_closed.add_callback(callbacks[-1])
+
+        run.close_stream(recursive=True)
+        for name in ("run", "stream", "array"):
+            assert closed[name].wait(timeout=10.0), f"Stream of {name} not closed"
+        # A node that is not below the one closed is left alone.
+        assert not closed["other"].is_set()
+        other.close_stream()
+        assert closed["other"].wait(timeout=10.0)
+
+    # A node with too many descendants is refused, and nothing is closed.
+    monkeypatch.setattr("tiled.catalog.adapter.MAX_NODES_OF_RECURSIVE_STREAM_CLOSE", 1)
+    with stream.subscribe().start_in_thread() as sub:
+        event = threading.Event()
+        callback = notify(event)
+        sub.stream_closed.add_callback(callback)
+        with fail_with_status_code(HTTP_400_BAD_REQUEST):
+            run.close_stream(recursive=True)
+        assert not event.wait(timeout=0.5)
+        # One descendant is within the limit.
+        stream.close_stream(recursive=True)
+        assert event.wait(timeout=10.0)
+
+
+def test_close_stream_recursive_unsupported_by_server(tiled_websocket_context):
+    """A server that ignores `recursive` is not mistaken for one that obeys it"""
+    context = tiled_websocket_context
+    client = from_context(context)
+    x = client.create_container(f"test_close_unsupported_{uuid.uuid4().hex[:8]}")
+
+    def respond_as_old_server(request):
+        return httpx.Response(200, content=b"null", request=request)
+
+    original_send = context.http_client.send
+    try:
+        context.http_client.send = lambda request, **kwargs: (
+            respond_as_old_server(request)
+            if "/stream/close/" in request.url.path
+            else original_send(request, **kwargs)
+        )
+        x.close_stream()
+        with pytest.raises(NotImplementedError, match="does not support"):
+            x.close_stream(recursive=True)
+    finally:
+        context.http_client.send = original_send
 
 
 def test_subscribe_to_disconnected(

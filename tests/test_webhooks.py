@@ -584,6 +584,44 @@ class TestWebhookIntegration:
         assert event["type"] == EventType.stream_closed
         assert event["key"] == node_key
 
+    @respx.mock
+    def test_close_stream_recursive_fires_webhook_for_each_node(
+        self, http: httpx.Client, client: Container, node_key: str
+    ) -> None:
+        """Closing the streams of a node and its descendants in one request
+        dispatches the same stream-closed events as closing them one by one."""
+        received = _capturing_mock()
+
+        run = client.create_container(node_key)
+        stream = run.create_container("primary")
+        stream.create_container("x")
+        stream.create_container("y")
+        _register_webhook(http, events=[EventType.stream_closed])
+
+        paths = [
+            node_key,
+            f"{node_key}/primary",
+            f"{node_key}/primary/x",
+            f"{node_key}/primary/y",
+        ]
+        for path in paths:
+            response = http.delete(f"/api/v1/stream/close/{path}")
+            response.raise_for_status()
+            assert response.json() == {"closed": 1}
+        one_by_one = sorted((event["key"], event["path"]) for event in received)
+        assert len(one_by_one) == 4
+        received.clear()
+
+        response = http.delete(
+            f"/api/v1/stream/close/{node_key}", params={"recursive": True}
+        )
+        response.raise_for_status()
+        assert response.json() == {"closed": 4}
+        assert all(event["type"] == EventType.stream_closed for event in received)
+        assert sorted((event["key"], event["path"]) for event in received) == (
+            one_by_one
+        )
+
     # -----------------------------------------------------------------------
     # Scope enforcement: non-admin users must be rejected
     # -----------------------------------------------------------------------
