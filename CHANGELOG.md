@@ -17,6 +17,8 @@ Write the date in place of the "Unreleased" in the case a new version is release
   changes made by other processes are covered by the TTL. A tag row that a
   write registers, such as a principal's own tag on their first write, is
   used at once in every server process.
+- A request looks up its API key in the authentication database once, instead
+  of once for each of its principal, its scopes and its access tags.
 
 ## v0.2.24 (2026-12-12)
 
