@@ -166,15 +166,28 @@ def is_unique_violation(exc: IntegrityError) -> bool:
     return "UNIQUE constraint failed" in str(orig)  # SQLite
 
 
-# Looking at one file is a round trip on a network filesystem (a millisecond or more),
-# while the listing of a directory gives the type of its entries for a few microseconds
-# each. When this many of the files are in one directory, the directory is listed.
+# Checking whether a file is a symbolic link costs one `lstat` call. On a
+# network filesystem that is a round trip to the server (a millisecond or
+# more), whereas listing a directory returns the type of every entry in it
+# for a few microseconds each. So for a data source with many files, it is
+# much cheaper to list their directory once than to check them one by one.
+
+# Minimum number of files in the same directory before we list that directory
+# instead of checking each file individually. Below this, the individual
+# checks are cheap enough and a listing is not worth it.
 LISTING_MIN_FILES = 64
-# The directory may hold many more files than the ones asked about. Its listing is abandoned after
-# this many entries per file asked about, and the files not seen by then are looked at one by one.
+
+# Upper bound on how much of a directory we are willing to read, as a multiple
+# of the number of files we are looking for. A directory may hold far more
+# files than the ones in this data source (millions, in the worst case), so we
+# stop listing after reading this many entries per requested file. Any files
+# not found by then are checked individually.
 LISTING_ENTRIES_PER_FILE = 50
-# When this many files are left to be looked at one by one, in any number of
-# directories, they are looked at in this many threads.
+
+# Files that could not be judged from a listing (too few in their directory,
+# listing stopped early, file missing, etc.) are checked individually. If
+# there are at least LSTAT_MIN_FILES of them in total, across all directories,
+# the checks run in parallel in LSTAT_THREADS threads; otherwise sequentially.
 LSTAT_MIN_FILES = 64
 LSTAT_THREADS = 16
 
