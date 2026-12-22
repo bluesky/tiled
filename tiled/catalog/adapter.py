@@ -1451,6 +1451,11 @@ class CatalogNodeAdapter:
                 node.data_sources.append(data_source_orm)
                 await db.flush()  # Get data_source_orm.id.
                 if data_source.assets:
+                    # The locations come from the client when it registers
+                    # external data.
+                    await self._require_readable(
+                        [asset.data_uri for asset in data_source.assets]
+                    )
                     asset_ids = await self._put_assets(db, data_source.assets)
                     await db.execute(
                         insert(orm.DataSourceAssetAssociation),
@@ -1519,39 +1524,16 @@ class CatalogNodeAdapter:
                 )
             return type(self)(self.context, refreshed_node)
 
-    async def _put_assets(
-        self, db: AsyncSession, assets, data_source_id=None
-    ) -> dict[str, int]:
+    async def _put_assets(self, db: AsyncSession, assets) -> dict[str, int]:
         """Find the given assets, creating those that do not exist yet.
 
         Returns the id of each asset by its `data_uri`. The assets are handled
         together, in batches, so that the number of statements does not grow
         with the number of assets: a data source may have thousands of them.
 
-        The assets are for the data source with the given id, if it exists
-        already. The locations of the assets that it has are not checked
-        again: they were checked when the assets were registered, and are
-        checked whenever they are read. A client that sends all the assets
-        with every update thus has only the new ones looked at.
+        The locations of the assets are not checked here. The caller checks
+        those that come from a client, with `_require_readable`.
         """
-        registered = set()
-        if data_source_id is not None:
-            registered.update(
-                await db.scalars(
-                    select(orm.Asset.data_uri)
-                    .join(
-                        orm.DataSourceAssetAssociation,
-                        orm.DataSourceAssetAssociation.asset_id == orm.Asset.id,
-                    )
-                    .where(
-                        orm.DataSourceAssetAssociation.data_source_id == data_source_id
-                    )
-                )
-            )
-        # The locations come from the client when it registers external data.
-        await self._require_readable(
-            [asset.data_uri for asset in assets if asset.data_uri not in registered]
-        )
         # If a location is given more than once, the first one counts.
         unique_assets = {}
         for asset in assets:
@@ -1650,16 +1632,31 @@ class CatalogNodeAdapter:
                 )
             # Add assets and associate them with the data_source. An asset
             # that is already associated with it is left as it is.
-            asset_ids = await self._put_assets(
-                db, data_source.assets, data_source_id=data_source.id
-            )
-            associated = set(
-                await db.scalars(
-                    select(orm.DataSourceAssetAssociation.asset_id).where(
+            registered = {
+                data_uri: asset_id
+                for data_uri, asset_id in await db.execute(
+                    select(orm.Asset.data_uri, orm.Asset.id)
+                    .join(
+                        orm.DataSourceAssetAssociation,
+                        orm.DataSourceAssetAssociation.asset_id == orm.Asset.id,
+                    )
+                    .where(
                         orm.DataSourceAssetAssociation.data_source_id == data_source.id
                     )
                 )
+            }
+            # The location of such an asset was checked when it was registered
+            # and is checked again whenever it is read. A client that sends
+            # all the assets with every update has only the new ones checked.
+            await self._require_readable(
+                [
+                    asset.data_uri
+                    for asset in data_source.assets
+                    if asset.data_uri not in registered
+                ]
             )
+            asset_ids = await self._put_assets(db, data_source.assets)
+            associated = set(registered.values())
             associations = []
             for asset in data_source.assets:
                 asset_id = asset_ids[asset.data_uri]
