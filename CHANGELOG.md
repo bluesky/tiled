@@ -19,6 +19,11 @@ Write the date in place of the "Unreleased" in the case a new version is release
   used at once in every server process.
 - A request looks up its API key in the authentication database once, instead
   of once for each of its principal, its scopes and its access tags.
+- The settings of the server are no longer registered in
+  `app.dependency_overrides`: while that is not empty, FastAPI analyzes the
+  dependencies of a route again on every request. Code that read the settings
+  from `app.dependency_overrides[get_settings]()` should call
+  `app.state.get_settings()`.
 
 ## v0.2.24 (2026-12-12)
 

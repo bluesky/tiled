@@ -444,6 +444,25 @@ def test_api_key_looked_up_once_per_request(
         assert lookups == []
 
 
+def test_settings_are_not_dependency_overrides(config):
+    """
+    The settings reach the routes without `app.dependency_overrides`.
+
+    While that is not empty, FastAPI analyzes every dependency of a route
+    again on every request.
+    """
+    config["authentication"]["allow_anonymous_access"] = True
+    app = build_app_from_config(config)
+    with Context.from_app(app) as context:
+        assert app.dependency_overrides == {}
+        assert app.state.get_settings().allow_anonymous_access is True
+        # A route that depends on the settings sees those of this app.
+        assert (
+            context.http_client.get("/api/v1/").json()["authentication"]["required"]
+            is False
+        )
+
+
 def test_api_key_scopes(enter_username_password, config):
     # Make alice an admin. Leave bob as a user.
     config["authentication"]["tiled_admins"] = [{"provider": "toy", "id": "alice"}]

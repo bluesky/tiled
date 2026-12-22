@@ -6,6 +6,7 @@ from typing import Any
 from pydantic import Field
 from pydantic.dataclasses import dataclass
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from starlette.requests import HTTPConnection
 
 
 # hashable cache key for use in tiled.server.connection_pool
@@ -64,5 +65,28 @@ class Settings(BaseSettings):
 
 
 @cache
-def get_settings() -> Settings:
+def _settings_from_environment() -> Settings:
     return Settings()
+
+
+def get_settings(connection: HTTPConnection = None) -> Settings:  # type: ignore[assignment]
+    """
+    The settings of the server that handles a request.
+
+    As a dependency of a route, this returns the settings of the application,
+    which `build_app` places on `app.state`. The application does not register
+    them in `app.dependency_overrides`: while that is not empty, FastAPI
+    analyzes every dependency of a route again on every request.
+
+    Called without a connection, or for an application that was not made by
+    `build_app`, this returns the settings read from the environment.
+    """
+    if connection is not None:
+        app_settings = getattr(connection.app.state, "get_settings", None)
+        if app_settings is not None:
+            return app_settings()  # type: ignore[no-any-return]
+    return _settings_from_environment()
+
+
+# The settings read from the environment are cached, and tests clear them.
+get_settings.cache_clear = _settings_from_environment.cache_clear  # type: ignore[attr-defined]
