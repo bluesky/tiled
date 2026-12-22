@@ -6,6 +6,9 @@ concurrency:
 
 on:
   pull_request:
+  # Run when a pull request enters the merge queue, so required checks report
+  # on the queue's temporary merge commit.
+  merge_group:
   push:
     branches:
     - main
@@ -108,12 +111,18 @@ jobs:
         uv run tiled catalog upgrade-database sqlite:///tiled_test_db_sqlite.db
         uv run tiled catalog upgrade-database postgresql://postgres:secret@localhost:5432/tiled-example-data
 
+    # `-n auto` (from pytest.ini) counts physical cores, which is 2 on the
+    # 4-vCPU runners. The tests mostly wait on I/O, so use every logical CPU.
     - name: Test with pytest
       shell: bash -l {0}
       run: |
         set -vxeuo pipefail
-        uv run pytest -v --durations=25 --cov=tiled --cov-report=term-missing --cov-report=xml:cov.xml
+        uv run pytest -v -n logical --durations=25 --cov=tiled --cov-report=term-missing --cov-report=xml:cov.xml
       env:
+        # Measure coverage with sys.monitoring (PEP 669), which is much cheaper
+        # than the default trace hook. coverage.py already does this by default
+        # on 3.14; sys.monitoring does not exist on 3.11, so keep ctrace there.
+        COVERAGE_CORE: ${{ matrix.python-version == '3.11' && 'ctrace' || 'sysmon' }}
         # Provide test suite with PostgreSQL and Redis databases to use.
         TILED_TEST_POSTGRESQL_URI: postgresql://postgres:secret@localhost:5432
         TILED_TEST_REDIS: redis://localhost:6379
@@ -188,7 +197,7 @@ jobs:
         TILED_BUILD_SKIP_UI: 1
 
     - name: Test with pytest
-      run: uv run pytest -v --durations=25
+      run: uv run pytest -v -n logical --durations=25
 
   container_canary:
     name: Build and validate container

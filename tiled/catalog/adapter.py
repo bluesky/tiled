@@ -31,10 +31,12 @@ from sqlalchemy import (
     Text,
     and_,
     any_,
+    bindparam,
     delete,
     exists,
     false,
     func,
+    insert,
     literal,
     not_,
     or_,
@@ -239,6 +241,10 @@ class _ResolvedTagIds(NamedTuple):
 # subtree's closure and asset associations, which spill to disk at the server
 # default (typically 4 MB) when deleting large subtrees.
 DELETE_ASSETS_WORK_MEM = os.getenv("TILED_DELETE_ASSETS_WORK_MEM", "256MB")
+
+# If a data source has many assets, they are registered this many at a time,
+# to keep the number of bound parameters of a statement within what the database accepts.
+ASSETS_BATCH_SIZE = 500
 
 # When data is uploaded, how is it saved?
 # TODO: Make this configurable at Catalog construction time.
@@ -1115,6 +1121,11 @@ class CatalogNodeAdapter:
             return None
         if not getattr(adapter_cls, "supports_lazy_assets", False):
             return None
+        # An adapter may need a property of the data source for this: without it,
+        # there is no point in asking the database about the assets.
+        required_property = getattr(adapter_cls, "lazy_assets_property", None)
+        if required_property and not (ds.properties or {}).get(required_property):
+            return None
 
         # Data source meta only (no assets); the structure is enough (with the
         # file count) to compute the file geometry.
@@ -1165,12 +1176,17 @@ class CatalogNodeAdapter:
                 return None
 
             # Determine which files / assets this read needs purely from geometry.
-            indices = adapter_cls.file_indices_for_slice(
-                structure,
-                n,
-                slice,
-                properties=ds.properties or {},
-                parameters=ds.parameters or {},
+            # There is no I/O in this, but it may take long for an array of many
+            # chunks: it is done in a worker thread, not on the event loop.
+            indices = await anyio.to_thread.run_sync(
+                partial(
+                    adapter_cls.file_indices_for_slice,
+                    structure,
+                    n,
+                    slice,
+                    properties=ds.properties or {},
+                    parameters=ds.parameters or {},
+                )
             )
             if indices is None:
                 return None
@@ -1206,13 +1222,17 @@ class CatalogNodeAdapter:
 
         # One entry point for both eager and lazy: pass the partially-populated
         # URI list as the `data_uris` kwarg. `from_catalog` derives metadata/specs.
-        return adapter_cls.from_catalog(
-            data_source,
-            self.node,
-            **{
-                **self._adapter_parameters(adapter_cls, data_source),
-                "data_uris": data_uris,
-            },
+        # As above, this is done in a worker thread.
+        return await anyio.to_thread.run_sync(
+            partial(
+                adapter_cls.from_catalog,
+                data_source,
+                self.node,
+                **{
+                    **self._adapter_parameters(adapter_cls, data_source),
+                    "data_uris": data_uris,
+                },
+            )
         )
 
     def new_variation(
@@ -1555,15 +1575,20 @@ class CatalogNodeAdapter:
                 db.add(data_source_orm)
                 node.data_sources.append(data_source_orm)
                 await db.flush()  # Get data_source_orm.id.
-                for asset in data_source.assets:
-                    asset_id = await self._put_asset(db, asset)
-                    assoc_orm = orm.DataSourceAssetAssociation(
-                        asset_id=asset_id,
-                        data_source_id=data_source_orm.id,
-                        parameter=asset.parameter,
-                        num=asset.num,
+                if data_source.assets:
+                    asset_ids = await self._put_assets(db, data_source.assets)
+                    await db.execute(
+                        insert(orm.DataSourceAssetAssociation),
+                        [
+                            {
+                                "asset_id": asset_ids[asset.data_uri],
+                                "data_source_id": data_source_orm.id,
+                                "parameter": asset.parameter,
+                                "num": asset.num,
+                            }
+                            for asset in data_source.assets
+                        ],
                     )
-                    db.add(assoc_orm)
             await db.commit()
             # Load with DataSources each DataSource's Structure.
             refreshed_node = (
@@ -1619,39 +1644,62 @@ class CatalogNodeAdapter:
                 )
             return type(self)(self.context, refreshed_node)
 
-    async def _put_asset(self, db: AsyncSession, asset):
-        # The location comes from the client when it registers external data.
-        await self._require_readable([asset.data_uri])
-        # Find an asset_id if it exists, otherwise create a new one.
-        statement = select(orm.Asset.id, orm.Asset.size).where(
-            orm.Asset.data_uri == asset.data_uri
-        )
-        result = await db.execute(statement)
-        if row := result.fetchone():
-            asset_id, existing_size = row
-            # Opportunistically refresh `size` on re-registration. This
-            # backfills rows that predate `Asset.size` being populated by the
-            # client and lets a re-`register` pick up changes when an
-            # underlying file has been rewritten. We only act when the caller
-            # supplied a non-null size to avoid clobbering a known value with
-            # `None` (e.g. when re-registering through a path that does not
-            # stat the file).
-            if asset.size is not None and asset.size != existing_size:
-                await db.execute(
-                    update(orm.Asset)
-                    .where(orm.Asset.id == asset_id)
-                    .values(size=asset.size)
-                )
-        else:
-            statement = self.insert(orm.Asset).values(
-                data_uri=asset.data_uri,
-                is_directory=asset.is_directory,
-                size=asset.size,
-            )
-            result = await db.execute(statement)
-            (asset_id,) = result.inserted_primary_key
+    async def _put_assets(self, db: AsyncSession, assets) -> dict[str, int]:
+        """Find the given assets, creating those that do not exist yet.
 
-        return asset_id
+        Returns the id of each asset by its `data_uri`. The assets are handled
+        together, in batches, so that the number of statements does not grow
+        with the number of assets: a data source may have thousands of them.
+        """
+        # The locations come from the client when it registers external data.
+        await self._require_readable([asset.data_uri for asset in assets])
+        # If a location is given more than once, the first one counts.
+        unique_assets = {}
+        for asset in assets:
+            unique_assets.setdefault(asset.data_uri, asset)
+        unique_assets = list(unique_assets.values())
+
+        table = orm.Asset.__table__
+        asset_ids, resized = {}, []
+        for start in range(0, len(unique_assets), ASSETS_BATCH_SIZE):
+            batch = unique_assets[start : start + ASSETS_BATCH_SIZE]  # noqa: E203
+            await db.execute(
+                self.insert(table).on_conflict_do_nothing(index_elements=["data_uri"]),
+                [
+                    {
+                        "data_uri": asset.data_uri,
+                        "is_directory": asset.is_directory,
+                        "size": asset.size,
+                    }
+                    for asset in batch
+                ],
+            )
+            rows = await db.execute(
+                select(table.c.id, table.c.data_uri, table.c.size).where(
+                    table.c.data_uri.in_([asset.data_uri for asset in batch])
+                )
+            )
+            sizes = {asset.data_uri: asset.size for asset in batch}
+            for asset_id, data_uri, existing_size in rows:
+                asset_ids[data_uri] = asset_id
+                # Opportunistically refresh `size` on re-registration. This
+                # backfills rows that predate `Asset.size` being populated by
+                # the client and lets a re-`register` pick up changes when an
+                # underlying file has been rewritten. We only act when the
+                # caller supplied a non-null size to avoid clobbering a known
+                # value with `None` (e.g. when re-registering through a path
+                # that does not stat the file).
+                size = sizes[data_uri]
+                if size is not None and size != existing_size:
+                    resized.append({"asset_id": asset_id, "new_size": size})
+        if resized:
+            await db.execute(
+                update(table)
+                .where(table.c.id == bindparam("asset_id"))
+                .values(size=bindparam("new_size")),
+                resized,
+            )
+        return asset_ids
 
     async def put_data_source(self, data_source, patch):
         # The location and parameters of a data source that this server
@@ -1701,22 +1749,31 @@ class CatalogNodeAdapter:
                         "on this node."
                     ),
                 )
-            # Add assets and associate them with the data_source
-            for asset in data_source.assets:
-                asset_id = await self._put_asset(db, asset)
-                statement = select(orm.DataSourceAssetAssociation).where(
-                    (orm.DataSourceAssetAssociation.data_source_id == data_source.id)
-                    & (orm.DataSourceAssetAssociation.asset_id == asset_id)
-                )
-                result = await db.execute(statement)
-                if not result.fetchone():
-                    assoc_orm = orm.DataSourceAssetAssociation(
-                        asset_id=asset_id,
-                        data_source_id=data_source.id,
-                        parameter=asset.parameter,
-                        num=asset.num,
+            # Add assets and associate them with the data_source. An asset
+            # that is already associated with it is left as it is.
+            asset_ids = await self._put_assets(db, data_source.assets)
+            associated = set(
+                await db.scalars(
+                    select(orm.DataSourceAssetAssociation.asset_id).where(
+                        orm.DataSourceAssetAssociation.data_source_id == data_source.id
                     )
-                    db.add(assoc_orm)
+                )
+            )
+            associations = []
+            for asset in data_source.assets:
+                asset_id = asset_ids[asset.data_uri]
+                if asset_id not in associated:
+                    associated.add(asset_id)
+                    associations.append(
+                        {
+                            "asset_id": asset_id,
+                            "data_source_id": data_source.id,
+                            "parameter": asset.parameter,
+                            "num": asset.num,
+                        }
+                    )
+            if associations:
+                await db.execute(insert(orm.DataSourceAssetAssociation), associations)
 
             await db.commit()
         # Live-streaming updates for `put_data_source` are only defined

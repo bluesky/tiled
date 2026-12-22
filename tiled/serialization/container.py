@@ -55,6 +55,7 @@ if modules_available("h5py"):
 
         buffer = io.BytesIO()
         root_node = node
+        soft_links = {}  # of each group, by its path
         MSG = "Metadata contains types or structure that does not fit into HDF5."
         with h5py.File(buffer, mode="w") as file:
             try:
@@ -80,8 +81,15 @@ if modules_available("h5py"):
                             group.attrs.update(node.metadata())
                         except TypeError:
                             raise SerializationError(MSG)
-                if soft_link := getattr(array_adapter, "soft_link", False):
-                    # Recreate the link instead of writing a copy of its data.
+                # A container that is itself an HDF5 group tells which of its entries
+                # are soft links: recreate them instead of writing a copy of their data.
+                if tuple(key_path[:-1]) not in soft_links:
+                    soft_links[tuple(key_path[:-1])] = (
+                        await ensure_awaitable(node.soft_links)
+                        if hasattr(node, "soft_links")
+                        else {}
+                    )
+                if soft_link := soft_links[tuple(key_path[:-1])].get(key_path[-1]):
                     group[key_path[-1]] = h5py.SoftLink(soft_link)
                     continue
                 data = await ensure_awaitable(array_adapter.read)

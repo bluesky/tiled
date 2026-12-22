@@ -8,6 +8,14 @@ from pydantic.dataclasses import dataclass
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from starlette.requests import HTTPConnection
 
+# Keyword arguments Tiled passes to uvicorn wherever it runs the server.
+# reset_contextvars: handle each request in a fresh context. Without it, uvicorn may
+# create the task of a request from within the completion of the previous request on
+# the same connection, so the task inherits that request's context variables
+# (python/cpython#140947), e.g. its OpenTelemetry span, to which the new request's
+# span is then wrongly parented.
+UVICORN_DEFAULTS: dict[str, Any] = {"reset_contextvars": True}
+
 
 # hashable cache key for use in tiled.server.connection_pool
 @dataclass(unsafe_hash=True)

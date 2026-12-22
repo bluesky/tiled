@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import numpy
 import pytest
+from starlette.status import HTTP_503_SERVICE_UNAVAILABLE
 
 from tiled.adapters import hdf5 as hdf5_adapters
 from tiled.adapters.hdf5 import HDF5Adapter, HDF5ArrayAdapter
@@ -16,6 +17,8 @@ from tiled.structures.core import StructureFamily
 from tiled.structures.data_source import Asset, DataSource, Management
 from tiled.utils import BrokenLink, ensure_uri, path_from_uri, safe_json_dump
 from tiled.utils import tree as tree_util
+
+from .utils import fail_with_status_code
 
 
 @pytest.fixture(scope="module")
@@ -398,16 +401,10 @@ def test_file_with_links_export_preserves_soft_link(example_file_with_links, buf
     """Export an internal soft link as a link, not as a copy of the data it points at."""
 
     h5py = pytest.importorskip("h5py")
-    adapter = HDF5Adapter.from_uris(example_file_with_links, dataset="a/b/soft_link")
-    assert adapter.soft_link == "c/d"
-    assert HDF5ArrayAdapter(
-        adapter._array, adapter.structure(), soft_link="c/d"
-    ).soft_link == ("c/d")
-    assert (
-        HDF5Adapter.from_uris(example_file_with_links, dataset="a/b/c/d").soft_link
-        is False
-    )
     tree = HDF5Adapter.from_uris(example_file_with_links)
+    # The group that holds the link tells its target, relative to itself
+    assert tree["a"]["b"].soft_links() == {"soft_link": "c/d"}
+    assert tree["a"]["b"]["c"].soft_links() == {}
     with Context.from_app(build_app(tree)) as context:
         client = from_context(context)
     client.export(buffer, format="application/x-hdf5")
@@ -941,3 +938,77 @@ def test_files_opened_and_closed(example_files_with_chunked_arrays, swmr):
 
     h5py.File(file_paths[0], "r", swmr=not swmr).close()
     h5py.File(file_paths[1], "r", swmr=not swmr).close()
+
+
+@pytest.mark.parametrize(
+    "chunk_rows, extents, lazy",
+    [
+        (None, None, True),  # one chunk in each file
+        (2, None, False),  # several chunks in a file, which do not tell where it ends
+        (2, [4, 6, 2], True),  # ... unless the length of each file is recorded
+        (2, [3, 7, 2], False),  # lengths that do not agree with the chunks
+        (2, [6, 6], False),  # ... or with the number of files
+    ],
+)
+def test_only_the_files_that_are_read_are_opened(tmp_path, chunk_rows, extents, lazy):
+    """
+    If a data source records the chunks of the array as it is stored in its files, and
+    which of them are in which file, an array spanning them is built without opening
+    them: only the files that hold the requested data are opened. Otherwise, they are
+    all opened.
+    """
+    h5py = pytest.importorskip("h5py")
+    rows = [4, 6, 2]
+    arrays = [numpy.full((num_rows, 3), num) for num, num_rows in enumerate(rows)]
+    for num, array in enumerate(arrays):
+        with h5py.File(tmp_path / f"{num}.h5", "w") as file:
+            file.create_dataset(
+                "x", data=array, chunks=(chunk_rows, 3) if chunk_rows else None
+            )
+    data_uris = [ensure_uri(tmp_path / f"{num}.h5") for num in range(len(rows))]
+    expected = numpy.concatenate(arrays)
+    structure = HDF5Adapter.from_uris(*data_uris, dataset="x").structure()
+
+    catalog = in_memory(readable_storage=[str(tmp_path)])
+    with Context.from_app(build_app(catalog)) as context:
+        client = from_context(context)
+        array = client.new(
+            structure_family=StructureFamily.array,
+            data_sources=[
+                DataSource(
+                    mimetype="application/x-hdf5",
+                    assets=[
+                        Asset(
+                            data_uri=data_uri,
+                            is_directory=False,
+                            parameter="data_uris",
+                            num=num,
+                        )
+                        for num, data_uri in enumerate(data_uris)
+                    ],
+                    structure_family=StructureFamily.array,
+                    structure=structure,
+                    parameters={"dataset": "x"},
+                    properties={"chunks": structure.chunks}
+                    | ({"extents": extents} if extents else {}),
+                    management=Management.external,
+                )
+            ],
+            key="x",
+        )
+        for slice_ in (0, numpy.s_[3:6], numpy.s_[-1, :2], ...):
+            with patch(
+                "tiled.adapters.hdf5.h5open", wraps=hdf5_adapters.h5open
+            ) as mock_h5open:
+                result = array[slice_]
+            numpy.testing.assert_array_equal(result, expected[slice_])
+            # Each element of the array is the number of the file that holds it
+            needed = numpy.unique(result) if lazy else range(len(rows))
+            opened = {call.args[0].name for call in mock_h5open.call_args_list}
+            assert opened == {f"{num}.h5" for num in needed}
+
+        # A file that is shorter than recorded, having just been written, is not ready.
+        with h5py.File(tmp_path / "0.h5", "w") as file:
+            file.create_dataset("x", data=arrays[0][:1])
+        with fail_with_status_code(HTTP_503_SERVICE_UNAVAILABLE):
+            array.read()

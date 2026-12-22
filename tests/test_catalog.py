@@ -10,6 +10,7 @@ from contextlib import closing
 from dataclasses import asdict
 from pathlib import Path
 from typing import cast
+from unittest.mock import patch
 
 import dask.array
 import h5py
@@ -58,6 +59,7 @@ from tiled.client.register import register
 from tiled.client.utils import ClientError
 from tiled.client.xarray import write_xarray_dataset
 from tiled.graph.store import _resolve_access_tag_ids_for_write
+from tiled.ndslice import NDSlice
 from tiled.queries import AccessTagsFilter, Eq, Key
 from tiled.server.app import build_app, build_app_from_config
 from tiled.server.schemas import Asset, DataSource, Management
@@ -425,14 +427,20 @@ _RESHAPE_P, _RESHAPE_Q, _RESHAPE_R, _RESHAPE_M, _RESHAPE_N = 2, 3, 4, 5, 7
         (slice(0, 1), slice(0, 2), slice(0, 2), slice(0, 2), slice(0, 3)),
     ],
 )
+@pytest.mark.parametrize(
+    "mimetype", ["multipart/related;type=image/tiff", "application/x-hdf5"]
+)
 @pytest.mark.asyncio
-async def test_lazy_reshaped_sequence_selects_correct_assets(tmpdir, slice_input):
+async def test_lazy_reshaped_sequence_selects_correct_assets(
+    tmpdir, slice_input, mimetype
+):
     """The lazy per-frame path resolves exactly the assets a reshaped-sequence
     slice needs, and reads back data identical to the eager reference.
 
     Files are stored MxN but the structure declares (P, Q, R, M, N); this
     exercises the reshape branch of `file_indices_for_slice`/`read` for
-    complex slices (strides, ellipsis, integer index reduction).
+    complex slices (strides, ellipsis, integer index reduction). The same
+    holds for a sequence of HDF5 files, each with one frame in a dataset.
     """
     P, Q, R, M, N = _RESHAPE_P, _RESHAPE_Q, _RESHAPE_R, _RESHAPE_M, _RESHAPE_N
     K = P * Q * R
@@ -442,8 +450,13 @@ async def test_lazy_reshaped_sequence_selects_correct_assets(tmpdir, slice_input
     frames = [rng.integers(0, 255, size=(M, N), dtype="uint8") for _ in range(K)]
     data_uris = []
     for i, frame in enumerate(frames):
-        filepath = Path(tmpdir) / f"frame{i:05}.tif"
-        tifffile.imwrite(str(filepath), frame)
+        if mimetype == "application/x-hdf5":
+            filepath = Path(tmpdir) / f"frame{i:05}.h5"
+            with h5py.File(filepath, "w") as file:
+                file["x"] = frame[None]
+        else:
+            filepath = Path(tmpdir) / f"frame{i:05}.tif"
+            tifffile.imwrite(str(filepath), frame)
         data_uris.append(ensure_uri(str(filepath)))
 
     # Eager references, computed independently of the adapter's own logic.
@@ -473,9 +486,11 @@ async def test_lazy_reshaped_sequence_selects_correct_assets(tmpdir, slice_input
             data_sources=[
                 DataSource(
                     structure_family="array",
-                    mimetype="multipart/related;type=image/tiff",
+                    mimetype=mimetype,
                     structure=asdict(struct),
-                    parameters={},
+                    parameters=(
+                        {"dataset": "x"} if mimetype == "application/x-hdf5" else {}
+                    ),
                     properties={"chunks": pre_reshape_chunks},
                     management="external",
                     assets=[
@@ -495,17 +510,31 @@ async def test_lazy_reshaped_sequence_selects_correct_assets(tmpdir, slice_input
         reference = full[slice_input]
         expected_indices = set(numpy.unique(idx_cube[slice_input]).tolist())
 
-        # The lazy adapter must be used (not a fallback) and must resolve
+        # The lazy adapter must be used (not a fallback) and must be given
         # exactly the files this slice touches -- no more, no fewer.
-        lazy = await x._get_lazy_adapter(slice=slice_input)
+        # It is built in a worker thread: that may take long for an array of many chunks.
+        adapter_cls = adapter.context.adapters_by_mimetype[mimetype]
+        build = adapter_cls.from_catalog
+
+        def off_event_loop(*args, **kwargs):
+            with pytest.raises(RuntimeError):
+                asyncio.get_running_loop()
+            return build(*args, **kwargs)
+
+        with patch.object(
+            adapter_cls, "from_catalog", side_effect=off_event_loop
+        ) as from_catalog:
+            lazy = await x._get_lazy_adapter(slice=slice_input)
         assert lazy is not None
         resolved_indices = {
-            i for i, uri in enumerate(lazy.filepaths._data_uris) if uri is not None
+            i
+            for i, uri in enumerate(from_catalog.call_args.kwargs["data_uris"])
+            if uri is not None
         }
         assert resolved_indices == expected_indices
 
         # And a full read through the catalog returns the correct data.
-        result = await x.read(slice=slice_input)
+        result = await x.read(slice=NDSlice(slice_input))
         numpy.testing.assert_array_equal(result, reference)
     finally:
         await adapter.shutdown()
@@ -1974,3 +2003,73 @@ async def test_first_write_visible_through_another_servers_cache(tmpdir):
     finally:
         await reader.shutdown()
         await writer.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_assets_are_registered_in_bulk(a, tmpdir):
+    """
+    The assets of a data source are found, created and associated together, so
+    the number of statements does not grow with the number of assets.
+    """
+    arr_adapter = ArrayAdapter.from_array([1, 2, 3])
+
+    def assets(nums, size=None):
+        # The files need not exist, but they must be where the catalog may read.
+        return [
+            Asset(
+                data_uri=ensure_uri(tmpdir / f"image{num}.tiff"),
+                is_directory=False,
+                parameter="data_uris",
+                num=num,
+                size=size,
+            )
+            for num in nums
+        ]
+
+    def data_source(assets, id=None):
+        return DataSource(
+            id=id,
+            structure_family=arr_adapter.structure_family,
+            mimetype="multipart/related;type=image/tiff",
+            structure=arr_adapter.structure(),
+            parameters={},
+            management=Management.external,
+            assets=assets,
+        )
+
+    statements = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    count = 1200  # more than one batch
+    event.listen(a.context.engine.sync_engine, "before_cursor_execute", record)
+    try:
+        node = await a.create_node(
+            key="test",
+            structure_family=arr_adapter.structure_family,
+            metadata={},
+            data_sources=[data_source(assets(range(count)))],
+        )
+        assert len(statements) < 30
+        (created,) = await node.data_sources(include_assets=True)
+        assert [asset.num for asset in created.assets] == list(range(count))
+        assert {asset.size for asset in created.assets} == {None}
+
+        # Register the same assets again, now with a size, and as many new ones.
+        # An asset given twice is associated once, as it is first given.
+        statements.clear()
+        repeated = assets([0], size=7)[0].model_copy(update={"num": 2 * count})
+        updated = data_source(
+            assets(range(2 * count), size=7) + [repeated], id=created.id
+        )
+        await node.put_data_source(updated, patch=None)
+        assert len(statements) < 30
+    finally:
+        event.remove(a.context.engine.sync_engine, "before_cursor_execute", record)
+    (stored,) = await node.data_sources(include_assets=True)
+    assert [asset.num for asset in stored.assets] == list(range(2 * count))
+    assert {asset.size for asset in stored.assets} == {7}
+    assert [asset.id for asset in stored.assets[:count]] == [
+        asset.id for asset in created.assets
+    ]

@@ -1,6 +1,17 @@
 name: Documentation
 
-on: [push, pull_request]
+on:
+  merge_group:
+  pull_request:
+  push:
+    # Only main: this also skips the temporary gh-readonly-queue/* branches that
+    # the merge queue pushes, which the merge_group trigger above already covers.
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:

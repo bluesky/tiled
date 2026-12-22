@@ -31,6 +31,85 @@ Write the date in place of the "Unreleased" in the case a new version is release
   tags granted to the principal, for `granted_tags_cache_ttl` seconds, instead
   of being read with three queries for every tag of the node of every request.
 
+## v0.2.25 (2026-12-21)
+
+### Changed
+
+- The soft links in an HDF5 group are told by its adapter, with the new method
+  `HDF5Adapter.soft_links`, which the export to HDF5 uses to write them as
+  links. `HDF5ArrayAdapter` no longer takes the `soft_link` argument or has
+  the `soft_link` attribute, both added in v0.2.22: a link is an entry of the
+  group that holds it, not a property of the array that it points to.
+- An array that spans several HDF5 files is read without opening every one of
+  them, if its data source has the `chunks` property (the chunks of the array
+  as it is stored in the files) and either each file holds a single chunk
+  along the first axis, or the `extents` property gives the length of the
+  array in each file. Only the files that hold the requested data are then
+  opened, and only their assets are loaded from the catalog. Otherwise the
+  files are all opened for every read, as before.
+- The assets of a data source are registered together when a node is created
+  or its data source is updated: a constant number of statements for every 500
+  assets, instead of three statements and a check of the file system for each asset.
+
+### Added
+
+- The Python client sends the trace context of the application (the
+  `traceparent` header) with its requests when the application records an
+  OpenTelemetry trace, so a server with tracing enabled adds its spans to the
+  trace of the application instead of starting one per request.
+
+### Fixed
+
+- The Zarr routes serve the blocks of an array that is stored by Tiled itself
+  (written through the client, as Zarr). Every such request failed with a 500.
+- The server handles each request in a fresh context (uvicorn's
+  `reset_contextvars`, requiring uvicorn 0.45 or later). Previously, on a
+  keep-alive connection, a request could inherit the context of the previous
+  request, so that its trace was recorded as part of the previous one.
+
+### Security
+
+- The GraphQL list queries `entities` and `links`, and the `outgoingLinks` and
+  `incomingLinks` of an entity, returned graph records to requests without the
+  `read:metadata` scope, including requests with no credentials at all to a
+  server that requires them. Without an access policy every record was
+  returned; with one, the records that the policy's tags allow. Affects
+  0.2.15 through 0.2.24. Reported by Zackary Loevseth.
+- The GraphQL mutations of existing records check the `write:metadata` scope
+  before looking up the record, so they no longer reveal whether it exists.
+  They also require `read:metadata`: as in the REST API, a record that the
+  requester may not read does not exist for them, so `updateEntity` and
+  `updateLink` return null and `deleteEntity` and `deleteLink` return false
+  (previously an error or, for a credential with `write:metadata` only, the
+  updated record), and `createLink` reports such an entity as not found.
+- Binding an entity to a catalog node (`nodePathParts` in `createEntity` and
+  `updateEntity`) requires `write:metadata` on that node, and a node that the
+  requester may not read is reported as not found. Previously any credential
+  with the `write:metadata` scope could attach entities to any node, where
+  everyone who can read the node sees them, and could tell from the error
+  whether a catalog path exists.
+- The GraphQL list queries reject a `limit` that is negative (which meant no
+  limit on SQLite) or greater than 1000, and a negative `offset`.
+- The Zarr routes (`/zarr/v2` and `/zarr/v3`) refuse a block that starts beyond
+  the end of the array, with a 400. Such a block was padded with zeros to
+  the size of a block counted from the start of the array, so that a single
+  request with a large block index, from anyone who may read the array, made
+  the server allocate memory in proportion to that index.
+- The check of webhook URLs also refuses addresses that reach an IPv4 host
+  through NAT64 (`64:ff9b::/96` and `64:ff9b:1::/48`) when that host is
+  refused, multicast addresses, and the reserved IPv4 ranges `192.0.0.0/24`,
+  `198.18.0.0/15` and `240.0.0.0/4`.
+
+### Maintenance
+
+- Run the CI and documentation workflows on the `merge_group` event, so pull
+  requests can be merged through GitHub's merge queue.
+- CI runs pytest with one xdist worker per logical CPU instead of per
+  physical core, and the documentation build runs once per pull request
+  and cancels superseded runs.
+- Add a `.github/CODEOWNERS` file so that reviewers are requested
+  automatically for the parts of the codebase they maintain.
+
 ## v0.2.24 (2026-12-12)
 
 ### Security
