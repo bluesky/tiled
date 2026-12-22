@@ -16,7 +16,7 @@ import sys
 import threading
 import warnings
 from collections import namedtuple
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Generic, TypeVar
@@ -686,6 +686,34 @@ def contained_path(root: str | Path, untrusted: str | Path) -> Path:
     return candidate
 
 
+def resolve_directories(directories: Iterable[str | Path]) -> tuple[Path, ...]:
+    """Resolve `..` and symbolic links in the directories.
+
+    A directory that cannot be resolved is left out: nothing is in it.
+    """
+    resolved = []
+    for directory in directories:
+        try:
+            resolved.append(Path(directory).resolve())
+        except (OSError, RuntimeError):
+            continue
+    return tuple(resolved)
+
+
+def in_directories(path: str | bytes | Path, directories: tuple[Path, ...]) -> bool:
+    """Tell whether a path leads into one of the directories.
+
+    `..` and symbolic links in the path are resolved. The directories are
+    taken as they are: resolve them first, with `resolve_directories`.
+    """
+    try:
+        resolved = Path(os.fsdecode(path)).resolve()
+    except (OSError, RuntimeError, ValueError):
+        # For example a loop of symbolic links, or a null byte.
+        return False
+    return any(resolved.is_relative_to(directory) for directory in directories)
+
+
 # Checking whether a file is a symbolic link costs one `lstat` call. On a
 # network filesystem that is a round trip to the server (a millisecond or
 # more), whereas listing a directory returns the type of every entry in it
@@ -759,18 +787,7 @@ def file_uris_outside_directories(data_uris, directories):
     Paths are compared after resolving `..` and symbolic links, in the URIs
     and in the directories alike. This reads the filesystem.
     """
-    resolved_directories = []
-    for directory in directories:
-        try:
-            resolved_directories.append(Path(directory).resolve())
-        except (OSError, RuntimeError):
-            continue
-
-    def is_outside(resolved):
-        return not any(
-            resolved.is_relative_to(directory) for directory in resolved_directories
-        )
-
+    directories = resolve_directories(directories)
     outside = set()  # positions in data_uris
     # The files of one data source tend to share a directory. It is resolved
     # once, and each file is then looked at only for a link.
@@ -781,7 +798,7 @@ def file_uris_outside_directories(data_uris, directories):
         try:
             path = path_from_uri(data_uri)
             if path.name in ("", ".", ".."):
-                if is_outside(path.resolve()):
+                if not in_directories(path, directories):
                     outside.add(position)
             else:
                 files_by_parent.setdefault(path.parent, []).append(
@@ -821,12 +838,10 @@ def file_uris_outside_directories(data_uris, directories):
                 continue
             resolved = resolved_parent / name
             if (parent, name) in links:
-                try:
-                    resolved = resolved.resolve()
-                except (OSError, RuntimeError, ValueError):
-                    outside.add(position)
-                    continue
-            if is_outside(resolved):
+                inside = in_directories(resolved, directories)  # Follows the link.
+            else:
+                inside = any(resolved.is_relative_to(d) for d in directories)
+            if not inside:
                 outside.add(position)
     return [
         data_uri for position, data_uri in enumerate(data_uris) if position in outside

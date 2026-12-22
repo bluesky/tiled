@@ -33,7 +33,14 @@ from ..structures.array import ArrayStructure, BuiltinDtype
 from ..structures.core import Spec, StructureFamily
 from ..structures.data_source import DataSource
 from ..type_aliases import JSON
-from ..utils import BrokenLink, Sentinel, node_repr, path_from_uri
+from ..utils import (
+    BrokenLink,
+    Sentinel,
+    in_directories,
+    node_repr,
+    path_from_uri,
+    resolve_directories,
+)
 from .array import ArrayAdapter
 from .utils import DataNotReadyError, split_chunks
 
@@ -57,25 +64,6 @@ _CHECKED_VIRTUAL: cachetools.LRUCache[
     tuple[str, str, tuple[Path, ...]], list[tuple[str, FileState]]
 ] = cachetools.LRUCache(maxsize=1024)
 _CHECKED_VIRTUAL_LOCK = threading.Lock()
-
-
-def _resolve_directories(directories: Sequence[str | Path]) -> tuple[Path, ...]:
-    resolved = []
-    for directory in directories:
-        try:
-            resolved.append(Path(directory).resolve())
-        except (OSError, RuntimeError):
-            continue
-    return tuple(resolved)
-
-
-def _in_directories(path: str | bytes | Path, directories: tuple[Path, ...]) -> bool:
-    "Tell whether a path, with '..' and symbolic links resolved, is in a directory."
-    try:
-        resolved = Path(os.fsdecode(path)).resolve()
-    except (OSError, RuntimeError, ValueError):
-        return False
-    return any(resolved.is_relative_to(directory) for directory in directories)
 
 
 def _file_state(path: str) -> FileState:
@@ -139,7 +127,7 @@ class ReferenceGuard:
     @functools.cached_property
     def directories(self) -> tuple[Path, ...]:
         # Resolved only if a file refers to another one. Most do not.
-        return _resolve_directories(self._directories or ())
+        return resolve_directories(self._directories or ())
 
     def check(self, obj: Any, follow_virtual: bool = True) -> None:
         """Raise BrokenLink unless the object may be read.
@@ -173,7 +161,7 @@ class ReferenceGuard:
         if (
             home != opened
             and os.path.realpath(home) != os.path.realpath(opened)
-            and not _in_directories(home, self.directories)
+            and not in_directories(home, self.directories)
         ):
             raise BrokenLink(
                 f"{obj.name} is reached through a link to a file outside of the "
@@ -264,7 +252,7 @@ class ReferenceGuard:
             if state is None:
                 continue
             found = True
-            if not _in_directories(path, self.directories):
+            if not in_directories(path, self.directories):
                 raise BrokenLink(
                     f"The virtual dataset {dataset.name} has a source file "
                     "outside of the storage that this server reads."
