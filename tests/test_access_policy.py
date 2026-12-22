@@ -1,3 +1,4 @@
+import collections
 import uuid
 import weakref
 from types import SimpleNamespace
@@ -708,3 +709,174 @@ async def test_granted_tags_cache_bypassed_for_admins():
         set(REQUESTED_SCOPES),
     )
     assert as_admin is ALL_ACCESS
+
+
+# ---- Tag-scopes cache (TagBasedAccessPolicy.allowed_scopes) ----
+# The cache holds the scopes that one tag grants to one principal, derived
+# from the same compiled tables as the granted tags and for as long.
+
+
+def make_scopes_cached_policy(ttl=60):
+    "A TagBasedAccessPolicy whose per-tag database lookups are counted fakes."
+    policy = TagBasedAccessPolicy(
+        provider="toy",
+        access_tags_parser=GRANTED_TAGS_PARSER,
+        granted_tags_cache_ttl=ttl,
+    )
+    grants = {
+        ("beamline_x", "alice"): {"read:metadata", "read:data", "write:metadata"},
+        ("beamline_x", "bob"): {"read:metadata"},
+        ("open_data", "alice"): {"write:metadata"},
+    }
+    defined = {"beamline_x", "open_data", "public", "empty_tag"}
+    public = {"open_data", "public"}
+    calls = collections.Counter()
+
+    async def fake_is_tag_public(tag):
+        calls["public"] += 1
+        return tag in public
+
+    async def fake_is_tag_defined(tag):
+        calls["defined"] += 1
+        return tag in defined
+
+    async def fake_scopes_from_tag(tag, identifier):
+        calls["scopes"] += 1
+        return set(grants.get((tag, identifier), ()))
+
+    policy.is_tag_public = fake_is_tag_public
+    policy.is_tag_defined = fake_is_tag_defined
+    policy.get_scopes_from_tag = fake_scopes_from_tag
+    return policy, calls, grants
+
+
+def node_tagged(*tags):
+    return SimpleNamespace(access_tags=frozenset(tags))
+
+
+@pytest.mark.asyncio
+async def test_tag_scopes_cache_reuses_scopes_of_a_tag():
+    policy, calls, _ = make_scopes_cached_policy()
+    alice = make_cached_policy_principal("alice")
+    node = node_tagged("beamline_x")
+    expected = {"read:metadata", "read:data", "write:metadata"}
+
+    assert await policy.allowed_scopes(node, alice, None, AUTHN_SCOPES) == expected
+    assert calls == {"public": 1, "defined": 1, "scopes": 1}
+    # The same tag on another node, for the same principal: no lookup.
+    assert (
+        await policy.allowed_scopes(
+            node_tagged("beamline_x", "undefined_tag"), alice, None, AUTHN_SCOPES
+        )
+        == expected
+    )
+    assert calls == {"public": 2, "defined": 2, "scopes": 1}  # only 'undefined_tag'
+    await policy.allowed_scopes(node, alice, None, AUTHN_SCOPES)
+    assert calls == {"public": 2, "defined": 2, "scopes": 1}
+
+
+@pytest.mark.asyncio
+async def test_tag_scopes_cache_matches_uncached_policy():
+    "With and without the cache, and warm or cold, the scopes are the same."
+    cached, _, _ = make_scopes_cached_policy()
+    uncached, _, _ = make_scopes_cached_policy(ttl=0)
+    principals = [
+        make_cached_policy_principal("alice"),
+        make_cached_policy_principal("bob"),
+        None,
+    ]
+    nodes = [
+        node_tagged(),
+        node_tagged("beamline_x"),
+        node_tagged("open_data"),
+        node_tagged("public"),
+        node_tagged("empty_tag"),
+        node_tagged("undefined_tag"),
+        node_tagged("user:alice"),
+        node_tagged("beamline_x", "open_data", "public", "user:bob"),
+    ]
+    for _ in range(2):
+        for principal in principals:
+            for node in nodes:
+                for authn_access_tags in (None, frozenset({"open_data", "user:alice"})):
+                    args = (node, principal, authn_access_tags, AUTHN_SCOPES)
+                    assert await cached.allowed_scopes(
+                        *args
+                    ) == await uncached.allowed_scopes(*args), args
+    # Spot checks, so that the comparison is not of two wrong answers.
+    alice, bob, anonymous = principals
+    assert await cached.allowed_scopes(
+        node_tagged("open_data"), alice, None, AUTHN_SCOPES
+    ) == {"read:metadata", "read:data", "write:metadata"}
+    assert await cached.allowed_scopes(
+        node_tagged("open_data"), anonymous, None, AUTHN_SCOPES
+    ) == {"read:metadata", "read:data"}
+    assert (
+        await cached.allowed_scopes(
+            node_tagged("beamline_x"), anonymous, None, AUTHN_SCOPES
+        )
+        == set()
+    )
+    assert await cached.allowed_scopes(
+        node_tagged("user:alice"), alice, None, AUTHN_SCOPES
+    ) == {"read:metadata", "read:data"}
+    assert (
+        await cached.allowed_scopes(node_tagged("user:alice"), bob, None, AUTHN_SCOPES)
+        == set()
+    )
+
+
+@pytest.mark.asyncio
+async def test_tag_scopes_cache_separates_principals():
+    policy, calls, _ = make_scopes_cached_policy()
+    node = node_tagged("beamline_x")
+    alice = make_cached_policy_principal("alice")
+    bob = make_cached_policy_principal("bob")
+    assert "write:metadata" in await policy.allowed_scopes(
+        node, alice, None, AUTHN_SCOPES
+    )
+    assert await policy.allowed_scopes(node, bob, None, AUTHN_SCOPES) == {
+        "read:metadata"
+    }
+    assert calls["scopes"] == 2
+
+
+@pytest.mark.asyncio
+async def test_tag_scopes_cache_disabled_with_zero_ttl():
+    policy, calls, _ = make_scopes_cached_policy(ttl=0)
+    alice = make_cached_policy_principal("alice")
+    node = node_tagged("beamline_x")
+    await policy.allowed_scopes(node, alice, None, AUTHN_SCOPES)
+    await policy.allowed_scopes(node, alice, None, AUTHN_SCOPES)
+    assert calls == {"public": 2, "defined": 2, "scopes": 2}
+
+
+@pytest.mark.asyncio
+async def test_tag_scopes_cache_invalidated_by_version_change():
+    "A grant that the compiler revokes in this process is gone at once."
+    policy, calls, grants = make_scopes_cached_policy()
+    alice = make_cached_policy_principal("alice")
+    node = node_tagged("beamline_x")
+    assert "write:metadata" in await policy.allowed_scopes(
+        node, alice, None, AUTHN_SCOPES
+    )
+    grants[("beamline_x", "alice")] = {"read:metadata"}
+    assert "write:metadata" in await policy.allowed_scopes(
+        node, alice, None, AUTHN_SCOPES
+    )  # still cached
+    mark_compiled_tags_changed()
+    assert await policy.allowed_scopes(node, alice, None, AUTHN_SCOPES) == {
+        "read:metadata"
+    }
+
+
+@pytest.mark.asyncio
+async def test_tag_scopes_cache_bypassed_for_admins():
+    policy, calls, _ = make_scopes_cached_policy()
+    alice = make_cached_policy_principal("alice")
+    scopes = await policy.allowed_scopes(
+        node_tagged("beamline_x"), alice, None, {"admin:apikeys"}
+    )
+    assert scopes == policy.scopes
+    assert not calls
+    assert len(policy._tag_scopes_cache) == 0

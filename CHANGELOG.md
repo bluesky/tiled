@@ -27,6 +27,9 @@ Write the date in place of the "Unreleased" in the case a new version is release
 - Looking up a node by its path no longer sends the access tags of the
   principal to the database for each segment of the path. Each node on the way
   is read in one query and checked by the names of its own tags.
+- The scopes that an access tag grants to a principal are cached like the
+  tags granted to the principal, for `granted_tags_cache_ttl` seconds, instead
+  of being read with three queries for every tag of the node of every request.
 
 ## v0.2.24 (2026-12-12)
 

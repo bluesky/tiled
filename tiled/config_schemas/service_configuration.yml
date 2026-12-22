@@ -437,6 +437,8 @@ properties:
             # the cache is invalidated immediately when the compiled tags
             # change; changes made by other processes (e.g. a standalone
             # compiler service) take effect within one TTL.
+            # The scopes that a tag grants to a principal, which decide what
+            # the principal may do with a node, are reused for the same time.
             # Set to 0 to disable caching. Default: 60.
             granted_tags_cache_ttl: 60
           ```
