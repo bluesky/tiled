@@ -1774,7 +1774,7 @@ async def test_assets_are_registered_in_bulk(a, tmpdir):
 @pytest.mark.parametrize("memory", [True, False])
 @pytest.mark.asyncio
 async def test_in_memory_catalog_warns_of_concurrent_writes(tmp_path, caplog, memory):
-    "Only a catalog in memory shares one connection between all the requests."
+    "Only an in-memory catalog shares one connection between all requests."
     if memory:
         adapter = in_memory()
     else:
@@ -1784,7 +1784,7 @@ async def test_in_memory_catalog_warns_of_concurrent_writes(tmp_path, caplog, me
     with caplog.at_level("WARNING", logger="tiled.catalog.adapter"):
         await adapter.startup()
     try:
-        warned = any("concurrent writes" in message for message in caplog.messages)
+        warned = any("in-memory SQLite" in message for message in caplog.messages)
         assert warned is memory
     finally:
         await adapter.shutdown()

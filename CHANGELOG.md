@@ -7,10 +7,10 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 ### Changed
 
-- A server whose catalog is a SQLite database in memory logs a warning when
-  it starts: concurrent writes to such a catalog can fail, or be lost without
-  an error, because all the requests share one database connection. This has
-  always been so; `tiled.catalog.in_memory` now says it as well.
+- A server with an in-memory SQLite catalog logs a warning at startup:
+  concurrent writes to such a catalog can fail or be silently lost, because
+  all requests share one database connection. This is not new behavior; the
+  docstring of `tiled.catalog.in_memory` now explains it too.
 
 ## v0.2.25 (2026-12-21)
 

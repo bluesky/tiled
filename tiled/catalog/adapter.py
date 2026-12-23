@@ -405,15 +405,14 @@ class Context:
             # Special-case for in-memory SQLite: Because it is transient we can
             # skip over anything related to migrations.
             await initialize_database(self.engine)
-            # All the requests share the one connection that holds the
-            # database, and with it one transaction: the end of one request
-            # rolls back what another has written and not yet committed.
+            # An in-memory database lives on a single connection, so all
+            # requests share one transaction: when one request finishes, it
+            # rolls back any uncommitted writes made by the others.
             logger.warning(
-                "This catalog is a SQLite database in memory. It is meant for "
-                "tests and demonstrations with one client that writes one "
-                "thing at a time: concurrent writes can fail, or be lost "
-                "without an error. Use a database in a file, or PostgreSQL, "
-                "for anything else."
+                "This catalog uses an in-memory SQLite database, intended "
+                "for tests and demos with a single client. Concurrent writes "
+                "can fail or be silently lost. For anything else, use a "
+                "file-based SQLite database or PostgreSQL."
             )
         else:
             await check_catalog_database(self.engine)
@@ -3324,15 +3323,17 @@ def in_memory(
     webhook_secret_keys: list[str] | None = None,
 ):
     """
-    Make a catalog in a SQLite database in memory, for tests and demonstrations.
+    Create a catalog backed by an in-memory SQLite database.
 
-    The catalog is gone when the process ends. It is not safe for concurrent
-    writes: all the requests to the server share the one database connection
-    that holds the database, so that the end of one request can roll back
-    what another has written and not yet committed. Such a write fails, or is
-    lost without an error. A client that writes from several threads or
-    tasks, or several clients that write at once, need a catalog in a file
-    (`from_uri("sqlite:///path/to/catalog.db", ...)`) or in PostgreSQL.
+    This is intended for tests and demos. The catalog disappears when the
+    process exits, and it is not safe for concurrent writes: an in-memory
+    database lives on a single connection, so all requests share one
+    transaction, and a request that finishes rolls back any uncommitted
+    writes made by the others. Those writes fail or are silently lost.
+
+    If several threads, tasks or clients write at the same time, use a
+    file-based catalog (`from_uri("sqlite:///path/to/catalog.db", ...)`) or
+    PostgreSQL instead.
     """
     if not named_memory:
         uri = "sqlite:///:memory:"
