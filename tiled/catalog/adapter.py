@@ -405,6 +405,15 @@ class Context:
             # Special-case for in-memory SQLite: Because it is transient we can
             # skip over anything related to migrations.
             await initialize_database(self.engine)
+            # An in-memory database lives on a single connection, so all
+            # requests share one transaction: when one request finishes, it
+            # rolls back any uncommitted writes made by the others.
+            logger.warning(
+                "This catalog uses an in-memory SQLite database, intended "
+                "for tests and demos with a single client. Concurrent writes "
+                "can fail or be silently lost. For anything else, use a "
+                "file-based SQLite database or PostgreSQL."
+            )
         else:
             await check_catalog_database(self.engine)
 
@@ -3313,6 +3322,19 @@ def in_memory(
     cache_config=None,
     webhook_secret_keys: list[str] | None = None,
 ):
+    """
+    Create a catalog backed by an in-memory SQLite database.
+
+    This is intended for tests and demos. The catalog disappears when the
+    process exits, and it is not safe for concurrent writes: an in-memory
+    database lives on a single connection, so all requests share one
+    transaction, and a request that finishes rolls back any uncommitted
+    writes made by the others. Those writes fail or are silently lost.
+
+    If several threads, tasks or clients write at the same time, use a
+    file-based catalog (`from_uri("sqlite:///path/to/catalog.db", ...)`) or
+    PostgreSQL instead.
+    """
     if not named_memory:
         uri = "sqlite:///:memory:"
     else:
