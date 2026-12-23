@@ -173,14 +173,27 @@ async def register_tag_rows(
 
 async def resolve_access_tag_ids(connection, names):
     """Resolve existing access-tag names to their integer IDs."""
+    return list((await access_tag_ids_by_name(connection, names)).values())
+
+
+async def access_tag_ids_by_name(connection, names: Iterable[str]) -> dict[str, int]:
+    """
+    Map access-tag names to their integer IDs.
+
+    A name that has no row is left out of the result, which tells the caller
+    which of the names do not exist (yet).
+    """
+    names = list(names)
     if not names:
-        return []
+        return {}
     from . import orm
 
     result = await connection.execute(
-        select(orm.AccessTag.id).where(orm.AccessTag.name.in_(list(names)))
+        select(orm.AccessTag.name, orm.AccessTag.id).where(
+            orm.AccessTag.name.in_(names)
+        )
     )
-    return list(result.scalars().all())
+    return {name: tag_id for name, tag_id in result}
 
 
 async def check_catalog_database(engine: AsyncEngine):

@@ -185,7 +185,16 @@ async def filter_for_access(
     authn_scopes: Scopes,
     scopes: Sequence[str],
     metrics: dict[str, Any],
+    lookup_only: bool = False,
 ):
+    """
+    Restrict `entry` to what the principal may access with `scopes`.
+
+    Set `lookup_only` if the result is used only to look up one child by its
+    key, as when walking down a path. The work that only a query for many
+    children needs is then left out: such a query still gives the correct
+    result, but more slowly.
+    """
     if access_policy is not None and hasattr(entry, "search"):
         with record_timing(metrics, "acl"):
             if hasattr(entry, "lookup_adapter") and entry.node.parent is None:
@@ -206,9 +215,13 @@ async def filter_for_access(
                 entry = EMPTY_NODE
             else:
                 for query in queries:
-                    if isinstance(query, AccessTagsFilter) and hasattr(
-                        entry, "resolve_access_tag_ids"
+                    if (
+                        not lookup_only
+                        and isinstance(query, AccessTagsFilter)
+                        and hasattr(entry, "resolve_access_tag_ids")
                     ):
+                        # A lookup compares the tags of the one node it finds
+                        # by name, so it does not need their ids.
                         query.tag_ids = await entry.resolve_access_tag_ids(query.tags)
                     entry = entry.search(query)
     return entry

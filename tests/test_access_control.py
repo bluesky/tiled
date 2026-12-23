@@ -1390,6 +1390,52 @@ def test_container_access_control(access_control_test_context_factory):
             sue_client[top][c][f"{c}_array"]
 
 
+def test_path_lookup_does_not_resolve_tag_ids(
+    access_control_test_context_factory, monkeypatch
+):
+    """
+    On the way down a path, each node is checked against the access filter by
+    the names of its tags. The ids of the tags in the filter, which only a
+    query for many nodes needs, are resolved for the requested node alone.
+    """
+    from tiled.catalog.adapter import CatalogNodeAdapter
+
+    alice_client = access_control_test_context_factory("alice", "alice")
+    sue_client = access_control_test_context_factory("sue", "sue")
+
+    top = "baz"
+    alice_client[top].create_container(key="C2", access_tags=["alice_tag"])
+    alice_client[top]["C2"].write_array(
+        arr, key="C2_array", access_tags=["physicists_tag"]
+    )
+    alice_client[top].create_container(key="C3", access_tags=["physicists_tag"])
+    alice_client[top]["C3"].write_array(arr, key="C3_array", access_tags=["alice_tag"])
+
+    resolved = []
+    resolve_access_tag_ids = CatalogNodeAdapter.resolve_access_tag_ids
+
+    async def counting_resolve(self, names):
+        resolved.append(self.node.key)
+        return await resolve_access_tag_ids(self, names)
+
+    monkeypatch.setattr(CatalogNodeAdapter, "resolve_access_tag_ids", counting_resolve)
+
+    def get(client, path):
+        return client.context.http_client.get(f"/api/v1/metadata/{path}")
+
+    get(alice_client, f"{top}/C2/C2_array").raise_for_status()
+    assert resolved == ["C2_array"]
+
+    # Sue is a physicist. She may not see what is inside a container that she
+    # may not see, nor a node that she may not see inside one that she may.
+    assert get(sue_client, f"{top}/C2").status_code == 404
+    assert get(sue_client, f"{top}/C2/C2_array").status_code == 404
+    get(sue_client, f"{top}/C3").raise_for_status()
+    assert get(sue_client, f"{top}/C3/C3_array").status_code == 404
+    assert list(sue_client[top]["C3"]) == []
+    assert list(alice_client[top]["C3"]) == ["C3_array"]
+
+
 def _deep_keys(client, marker):
     results = client.search_deep(Key("deep_search_marker") == marker)
     return set(results.keys())

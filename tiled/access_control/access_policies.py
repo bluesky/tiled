@@ -1,6 +1,7 @@
 import logging
 import os
 from abc import ABC, abstractmethod
+from functools import partial
 from typing import Generic, TypeVar
 
 import httpx2 as httpx
@@ -11,6 +12,7 @@ from ..queries import AccessTagsFilter
 from ..server.schemas import Principal
 from ..type_aliases import AccessTags, Filters, Scopes
 from ..utils import Sentinel, import_object
+from .caching import CompiledTagsCache
 from .protocols import AccessPolicy, normalize_access_tags
 from .scopes import ALL_SCOPES, NO_SCOPES, PUBLIC_SCOPES, ScopeName, validate_scopes
 
@@ -64,16 +66,37 @@ class DummyAccessPolicy(AccessPolicy):
 
 
 class TagBasedAccessPolicy(AccessPolicy):
+    # How many distinct (principal, scopes) granted-tag sets to hold in the cache.
+    GRANTED_TAGS_CACHE_MAX_SIZE = 1024
+    # How many distinct (tag, principal) sets of scopes to hold in the cache.
+    # An entry is small: a few scope names.
+    TAG_SCOPES_CACHE_MAX_SIZE = 8192
+
     def __init__(
         self,
         *,
         provider,
         access_tags_parser,
         scopes=None,
+        granted_tags_cache_ttl=60,
     ):
         self.provider = provider
         self.scopes = scopes if (scopes is not None) else ALL_SCOPES
         validate_scopes(self.scopes, "TagBasedAccessPolicy 'scopes'")
+        # The set of tags granted to a principal is reused for
+        # `granted_tags_cache_ttl` seconds before `filters` re-derives it by
+        # querying the compiled grant tables. (Deriving it reads the output of
+        # the access tags compiler; it never runs the compiler.) 0 disables
+        # the cache.
+        self._granted_tags_cache: CompiledTagsCache[AccessTags] = CompiledTagsCache(
+            self.GRANTED_TAGS_CACHE_MAX_SIZE, granted_tags_cache_ttl
+        )
+        # The scopes that one tag grants to one principal, which
+        # `allowed_scopes` needs for every tag of the node of every request.
+        # They are derived from the same tables, so they are reused for as long.
+        self._tag_scopes_cache: CompiledTagsCache[frozenset[str]] = CompiledTagsCache(
+            self.TAG_SCOPES_CACHE_MAX_SIZE, granted_tags_cache_ttl
+        )
 
         access_tags_parser = import_object(access_tags_parser)
         # The parser reads tag definitions from the catalog database; it is
@@ -388,19 +411,35 @@ class TagBasedAccessPolicy(AccessPolicy):
                 if tag in principal_tag:
                     # Intrinsic self-grant from principal's own tag
                     allowed.update(set(authn_scopes) & set(self.scopes))
-                if await self.is_tag_public(tag):
-                    allowed.update(self.read_scopes)
-                    if tag == self.public_tag:
-                        continue
-                elif not await self.is_tag_defined(tag):
-                    continue
-                if identifier is not None:
-                    allowed.update(await self.get_scopes_from_tag(tag, identifier))
+                allowed.update(await self._scopes_from_tag(tag, identifier))
             # Clamp to the policy's configured scopes, such as if
             # the tag grants scopes outside the policy's scopes set.
             allowed &= set(self.scopes)
 
         return allowed
+
+    async def _scopes_from_tag(
+        self, tag: str, identifier: str | None
+    ) -> frozenset[str]:
+        """
+        The scopes that a tag grants to a principal, or to anyone if `identifier`
+        is None: those of a public tag, and those that the compiled grant
+        tables give the principal on the tag. Cached like the granted tags.
+        """
+
+        async def derive() -> frozenset[str]:
+            granted: set[str] = set()
+            if await self.is_tag_public(tag):
+                granted.update(self.read_scopes)
+                # The 'public' tag itself has no grants.
+                has_grants = tag != self.public_tag
+            else:
+                has_grants = await self.is_tag_defined(tag)
+            if has_grants and identifier is not None:
+                granted.update(await self.get_scopes_from_tag(tag, identifier))
+            return frozenset(granted)
+
+        return await self._tag_scopes_cache.get_or_derive((tag, identifier), derive)
 
     async def filters(
         self,
@@ -417,14 +456,57 @@ class TagBasedAccessPolicy(AccessPolicy):
         if not scopes.issubset(self.scopes):
             return NO_ACCESS
 
-        tag_list = set()
         if principal is None:
-            identifier = None
+            principal_type = identifier = None
         else:
+            principal_type = principal.type
             if principal.type == "service":
                 identifier = str(principal.uuid)
             else:
                 identifier = self._get_id(principal)
+
+        # The principal's own tag qualifies if it covers every requested scope.
+        self_granted = principal is not None and scopes.issubset(
+            set(authn_scopes) & set(self.scopes)
+        )
+
+        # Cache the derived granted-tag set, keyed by everything it depends
+        # on. Of authn_scopes, only `self_granted` matters here; admins have
+        # already returned above.
+        cache_key = (
+            principal_type,
+            identifier,
+            frozenset(scopes),
+            self_granted,
+            None if authn_access_tags is None else frozenset(authn_access_tags),
+        )
+        tags = await self._granted_tags_cache.get_or_derive(
+            cache_key,
+            partial(
+                self._granted_tags,
+                principal,
+                identifier,
+                authn_access_tags,
+                scopes,
+                self_granted,
+            ),
+        )
+        # Return a fresh AccessTagsFilter on every call, even on a cache hit:
+        # the filter instance gets mutated downstream (`tag_ids`), so it must
+        # not be shared.
+        return [AccessTagsFilter(tags)]
+
+    async def _granted_tags(
+        self,
+        principal: Principal | None,
+        identifier: str | None,
+        authn_access_tags: AccessTags | None,
+        scopes: Scopes,
+        self_granted: bool,
+    ) -> AccessTags:
+        "Derive the tags that grant `scopes`, by querying the compiled grant tables."
+        tag_list = set()
+        if principal is not None:
             tag_list.update(
                 set.intersection(
                     *[
@@ -434,8 +516,7 @@ class TagBasedAccessPolicy(AccessPolicy):
                 )
             )
             # Intrinsic self-grant from principal's own tag
-            # Principal's tag qualifies if it covers every requested scope
-            if scopes.issubset(set(authn_scopes) & set(self.scopes)):
+            if self_granted:
                 tag_list.update(self._get_principal_tag(principal.type, identifier))
 
         tag_list.update(
@@ -450,7 +531,7 @@ class TagBasedAccessPolicy(AccessPolicy):
         if authn_access_tags is not None:
             tag_list.intersection_update(authn_access_tags)
 
-        return [AccessTagsFilter(normalize_access_tags(tag_list))]
+        return normalize_access_tags(tag_list)
 
 
 T = TypeVar("T")

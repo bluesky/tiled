@@ -402,6 +402,67 @@ def test_api_key_activity(enter_username_password, config):
         context.which_api_key()
 
 
+def test_api_key_looked_up_once_per_request(
+    enter_username_password, config, monkeypatch
+):
+    """
+    The principal, the scopes and the access tags of a request all come from
+    one lookup of its API key.
+    """
+    lookups = []
+    lookup_valid_api_key = authentication.lookup_valid_api_key
+
+    async def counting_lookup(db, secret):
+        lookups.append(secret)
+        return await lookup_valid_api_key(db, secret)
+
+    monkeypatch.setattr(authentication, "lookup_valid_api_key", counting_lookup)
+    with Context.from_app(build_app_from_config(config)) as context:
+        with enter_username_password("alice", "secret1"):
+            context.authenticate()
+        key_info = context.create_api_key()
+        context.logout()
+        context.api_key = key_info["secret"]
+
+        # This route depends on all three, and on the scopes once more for
+        # the scopes that it requires.
+        lookups.clear()
+        context.http_client.get("/api/v1/metadata/A1").raise_for_status()
+        assert len(lookups) == 1
+
+        # An API key that is not valid is looked up once, too.
+        context.api_key = "0" * 64
+        lookups.clear()
+        response = context.http_client.get("/api/v1/metadata/A1")
+        assert response.status_code == 401
+        assert len(lookups) == 1
+        # One that is not even hex is not looked up at all.
+        context.api_key = "not-hex"
+        lookups.clear()
+        response = context.http_client.get("/api/v1/metadata/A1")
+        assert response.status_code == 401
+        assert lookups == []
+
+
+def test_settings_are_not_dependency_overrides(config):
+    """
+    The settings reach the routes without `app.dependency_overrides`.
+
+    While that is not empty, FastAPI analyzes every dependency of a route
+    again on every request.
+    """
+    config["authentication"]["allow_anonymous_access"] = True
+    app = build_app_from_config(config)
+    with Context.from_app(app) as context:
+        assert app.dependency_overrides == {}
+        assert app.state.get_settings().allow_anonymous_access is True
+        # A route that depends on the settings sees those of this app.
+        assert (
+            context.http_client.get("/api/v1/").json()["authentication"]["required"]
+            is False
+        )
+
+
 def test_api_key_scopes(enter_username_password, config):
     # Make alice an admin. Leave bob as a user.
     config["authentication"]["tiled_admins"] = [{"provider": "toy", "id": "alice"}]

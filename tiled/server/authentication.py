@@ -244,6 +244,56 @@ async def get_session_state(decoded_access_token=Depends(get_decoded_access_toke
         return decoded_access_token.get("state")
 
 
+def scopes_of_api_key(api_key_orm: orm.APIKey) -> set[str]:
+    "The scopes that a valid API key confers, given the roles of its Principal."
+    principal_scopes = set().union(
+        *[role.scopes for role in api_key_orm.principal.roles]
+    )
+    # This intersection addresses the case where the Principal has
+    # lost a scope that they had when this key was created.
+    scopes = set(api_key_orm.scopes).intersection(principal_scopes | {"inherit"})
+    if "inherit" in scopes:
+        # The scope "inherit" is a metascope that confers all the
+        # scopes for the Principal associated with this API,
+        # resolved at access time.
+        scopes.update(principal_scopes)
+    return scopes
+
+
+async def lookup_api_key_once(
+    request: Request,
+    api_key: str,
+    db_factory: Callable[[], AsyncSession],
+) -> orm.APIKey | None:
+    """
+    Look up the API key of a request in the database, once per request.
+
+    The Principal, the scopes and the access tags of a request are separate
+    dependencies, and the scopes are resolved again for the `Security` of each
+    route. They all need the same record. It is looked up by the first of them
+    and kept on the request for the others, which also means that they all
+    judge the request by the same state of the database.
+
+    Returns None if the API key is not valid. A valid key is marked as used.
+    """
+    looked_up = getattr(request.state, "api_key_lookup", None)
+    if looked_up is not None and looked_up[0] == api_key:
+        return looked_up[1]
+    try:
+        secret = bytes.fromhex(api_key)
+    except Exception:
+        # Not valid hex, therefore not a valid API key
+        api_key_orm = None
+    else:
+        async with db_factory() as db:
+            api_key_orm = await lookup_valid_api_key(db, secret)
+            if api_key_orm is not None:
+                api_key_orm.latest_activity = utcnow()
+                await db.commit()
+    request.state.api_key_lookup = (api_key, api_key_orm)
+    return api_key_orm
+
+
 async def get_access_tags_from_api_key(
     api_key: str, authenticated: bool, db: AsyncSession | None
 ) -> AccessTags | None:
@@ -276,10 +326,15 @@ async def get_current_access_tags(
     ),
 ) -> AccessTags | None:
     if api_key is not None:
-        async with db_factory() as db:
-            return await get_access_tags_from_api_key(
-                api_key, request.app.state.authenticated, db
-            )
+        if not request.app.state.authenticated:
+            # Tiled is in a "single user" mode with only one API key.
+            # In this mode, there is no meaningful access tag limit.
+            return None
+        api_key_orm = await lookup_api_key_once(request, api_key, db_factory)
+        if api_key_orm is None or api_key_orm.access_tags is None:
+            # access tag limit cannot be enforced without key information
+            return None
+        return normalize_access_tags(api_key_orm.access_tags)
     else:
         # Limits on access tags only available via API key auth
         return None
@@ -413,18 +468,7 @@ async def get_scopes_from_api_key(
     api_key_orm = await lookup_valid_api_key(db, secret)
     if api_key_orm is None:
         return NO_SCOPES
-    else:
-        principal = api_key_orm.principal
-        principal_scopes = set().union(*[role.scopes for role in principal.roles])
-        # This intersection addresses the case where the Principal has
-        # lost a scope that they had when this key was created.
-        scopes = set(api_key_orm.scopes).intersection(principal_scopes | {"inherit"})
-        if "inherit" in scopes:
-            # The scope "inherit" is a metascope that confers all the
-            # scopes for the Principal associated with this API,
-            # resolved at access time.
-            scopes.update(principal_scopes)
-        return scopes
+    return scopes_of_api_key(api_key_orm)
 
 
 def _extract_scopes(
@@ -455,10 +499,12 @@ async def get_current_scopes(
     ),
 ) -> set[str]:
     if api_key is not None:
-        async with db_factory() as db:
-            return await get_scopes_from_api_key(
-                api_key, settings, request.app.state.authenticated, db
-            )
+        if not request.app.state.authenticated:
+            return await get_scopes_from_api_key(api_key, settings, False, None)
+        api_key_orm = await lookup_api_key_once(request, api_key, db_factory)
+        if api_key_orm is None:
+            return NO_SCOPES
+        return scopes_of_api_key(api_key_orm)
     elif decoded_access_token is not None:
         token_scopes = _extract_scopes(decoded_access_token, settings.authenticator)
         if isinstance(settings.authenticator, ProxiedOIDCAuthenticator):
@@ -632,21 +678,9 @@ async def get_current_principal_from_api_key(
 
         api_key_orm = await lookup_valid_api_key(db, secret)
         if api_key_orm is not None:
-            principal = api_key_orm.principal
-            principal_scopes = set().union(*[role.scopes for role in principal.roles])
-            # This intersection addresses the case where the Principal has
-            # lost a scope that they had when this key was created.
-            scopes = set(api_key_orm.scopes).intersection(
-                principal_scopes | {"inherit"}
-            )
-            if "inherit" in scopes:
-                # The scope "inherit" is a metascope that confers all the
-                # scopes for the Principal associated with this API,
-                # resolved at access time.
-                scopes.update(principal_scopes)
             api_key_orm.latest_activity = utcnow()
             await db.commit()
-            return principal
+            return api_key_orm.principal
         else:
             return None
     else:
@@ -749,18 +783,19 @@ async def get_current_principal(
     logging with a SingleUserPrincipal sentinel
     """
     if api_key is not None:
-        async with db_factory() as db:
+        if request.app.state.authenticated:
+            api_key_orm = await lookup_api_key_once(request, api_key, db_factory)
+            if api_key_orm is None:
+                raise HTTPException(
+                    status_code=HTTP_401_UNAUTHORIZED,
+                    detail="Invalid API key",
+                    headers=headers_for_401(request, security_scopes),
+                )
+            principal = api_key_orm.principal
+        else:
+            # Single-user mode: None for the valid API key, 401 for any other.
             principal = await get_current_principal_from_api_key(
-                api_key,
-                request.app.state.authenticated,
-                db,
-                settings,
-            )
-        if principal is None and request.app.state.authenticated:
-            raise HTTPException(
-                status_code=HTTP_401_UNAUTHORIZED,
-                detail="Invalid API key",
-                headers=headers_for_401(request, security_scopes),
+                api_key, False, None, settings
             )
     elif decoded_access_token is not None:
         if "sub_typ" in decoded_access_token:

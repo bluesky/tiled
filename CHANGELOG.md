@@ -3,6 +3,36 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Greatly reduce access-control overhead for principals with many access
+  tags: the set of tags granted to a principal and the resolved tag ids are
+  cached for a short time (60 s by default). The two caches are configured
+  separately, by the `granted_tags_cache_ttl` argument of
+  `TagBasedAccessPolicy` and by the environment variable
+  `TILED_ACCESS_TAG_IDS_CACHE_TTL`; `0` disables a cache. The caches are
+  invalidated immediately within a process when the compiled tags change;
+  changes made by other processes are covered by the TTL. A tag row that a
+  write registers, such as a principal's own tag on their first write, is
+  used at once in every server process.
+- A request looks up its API key in the authentication database once, instead
+  of once for each of its principal, its scopes and its access tags.
+- The settings of the server are no longer registered in
+  `app.dependency_overrides`: while that is not empty, FastAPI analyzes the
+  dependencies of a route again on every request. Code that read the settings
+  from `app.dependency_overrides[get_settings]()` should call
+  `app.state.get_settings()`. The cached settings that are read from the
+  environment are cleared with `settings_from_environment.cache_clear()`, no
+  longer with `get_settings.cache_clear()`.
+- Looking up a node by its path no longer sends the access tags of the
+  principal to the database for each segment of the path. Each node on the way
+  is read in one query and checked by the names of its own tags.
+- The scopes that an access tag grants to a principal are cached like the
+  tags granted to the principal, for `granted_tags_cache_ttl` seconds, instead
+  of being read with three queries for every tag of the node of every request.
+
 ## v0.2.25 (2026-12-21)
 
 ### Changed

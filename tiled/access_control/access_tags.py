@@ -13,6 +13,7 @@ from ..graph import orm as graph_orm
 from ..server.connection_pool import get_database_engine
 from ..server.schemas import PrincipalType
 from ..utils import InterningLoader
+from .caching import mark_compiled_tags_changed
 from .protocols import PRINCIPAL_TAG_PREFIXES
 from .scopes import validate_scopes
 
@@ -829,6 +830,7 @@ class AccessTagsCompiler:
             self.compiled_tag_owners,
             self.compiled_public,
         )
+        mark_compiled_tags_changed()
 
     def clear_raw_tags(self):
         self.roles = {}

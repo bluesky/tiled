@@ -19,6 +19,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Literal,
+    NamedTuple,
     cast,
 )
 from urllib.parse import urlparse
@@ -49,7 +50,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB, REGCONFIG, TEXT
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased, selectinload
+from sqlalchemy.orm import aliased, joinedload, selectinload
 from sqlalchemy.sql.expression import cast as sql_cast
 from sqlalchemy.sql.sqltypes import MatchType
 from starlette.status import (
@@ -77,6 +78,7 @@ from tiled.queries import (
     StructureFamilyQuery,
 )
 
+from ..access_control.caching import CompiledTagsCache, compiled_tags_version
 from ..access_control.protocols import normalize_access_tags
 from ..adapters.utils import DataNotReadyError, IncompatibleShapeError
 from ..mimetypes import (
@@ -137,6 +139,7 @@ from ..utils import (
 )
 from . import orm
 from .core import (
+    access_tag_ids_by_name,
     check_catalog_database,
     initialize_catalog_database,
     initialize_database,
@@ -211,6 +214,22 @@ def file_uris_outside_directories(data_uris, directories):
 # modified within this many seconds. This distinguishes an in-progress
 # streaming append from a write that was aborted and left at rest.
 ARRAY_NOT_READY_WINDOW = float(os.getenv("TILED_ARRAY_NOT_READY_WINDOW", "10.0"))
+
+# How long (in seconds) resolved access-tag ids (name -> id) are cached on the
+# context, and how many distinct tag sets to hold. 0 disables the cache. A
+# name keeps its id unless the access tags compiler removes the tag, so a
+# short TTL bounds the staleness while saving a database round trip per
+# request. See resolve_access_tag_ids.
+ACCESS_TAG_IDS_CACHE_TTL = float(os.getenv("TILED_ACCESS_TAG_IDS_CACHE_TTL", "60"))
+ACCESS_TAG_IDS_CACHE_MAX_SIZE = 64
+
+
+class _ResolvedTagIds(NamedTuple):
+    "An entry of the context's resolved access-tag-ids cache."
+
+    ids: tuple[int, ...]  # sorted ids of the names that have a row
+    missing: frozenset[str]  # the names that had no row when this was resolved
+
 
 # work_mem granted (per transaction, PostgreSQL only) to the asset
 # garbage-collection query in delete_tree. Its hash joins cover the deleted
@@ -374,6 +393,11 @@ class Context:
         self._acquired_storage = []
 
         self.key_maker = key_maker
+        # Cache of resolved access-tag ids, shared by the adapters of this
+        # catalog: {frozenset(names): _ResolvedTagIds}.
+        self.access_tag_ids_cache: CompiledTagsCache[_ResolvedTagIds] = (
+            CompiledTagsCache(ACCESS_TAG_IDS_CACHE_MAX_SIZE, ACCESS_TAG_IDS_CACHE_TTL)
+        )
         adapters_by_mimetype = adapters_by_mimetype or {}
         # If adapters_by_mimetype comes from a configuration file,
         # objects are given as importable strings, like "package.module:Reader".
@@ -486,9 +510,11 @@ class CatalogNodeAdapter:
             self.default_sorting_direction,
         ) = construct_order_by_clauses(self.sorting)
         self.conditions = conditions or []
-        # (AccessTagsFilter, compiled clause) pairs kept separate from
-        # `conditions`. In non-deep mode `apply_conditions` appends each clause;
-        # in deep mode `_scope_statement` applies the query along the path.
+        # AccessTagsFilter queries, kept separate from `conditions`. Their
+        # clauses are built when a statement needs them, because many adapters
+        # are only passed through on the way down a path. In non-deep mode
+        # `apply_conditions` appends a clause for each query; in deep mode
+        # `_scope_statement` applies the query along the path.
         self.access_filters = access_filters or []
         self.queries = queries or []
         # When True, listing/counting methods below scope to ALL descendants
@@ -659,10 +685,14 @@ class CatalogNodeAdapter:
             return DataSource.from_orm(data_sources[0], include_assets=False).structure
         return None
 
-    def apply_conditions(self, statement):
+    def apply_conditions(self, statement, access_filters=True):
         conditions = list(self.conditions)
-        if not self.deep:
-            conditions.extend(clause for _, clause in self.access_filters)
+        if access_filters and not self.deep:
+            dialect_name = self.context.engine.dialect.name
+            conditions.extend(
+                _access_tags_predicate(query, orm.Node, self.node.id, dialect_name)
+                for query in self.access_filters
+            )
         # IF this is a sqlite database and we are doing a full text MATCH
         # query, we need a JOIN with the FTS5 virtual table.
         if (self.context.engine.dialect.name == "sqlite") and any(
@@ -678,13 +708,48 @@ class CatalogNodeAdapter:
     async def resolve_access_tag_ids(self, names):
         """Resolve access-tag 'names' to their 'access_tags.id' values.
 
-        Returns a list of integer ids for the names that exist (order is not
-        significant; missing names are simply omitted). Used to build ACL
-        filters that reference 'tag_id' literals instead of joining
-        'access_tags' by name -- see 'access_tags_filter'.
+        Returns a sorted tuple of integer ids for the names that exist (missing
+        names are simply omitted). Used to build ACL filters that reference 'tag_id'
+        literals instead of joining 'access_tags' by name.
+
+        This is a tuple because the result is cached and shared between requests,
+        so it must be immutable. The result is cached on the context (i.e. per
+        catalog database) for ACCESS_TAG_IDS_CACHE_TTL seconds: the ACL filter of
+        a principal with many tags is resolved on every request (and several times
+        per request, once per path segment), while a name keeps its id unless
+        the access tags compiler removes the tag.
+
+        A name can gain a row at any moment, in any server process, because a
+        write registers the tag rows it needs (see register_tag_rows). The
+        names that had no row are therefore looked up again on every call,
+        which is a small query, and everything is resolved afresh as soon as
+        one of them exists. Without this, nodes written with a newly
+        registered tag would stay hidden from their owner until the cached
+        ids expire.
         """
+        if not names:
+            return ()
+        key = frozenset(names)
+        cache = self.context.access_tag_ids_cache
+        # Read the version before querying, so that ids resolved from tags
+        # that change in the meantime are not cached.
+        version = compiled_tags_version()
+        cached = cache.get(key)
+        if cached is not None:
+            if not cached.missing:
+                return cached.ids
+            async with self.context.session() as db:
+                registered_since = await resolve_access_tag_ids(db, cached.missing)
+            if not registered_since:
+                return cached.ids
         async with self.context.session() as db:
-            return await resolve_access_tag_ids(db, names)
+            ids_by_name = await access_tag_ids_by_name(db, key)
+        resolved = _ResolvedTagIds(
+            ids=tuple(sorted(ids_by_name.values())),
+            missing=key.difference(ids_by_name),
+        )
+        cache.put(key, resolved, version)
+        return resolved.ids
 
     async def exact_len(self):
         "Get the exact number of child (or, in deep mode, descendant) nodes."
@@ -774,13 +839,29 @@ class CatalogNodeAdapter:
             return await first_level.lookup_adapter(segments[1:])
 
         statement = node_from_segments(segments, root_id=self.node.id)
-        statement = self.apply_conditions(statement)  # Conditions on the child node
+        # Conditions on the child node. The access filters are checked below,
+        # on the one node found, instead of in the query: the filter of a
+        # principal with thousands of tags is large, and sending it to the
+        # database to select a single node costs far more than the lookup.
+        statement = self.apply_conditions(statement, access_filters=False)
+        # One node is selected, so its data sources and access tags are read
+        # in the same query, with joins, instead of in one more query each.
         statement = statement.options(
-            selectinload(orm.Node.data_sources).selectinload(orm.DataSource.structure)
+            joinedload(orm.Node.data_sources).joinedload(orm.DataSource.structure),
+            joinedload(orm.Node.access_tags),
         )
 
         async with self.context.session() as db:
-            node = (await db.execute(statement)).scalar()
+            node = (await db.execute(statement)).unique().scalar()
+        if (
+            node is not None
+            and not self.deep
+            and not all(
+                node_carries_access_tag(node, query) for query in self.access_filters
+            )
+        ):
+            # To the requester, a node that they may not see does not exist.
+            node = None
         if node is None:
             # Maybe the node does not exist, or maybe we have jumped _inside_ a file
             # whose internal contents are not indexed.
@@ -1228,7 +1309,7 @@ class CatalogNodeAdapter:
         if self.max_depth is not None:
             statement = statement.where(orm.NodesClosure.depth <= self.max_depth)
         dialect_name = self.context.engine.dialect.name
-        for query, _ in self.access_filters:
+        for query in self.access_filters:
             statement = statement.where(
                 _access_tags_predicate(query, orm.Node, orm.Node.parent, dialect_name)
             )
@@ -3154,13 +3235,18 @@ def _access_tags_predicate(query, node, parent, dialect_name):
     )
 
 
+def node_carries_access_tag(node: orm.Node, query: AccessTagsFilter) -> bool:
+    """Whether a loaded node carries one of the query's tags.
+
+    This is `_access_tags_predicate` for a node that was already read from the
+    database, with its access tags. Tags are compared by name.
+    """
+    names = {tag.name for tag in node.access_tags}
+    return not names.isdisjoint(query.tags)
+
+
 def access_tags_filter(query, tree):
-    condition = _access_tags_predicate(
-        query, orm.Node, tree.node.id, tree.context.engine.dialect.name
-    )
-    return tree.new_variation(
-        access_filters=tree.access_filters + [(query, condition)],
-    )
+    return tree.new_variation(access_filters=tree.access_filters + [query])
 
 
 def in_or_not_in_sqlite(query, tree, method):

@@ -19,7 +19,7 @@ from tiled.client import Context, from_context
 from tiled.client.base import BaseClient
 from tiled.config import Authentication
 from tiled.server.app import build_app
-from tiled.server.settings import get_settings
+from tiled.server.settings import settings_from_environment
 from tiled.utils import ensure_specified_sql_driver, ensure_uri
 
 from .utils import enter_username_password as utils_enter_uname_passwd
@@ -79,9 +79,9 @@ def reset_settings_module():
     because function-scoped cleanup hasn't run yet.  This is critical under
     pytest-xdist where multiple modules share a worker process.
     """
-    get_settings.cache_clear()
+    settings_from_environment.cache_clear()
     yield
-    get_settings.cache_clear()
+    settings_from_environment.cache_clear()
 
 
 @pytest.fixture(autouse=True)
@@ -92,7 +92,7 @@ def reset_settings():
     Fast API uses a global singleton for Settings.  It is difficult to get
     around this, so our best option is to reset it.
     """
-    get_settings.cache_clear()
+    settings_from_environment.cache_clear()
     yield
 
 
