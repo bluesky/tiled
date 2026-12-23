@@ -966,6 +966,10 @@ def get_router(
     async def close_stream(
         request: Request,
         path: str,
+        recursive: bool = Query(
+            False,
+            description="Also close the streams of the nodes below this one",
+        ),
         principal: schemas.Principal | None = Depends(get_current_principal),
         root_tree: pydantic_settings.BaseSettings = Depends(get_root_tree),
         session_state: dict = Depends(get_session_state),
@@ -985,7 +989,10 @@ def get_router(
             None,
             getattr(request.app.state, "access_policy", None),
         )
-        await entry.close_stream()
+        closed = await entry.close_stream(recursive=recursive)
+        # Older servers respond with null. Returning the count lets a client
+        # that asked for `recursive` confirm that the server supports it.
+        return json_or_msgpack(request, {"closed": closed})
 
     @router.websocket("/stream/single/{path:path}")
     async def websocket_endpoint(

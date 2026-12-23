@@ -152,6 +152,75 @@ async def test_in_memory_cache_datastore_close_sets_end_of_stream():
 
 
 @pytest.mark.asyncio
+async def test_streaming_cache_close_many():
+    # Nodes without an active stream or a subscriber are skipped.
+    cache = streaming.StreamingCache(
+        {"datastore": "memory", "maxsize": 10, "seq_ttl": 60, "data_ttl": 60}
+    )
+    await cache.incr_seq("node-4")
+    assert await cache.close_many(["node-3", "node-4"]) == ["node-4"]
+    (metadata_bytes,) = await cache._datastore.get("data:node-4:2", "metadata")
+    assert orjson.loads(metadata_bytes)["end_of_stream"] is True
+    assert await cache._datastore.get("data:node-3:1", "metadata") == [None]
+    assert await cache.close_many(["node-3"]) == []
+    subscriber = cache._datastore._pubsub.subscribe("notify:node-3")
+    assert await cache.close_many(["node-3"]) == ["node-3"]
+    assert await anext(subscriber) == 1
+
+
+@pytest.mark.asyncio
+async def test_redis_datastore_close_many(redis_uri, redis_key_prefix):
+    # Same result as closing each active stream individually.
+    datastore = streaming.RedisStreamingDatastore(
+        {
+            "uri": redis_uri,
+            "key_prefix": redis_key_prefix,
+            "data_ttl": 60,
+            "seq_ttl": 600,
+            "socket_timeout": 10,
+            "socket_connect_timeout": 10,
+        }
+    )
+    try:
+        pubsub = datastore.client.pubsub()
+        # node-5 has no stream and no subscriber; node-8 has only a subscriber.
+        channels = [f"{redis_key_prefix}notify:node-{i}" for i in (6, 7, 8)]
+        await pubsub.subscribe(*channels)
+        for _ in channels:  # Wait until the subscriptions are confirmed.
+            assert (await pubsub.get_message(timeout=5))["type"] == "subscribe"
+        await datastore.incr_seq("node-6")
+        await datastore.incr_seq("node-7")
+        assert await datastore.close_many([]) == []
+        assert await datastore.close_many(["node-5"]) == []
+        closed = await datastore.close_many(["node-5", "node-6", "node-7", "node-8"])
+        assert closed == ["node-6", "node-7", "node-8"]
+        for key in ("data:node-6:2", "data:node-7:2", "data:node-8:1"):
+            (metadata_bytes,) = await datastore.get(key, "metadata")
+            assert orjson.loads(metadata_bytes)["end_of_stream"] is True
+        for node_id in ("node-6", "node-7"):
+            # The sequence counter expires soon after the last piece of data.
+            ttl = await datastore.client.ttl(f"{redis_key_prefix}sequence:{node_id}")
+            assert 0 < ttl <= 61
+        # No keys were created for the node that had no stream.
+        assert not await datastore.client.keys(f"{redis_key_prefix}*node-5*")
+        notified = []
+        while len(notified) < 3:
+            message = await pubsub.get_message(
+                ignore_subscribe_messages=True, timeout=5
+            )
+            assert message is not None, "Timeout waiting for messages"
+            notified.append((message["channel"].decode(), int(message["data"])))
+        assert notified == [
+            (f"{redis_key_prefix}notify:node-6", 2),
+            (f"{redis_key_prefix}notify:node-7", 2),
+            (f"{redis_key_prefix}notify:node-8", 1),
+        ]
+        await pubsub.aclose()
+    finally:
+        await datastore.client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_pubsub_fanout_and_cleanup():
     pubsub = streaming.PubSub()
     gen1 = pubsub.subscribe("topic")

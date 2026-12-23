@@ -222,6 +222,10 @@ DELETE_ASSETS_WORK_MEM = os.getenv("TILED_DELETE_ASSETS_WORK_MEM", "256MB")
 # to keep the number of bound parameters of a statement within what the database accepts.
 ASSETS_BATCH_SIZE = 500
 
+# Number of descendant nodes processed per batch when closing streams
+# recursively. See CatalogNodeAdapter.close_stream.
+CLOSE_STREAMS_BATCH_SIZE = 500
+
 # When data is uploaded, how is it saved?
 # TODO: Make this configurable at Catalog construction time.
 DEFAULT_CREATION_MIMETYPE = {
@@ -2233,7 +2237,19 @@ class CatalogNodeAdapter:
                     node_id=self.node.id,
                 )
 
-    async def close_stream(self):
+    async def close_stream(self, recursive=False):
+        """Close the stream of this node, signalling that no more writes will follow.
+
+        If `recursive` is True, also close the streams of all descendant nodes
+        that have an active stream or a subscriber, before closing this one.
+        A node has an active stream if it received at least one update (new
+        data, or a new child node) that is still held in the streaming cache.
+        Other descendants are skipped: no end-of-stream message is published
+        and no webhook is called for them.
+
+        Returns the number of streams closed.
+        """
+        closed = await self._close_streams_below() if recursive else 0
         if self.context.streaming_cache:
             await self.context.streaming_cache.close(self.node.id)
         if self.context.webhook_dispatcher:
@@ -2248,6 +2264,78 @@ class CatalogNodeAdapter:
                 # directly on this node are included in the ancestor walk.
                 node_id=self.node.id,
             )
+        return closed + 1
+
+    async def _close_streams_below(self):
+        """Close the streams of the descendants that have a stream or a subscriber.
+
+        Descendants are read from the database in batches, so memory use does
+        not grow with the size of the tree. Within each batch, deeper nodes
+        are closed before shallower ones. Most trees fit in a single batch.
+
+        Returns the number of streams closed.
+        """
+        streaming_cache = self.context.streaming_cache
+        if not streaming_cache:
+            return 0  # Without a streaming cache there are no streams.
+        closed = 0
+        # Page through the descendants by id. Start below every real id: 0 is
+        # the root node, which is never a descendant.
+        last = 0
+        while True:
+            statement = (
+                select(orm.NodesClosure.descendant, orm.NodesClosure.depth)
+                .where(orm.NodesClosure.ancestor == self.node.id)
+                .where(orm.NodesClosure.depth >= 1)
+                .where(orm.NodesClosure.descendant > last)
+                .order_by(orm.NodesClosure.descendant)
+                .limit(CLOSE_STREAMS_BATCH_SIZE)
+            )
+            async with self.context.session() as db:
+                rows = (await db.execute(statement)).all()
+            if rows:
+                last = rows[-1].descendant
+                rows.sort(key=lambda row: -row.depth)
+                node_ids = await streaming_cache.close_many(
+                    [row.descendant for row in rows]
+                )
+                await self._dispatch_stream_closed(node_ids)
+                closed += len(node_ids)
+            if len(rows) < CLOSE_STREAMS_BATCH_SIZE:
+                return closed
+
+    async def _dispatch_stream_closed(self, node_ids):
+        "Send a stream-closed webhook event for each of the given nodes."
+        if not (self.context.webhook_dispatcher and node_ids):
+            return
+        # Build the path of each node (the keys of its ancestors, from the
+        # root down, ending with its own key). This is the same as
+        # `path_segments`, but for many nodes in one query.
+        statement = (
+            select(orm.NodesClosure.descendant, orm.Node.key)
+            .join(orm.Node, orm.Node.id == orm.NodesClosure.ancestor)
+            .where(orm.NodesClosure.descendant.in_(node_ids))
+            .where(orm.Node.id != 0)
+            .order_by(orm.NodesClosure.descendant, orm.NodesClosure.depth.desc())
+        )
+        paths = collections.defaultdict(list)
+        async with self.context.session() as db:
+            for node_id, key in await db.execute(statement):
+                paths[node_id].append(key)
+        timestamp = datetime.now(tz=UTC)
+        await self.context.webhook_dispatcher.dispatch_many(
+            [
+                (
+                    StreamClosedEvent(
+                        timestamp=timestamp,
+                        key=paths[node_id][-1],
+                        path=paths[node_id],
+                    ),
+                    node_id,
+                )
+                for node_id in node_ids
+            ]
+        )
 
     def make_ws_handler(self, websocket, formatter, uri):
         schema = self.make_ws_schema()

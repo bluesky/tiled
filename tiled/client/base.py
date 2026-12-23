@@ -991,12 +991,41 @@ class BaseClient:
                     )
                 )
 
-    def close_stream(self):
-        "Declare the end of a stream of writes to this node."
+    def close_stream(self, recursive=False):
+        """
+        Close the stream of this node, signalling that no more writes will follow.
+
+        Parameters
+        ----------
+        recursive : bool, optional
+            If True, also close the streams of all descendant nodes, in the
+            same request. Descendants that never received an update and
+            have no subscriber are skipped.
+
+        Raises
+        ------
+        NotImplementedError
+            If `recursive` is True but the server is too old to support it.
+            In that case only the stream of this node has been closed; close
+            the descendants one by one.
+        """
         endpoint = self.uri.replace("/metadata/", "/stream/close/", 1)
+        params = {"recursive": True} if recursive else None
         for attempt in retry_context():
             with attempt:
-                handle_error(self.context.http_client.delete(endpoint))
+                response = handle_error(
+                    self.context.http_client.delete(endpoint, params=params)
+                )
+        if recursive:
+            # An older server ignores `recursive` and responds with null
+            # instead of the number of streams closed.
+            content = response.json() if response.content else None
+            if not (isinstance(content, dict) and "closed" in content):
+                raise NotImplementedError(
+                    "This Tiled server does not support closing the streams of a "
+                    "node and its descendants in one request. Only the stream of "
+                    "this node was closed."
+                )
 
     def __dask_tokenize__(self):
         return (type(self), self.uri)

@@ -1,9 +1,11 @@
+import contextlib
 import copy
 import sys
 import threading
 import time
 import uuid
 
+import httpx2 as httpx
 import numpy as np
 import pandas as pd
 import pyarrow
@@ -343,6 +345,75 @@ def test_subscribe_to_stream_closed(
         assert not event.is_set()
         x.close_stream()
         assert event.wait(timeout=10.0), "Timeout waiting for messages"
+
+
+@pytest.mark.parametrize("batch_size", [500, 1])
+def test_close_stream_recursive(tiled_websocket_context, monkeypatch, batch_size):
+    """A recursive close also closes the streams of descendant nodes"""
+    monkeypatch.setattr("tiled.catalog.adapter.CLOSE_STREAMS_BATCH_SIZE", batch_size)
+    context = tiled_websocket_context
+    client = from_context(context)
+    unique_key = f"test_close_stream_recursive_{uuid.uuid4().hex[:8]}"
+    run = client.create_container(unique_key)
+    stream = run.create_container("primary")
+    # Writing data to the array publishes an update, so it has a stream.
+    array = stream.write_array(np.arange(3), key="x")
+    untouched = stream.create_container("y")
+    other = client.create_container(f"{unique_key}_other")
+
+    def notify(event):
+        def callback(sub):
+            event.set()
+
+        return callback
+
+    with contextlib.ExitStack() as stack:
+        closed = {}
+        callbacks = []  # A subscription does not keep its callbacks alive.
+        for name, node in [
+            ("run", run),
+            ("stream", stream),
+            ("array", array),
+            ("untouched", untouched),
+            ("other", other),
+        ]:
+            sub = stack.enter_context(node.subscribe().start_in_thread())
+            closed[name] = threading.Event()
+            callbacks.append(notify(closed[name]))
+            sub.stream_closed.add_callback(callbacks[-1])
+
+        run.close_stream(recursive=True)
+        # `untouched` never received an update, but it has a subscriber, so
+        # it is closed too.
+        for name in ("run", "stream", "array", "untouched"):
+            assert closed[name].wait(timeout=10.0), f"Stream of {name} not closed"
+        # A node outside the closed tree is not touched.
+        assert not closed["other"].wait(timeout=0.5)
+        other.close_stream(recursive=True)
+        assert closed["other"].wait(timeout=10.0)
+
+
+def test_close_stream_recursive_unsupported_by_server(tiled_websocket_context):
+    """The client detects an older server that ignores `recursive`"""
+    context = tiled_websocket_context
+    client = from_context(context)
+    x = client.create_container(f"test_close_unsupported_{uuid.uuid4().hex[:8]}")
+
+    def respond_as_old_server(request):
+        return httpx.Response(200, content=b"null", request=request)
+
+    original_send = context.http_client.send
+    try:
+        context.http_client.send = lambda request, **kwargs: (
+            respond_as_old_server(request)
+            if "/stream/close/" in request.url.path
+            else original_send(request, **kwargs)
+        )
+        x.close_stream()
+        with pytest.raises(NotImplementedError, match="does not support"):
+            x.close_stream(recursive=True)
+    finally:
+        context.http_client.send = original_send
 
 
 def test_subscribe_to_disconnected(

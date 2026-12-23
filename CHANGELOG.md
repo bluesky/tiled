@@ -3,6 +3,16 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `DELETE /api/v1/stream/close/{path}` accepts `recursive=true`, which closes
+  the stream of the node and of all its descendants in one request, and
+  responds with the number of streams closed. In the Python client, this is
+  `node.close_stream(recursive=True)`. Descendants that never received an
+  update (new data, or a new child node) and have no subscriber are skipped.
+
 ## v0.2.25 (2026-12-21)
 
 ### Changed

@@ -89,6 +89,8 @@ class StreamingDatastore(Protocol):
 
     async def close(self, node_id) -> None: ...
 
+    async def close_many(self, node_ids) -> list[Any]: ...
+
 
 _DATASTORES: dict[str, type[StreamingDatastore]] = {}
 
@@ -129,6 +131,16 @@ class StreamingCache:
 
     async def close(self, node_id):
         await self._datastore.close(node_id)
+
+    async def close_many(self, node_ids):
+        """
+        Close the streams of the given nodes, in the given order.
+
+        Nodes that have neither an active stream (nothing published, or
+        already expired) nor a subscriber are skipped. Returns the ids of the
+        nodes that were closed.
+        """
+        return await self._datastore.close_many(node_ids)
 
     def make_ws_handler(self, websocket, formatter, uri, node_id, schema):
         return self._datastore.make_ws_handler(
@@ -172,6 +184,9 @@ class PubSub:
         topic_subscribers.discard(ref)
         if not topic_subscribers:
             self._topics.pop(topic, None)
+
+    def has_subscribers(self, topic: str) -> bool:
+        return bool(self._topics.get(topic))
 
     async def publish(self, topic: str, message):
         for ref in list(self._topics.get(topic, ())):
@@ -528,6 +543,18 @@ class TTLCacheDatastore(StreamingDatastore):
             self._data_cache[f"data:{node_id}:{sequence}"] = mapping
         await self._pubsub.publish(f"notify:{node_id}", sequence)
 
+    async def close_many(self, node_ids):
+        async with self._lock:
+            streaming = [
+                node_id
+                for node_id in node_ids
+                if node_id in self._seq_counters
+                or self._pubsub.has_subscribers(f"notify:{node_id}")
+            ]
+        for node_id in streaming:
+            await self.close(node_id)
+        return streaming
+
     def make_ws_handler(self, websocket, formatter, uri, node_id, schema):
         async def current_sequence_getter():
             async with self._lock:
@@ -587,29 +614,53 @@ class RedisStreamingDatastore(StreamingDatastore):
         await pipeline.execute()
 
     async def close(self, node_id):
-        # Increment the counter for this node.
-        sequence = await self.incr_seq(node_id)
+        await self._close([node_id])
+
+    async def close_many(self, node_ids):
+        "Close the nodes with an active stream or a subscriber; return their ids."
+        if not node_ids:
+            return []
+        pipeline = self.client.pipeline()
+        for node_id in node_ids:
+            pipeline.exists(self._key(f"sequence:{node_id}"))
+        pipeline.pubsub_numsub(
+            *(self._key(f"notify:{node_id}") for node_id in node_ids)
+        )
+        *exists, subscribers = await pipeline.execute()
+        streaming = [
+            node_id
+            for node_id, has_stream, (_, count) in zip(node_ids, exists, subscribers)
+            if has_stream or count
+        ]
+        await self._close(streaming)
+        return streaming
+
+    async def _close(self, node_ids):
+        "Close the streams of the given nodes, using two round trips in total."
+        if not node_ids:
+            return
+        # Increment the counter for each node.
+        pipeline = self.client.pipeline()
+        for node_id in node_ids:
+            pipeline.incr(self._key(f"sequence:{node_id}"))
+        sequences = await pipeline.execute()
         # Publish a special message (end_of_stream) that will signal
         # any open clients to close.
-        metadata = {
-            "timestamp": datetime.now().isoformat(),
-            "end_of_stream": True,
-        }
-
-        pipeline = self.client.pipeline()
-        pipeline.hset(
-            self._key(f"data:{node_id}:{sequence}"),
-            mapping={
-                "sequence": sequence,
-                "metadata": safe_json_dump(metadata),
-            },
+        metadata = safe_json_dump(
+            {"timestamp": datetime.now().isoformat(), "end_of_stream": True}
         )
-        pipeline.expire(self._key(f"data:{node_id}:{sequence}"), self.data_ttl)
-        # Expire the sequence more aggressively.  It needs to outlive the last
-        # piece of data for this sequence, but then it can be culled. Any
-        # future writes will restart the sequence from 1.
-        pipeline.expire(self._key(f"sequence:{node_id}"), 1 + self.data_ttl)
-        pipeline.publish(self._key(f"notify:{node_id}"), sequence)
+        pipeline = self.client.pipeline()
+        for node_id, sequence in zip(node_ids, sequences):
+            data_key = self._key(f"data:{node_id}:{sequence}")
+            pipeline.hset(
+                data_key, mapping={"sequence": sequence, "metadata": metadata}
+            )
+            pipeline.expire(data_key, self.data_ttl)
+            # Expire the sequence more aggressively.  It needs to outlive the last
+            # piece of data for this sequence, but then it can be culled. Any
+            # future writes will restart the sequence from 1.
+            pipeline.expire(self._key(f"sequence:{node_id}"), 1 + self.data_ttl)
+            pipeline.publish(self._key(f"notify:{node_id}"), sequence)
         await pipeline.execute()
 
     async def get(self, key, *fields):
