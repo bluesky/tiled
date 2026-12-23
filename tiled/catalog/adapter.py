@@ -131,6 +131,7 @@ from ..utils import (
     UnsupportedQueryType,
     ensure_awaitable,
     ensure_specified_sql_driver,
+    file_uris_outside_directories,
     import_object,
     is_safe_key,
     path_from_uri,
@@ -163,46 +164,6 @@ def is_unique_violation(exc: IntegrityError) -> bool:
     if getattr(orig, "sqlstate", None) == "23505":  # PostgreSQL unique_violation
         return True
     return "UNIQUE constraint failed" in str(orig)  # SQLite
-
-
-def file_uris_outside_directories(data_uris, directories):
-    """Return the `file://` URIs that do not lead into one of the directories.
-
-    Paths are compared after resolving `..` and symbolic links, in the URIs
-    and in the directories alike. This reads the filesystem.
-    """
-    resolved_directories = []
-    for directory in directories:
-        try:
-            resolved_directories.append(Path(directory).resolve())
-        except (OSError, RuntimeError):
-            continue
-    resolved_parents = {}
-    outside = []
-    for data_uri in data_uris:
-        if urlparse(data_uri).scheme != "file":
-            continue  # not a path
-        try:
-            path = path_from_uri(data_uri)
-            if path.name in ("", ".", ".."):
-                resolved = path.resolve()
-            else:
-                # The files of one data source tend to share a directory.
-                # Resolve it once, then look at each file only for a link.
-                if path.parent not in resolved_parents:
-                    resolved_parents[path.parent] = path.parent.resolve()
-                resolved = resolved_parents[path.parent] / path.name
-                if resolved.is_symlink():
-                    resolved = resolved.resolve()
-        except (OSError, RuntimeError, ValueError):
-            # For example a loop of symbolic links, or a null byte.
-            outside.append(data_uri)
-            continue
-        if not any(
-            resolved.is_relative_to(directory) for directory in resolved_directories
-        ):
-            outside.append(data_uri)
-    return outside
 
 
 # When a read fails because the catalog structure shape is ahead of the data
@@ -1490,6 +1451,11 @@ class CatalogNodeAdapter:
                 node.data_sources.append(data_source_orm)
                 await db.flush()  # Get data_source_orm.id.
                 if data_source.assets:
+                    # The locations come from the client when it registers
+                    # external data.
+                    await self._require_readable(
+                        [asset.data_uri for asset in data_source.assets]
+                    )
                     asset_ids = await self._put_assets(db, data_source.assets)
                     await db.execute(
                         insert(orm.DataSourceAssetAssociation),
@@ -1564,9 +1530,10 @@ class CatalogNodeAdapter:
         Returns the id of each asset by its `data_uri`. The assets are handled
         together, in batches, so that the number of statements does not grow
         with the number of assets: a data source may have thousands of them.
+
+        The locations of the assets are not checked here. The caller checks
+        those that come from a client, with `_require_readable`.
         """
-        # The locations come from the client when it registers external data.
-        await self._require_readable([asset.data_uri for asset in assets])
         # If a location is given more than once, the first one counts.
         unique_assets = {}
         for asset in assets:
@@ -1665,29 +1632,42 @@ class CatalogNodeAdapter:
                 )
             # Add assets and associate them with the data_source. An asset
             # that is already associated with it is left as it is.
-            asset_ids = await self._put_assets(db, data_source.assets)
-            associated = set(
+            registered = set(
                 await db.scalars(
-                    select(orm.DataSourceAssetAssociation.asset_id).where(
+                    select(orm.Asset.data_uri)
+                    .join(
+                        orm.DataSourceAssetAssociation,
+                        orm.DataSourceAssetAssociation.asset_id == orm.Asset.id,
+                    )
+                    .where(
                         orm.DataSourceAssetAssociation.data_source_id == data_source.id
                     )
                 )
             )
-            associations = []
+            # If a new location is given more than once, the first one counts.
+            new_assets = {}
             for asset in data_source.assets:
-                asset_id = asset_ids[asset.data_uri]
-                if asset_id not in associated:
-                    associated.add(asset_id)
-                    associations.append(
+                if asset.data_uri not in registered:
+                    new_assets.setdefault(asset.data_uri, asset)
+            # The location of a registered asset was checked when it was
+            # registered and is checked again whenever it is read. A client
+            # that sends all the assets with every update has only the new
+            # ones checked.
+            await self._require_readable(new_assets)
+            asset_ids = await self._put_assets(db, data_source.assets)
+            if new_assets:
+                await db.execute(
+                    insert(orm.DataSourceAssetAssociation),
+                    [
                         {
-                            "asset_id": asset_id,
+                            "asset_id": asset_ids[asset.data_uri],
                             "data_source_id": data_source.id,
                             "parameter": asset.parameter,
                             "num": asset.num,
                         }
-                    )
-            if associations:
-                await db.execute(insert(orm.DataSourceAssetAssociation), associations)
+                        for asset in new_assets.values()
+                    ],
+                )
 
             await db.commit()
         # Live-streaming updates for `put_data_source` are only defined

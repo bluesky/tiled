@@ -12,11 +12,13 @@ import operator
 import os
 import platform
 import re
+import stat
 import sys
 import threading
 import warnings
 from collections import namedtuple
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 from urllib.parse import urlparse, urlunparse
@@ -683,6 +685,162 @@ def contained_path(root: str | Path, untrusted: str | Path) -> Path:
             "relative to."
         )
     return candidate
+
+
+def resolve_directories(directories: Iterable[str | Path]) -> tuple[Path, ...]:
+    """Resolve `..` and symbolic links in the directories.
+
+    A directory that cannot be resolved is left out: nothing is in it.
+    """
+    resolved = []
+    for directory in directories:
+        try:
+            resolved.append(Path(directory).resolve())
+        except (OSError, RuntimeError):
+            continue
+    return tuple(resolved)
+
+
+def in_directories(path: str | bytes | Path, directories: tuple[Path, ...]) -> bool:
+    """Tell whether a path leads into one of the directories.
+
+    `..` and symbolic links in the path are resolved. The directories are
+    taken as they are: resolve them first, with `resolve_directories`.
+    """
+    try:
+        resolved = Path(os.fsdecode(path)).resolve()
+    except (OSError, RuntimeError, ValueError):
+        # For example a loop of symbolic links, or a null byte.
+        return False
+    return any(resolved.is_relative_to(directory) for directory in directories)
+
+
+# Checking whether a file is a symbolic link costs one `lstat` call. On a
+# network filesystem that is a round trip to the server (a millisecond or
+# more), whereas listing a directory returns the type of every entry in it
+# for a few microseconds each. So for a data source with many files, it is
+# much cheaper to list their directory once than to check them one by one.
+
+# Minimum number of files in the same directory before we list that directory
+# instead of checking each file individually. Below this, the individual
+# checks are cheap enough and a listing is not worth it.
+LISTING_MIN_FILES = 64
+
+# Upper bound on how much of a directory we are willing to read, as a multiple
+# of the number of files we are looking for. A directory may hold far more
+# files than the ones in this data source (millions, in the worst case), so we
+# stop listing after reading this many entries per requested file. Any files
+# not found by then are checked individually.
+LISTING_ENTRIES_PER_FILE = 50
+
+# Files that could not be judged from a listing (too few in their directory,
+# listing stopped early, file missing, etc.) are checked individually. If
+# there are at least LSTAT_MIN_FILES of them in total, across all directories,
+# the checks run in parallel in LSTAT_THREADS threads; otherwise sequentially.
+LSTAT_MIN_FILES = 64
+LSTAT_THREADS = 16
+
+
+def _links_in_listing(directory, names):
+    """Find the names in the listing of the directory.
+
+    Returns, for each name that was found, whether it is a symbolic link.
+    A name that was not found is not known to be absent: the listing may have
+    been abandoned, the type of the entry may not have been told, or the
+    filesystem may match names more loosely than Python compares them
+    (ignoring case, for example).
+    """
+    is_link = {}
+    limit = LISTING_ENTRIES_PER_FILE * len(names)
+    try:
+        with os.scandir(directory) as entries:
+            for count, entry in enumerate(entries, start=1):
+                if entry.name in names:
+                    try:
+                        # Where the listing does not give the type of the
+                        # entries, this looks at the file, and may fail.
+                        is_link[entry.name] = entry.is_symlink()
+                    except OSError:
+                        pass
+                    if len(is_link) == len(names):
+                        break
+                if count >= limit:
+                    break
+    except OSError:
+        pass  # Not a directory that can be listed.
+    return is_link
+
+
+def _is_link(path):
+    "Tell whether the path is a symbolic link; None if that cannot be told."
+    # Not Path.is_symlink, which from Python 3.14 on gives False for a file
+    # that cannot be looked at.
+    try:
+        return stat.S_ISLNK(os.lstat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False  # There is no such file.
+    except (OSError, ValueError):
+        return None  # For example no permission, or a null byte.
+
+
+def file_uris_outside_directories(data_uris, directories):
+    """Return the `file://` URIs that do not lead into one of the directories.
+
+    Paths are compared after resolving `..` and symbolic links, in the URIs
+    and in the directories alike. This reads the filesystem.
+    """
+    directories = resolve_directories(directories)
+    outside = set()  # positions in data_uris
+    # The files of one data source tend to share a directory. It is resolved
+    # once, and each file is then looked at only for a link.
+    files_by_parent = {}
+    for position, data_uri in enumerate(data_uris):
+        if urlparse(data_uri).scheme != "file":
+            continue  # not a path
+        path = path_from_uri(data_uri)
+        if path.name in ("", ".", ".."):
+            if not in_directories(path, directories):
+                outside.add(position)
+        else:
+            files_by_parent.setdefault(path.parent, []).append((position, path.name))
+    resolved_parents = {}
+    is_link = {}  # by (parent, name); None where it cannot be told
+    unseen = []  # (parent, name) of the files that no listing showed
+    for parent, files in files_by_parent.items():
+        try:
+            resolved_parents[parent] = parent.resolve()
+        except (OSError, RuntimeError, ValueError):
+            # For example a loop of symbolic links, or a null byte.
+            outside.update(position for position, _ in files)
+            continue
+        names = {name for _, name in files}
+        if len(names) >= LISTING_MIN_FILES:
+            listed = _links_in_listing(resolved_parents[parent], names)
+            is_link.update(((parent, name), link) for name, link in listed.items())
+            names -= listed.keys()
+        unseen.extend((parent, name) for name in names)
+    # These are looked at one by one.
+    paths = [resolved_parents[parent] / name for parent, name in unseen]
+    if len(paths) >= LSTAT_MIN_FILES:
+        with ThreadPoolExecutor(LSTAT_THREADS) as pool:
+            is_link.update(zip(unseen, pool.map(_is_link, paths)))
+    else:
+        is_link.update(zip(unseen, map(_is_link, paths)))
+    for parent, resolved_parent in resolved_parents.items():
+        for position, name in files_by_parent[parent]:
+            resolved = resolved_parent / name
+            link = is_link[parent, name]
+            if link is None:
+                inside = False
+            elif link:
+                inside = in_directories(resolved, directories)  # Follows the link.
+            else:
+                inside = any(resolved.is_relative_to(d) for d in directories)
+            if not inside:
+                outside.add(position)
+    return [
+        data_uri for position, data_uri in enumerate(data_uris) if position in outside
+    ]
 
 
 def is_safe_path_segment(segment: str) -> bool:
