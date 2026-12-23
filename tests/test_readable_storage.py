@@ -419,7 +419,6 @@ def crowded(layout):
 CROWDED = [f"{i:03d}.csv" for i in range(0, 200, 2)]
 CROWDED[10:10] = ["link.csv", "inside.csv", "missing.csv"]
 CROWDED += ["dangling-inside.csv", "dangling-outside.csv"]
-LINKS = {"link.csv", "inside.csv", "dangling-inside.csv", "dangling-outside.csv"}
 
 
 def crowded_uris(layout):
@@ -472,70 +471,39 @@ def listing_without_types(untold):
 
 
 UNTOLD = {"link.csv", "inside.csv", "002.csv"}
-# The ways in which many files are looked at, as attributes of the module.
+EVERY = set(CROWDED) - {"missing.csv"}
+# The ways in which many files are looked at: attributes of the module, and
+# the files in readable/ that its listing then does not show. None stands for
+# some of them; which ones varies.
 WAYS = {
-    "listing": {},
-    "listing-abandoned": {"LISTING_MIN_FILES": 1, "LISTING_ENTRIES_PER_FILE": 1},
-    "listing-of-every-directory": {"LISTING_MIN_FILES": 1},
-    "listing-shows-nothing": {"_links_in_listing": lambda *args: {}},
-    "listing-without-types": {"os.scandir": listing_without_types(UNTOLD)},
-    "one-by-one-in-threads": {"LISTING_MIN_FILES": 1000},
-    "one-by-one": {"LISTING_MIN_FILES": 1000, "LSTAT_MIN_FILES": 1000},
+    "listing": ({}, set()),
+    "listing-abandoned": (
+        {"LISTING_MIN_FILES": 1, "LISTING_ENTRIES_PER_FILE": 1},
+        None,
+    ),
+    "listing-of-every-directory": ({"LISTING_MIN_FILES": 1}, set()),
+    "listing-shows-nothing": ({"_links_in_listing": lambda *args: {}}, EVERY),
+    "listing-without-types": ({"os.scandir": listing_without_types(UNTOLD)}, UNTOLD),
+    "one-by-one-in-threads": ({"LISTING_MIN_FILES": 1000}, EVERY),
+    "one-by-one": ({"LISTING_MIN_FILES": 1000, "LSTAT_MIN_FILES": 1000}, EVERY),
 }
 
 
 @pytest.fixture
-def way(request, monkeypatch):
-    for name, value in WAYS[request.param].items():
+def hidden(request, monkeypatch):
+    attributes, hidden = WAYS[request.param]
+    for name, value in attributes.items():
         monkeypatch.setattr(f"tiled.utils.{name}", value)
-    return request.param
+    return hidden
 
 
-@pytest.mark.parametrize("way", WAYS, indirect=True)
-def test_files_are_judged_alike_however_they_are_looked_at(crowded, way):
-    readable = crowded / "readable"
-    uris, expected = crowded_uris(crowded)
-
-    assert file_uris_outside_directories(uris, [readable]) == expected
-    # A URI given twice is reported twice, in the order given.
-    assert (
-        file_uris_outside_directories(uris + expected[:1], [readable])
-        == expected + expected[:1]
-    )
-    assert file_uris_outside_directories(uris, []) == uris
-
-
-@pytest.mark.parametrize(
-    "way, hidden",
-    [
-        ("listing", set()),
-        ("listing-without-types", UNTOLD),
-        ("listing-abandoned", None),  # some of the names; which ones varies
-    ],
-    indirect=["way"],
-)
-def test_listing_tells_links_among_the_names_that_it_shows(crowded, way, hidden):
-    present = set(CROWDED) - {"missing.csv"}
-
-    listed = utils._links_in_listing(crowded / "readable", set(CROWDED))
-
-    assert listed == {name: name in LINKS for name in listed}
-    if hidden is None:
-        assert listed.keys() < present
-    else:
-        assert listed.keys() == present - hidden
-
-
-@pytest.mark.parametrize(
-    "way, hidden",
-    [("listing", set()), ("listing-without-types", UNTOLD)],
-    indirect=["way"],
-)
-def test_file_that_the_listing_does_not_show_is_looked_at(
-    crowded, monkeypatch, way, hidden
+@pytest.mark.parametrize("hidden", WAYS, indirect=True)
+def test_files_are_judged_alike_however_they_are_looked_at(
+    crowded, monkeypatch, hidden
 ):
-    "It may still be a link. If it cannot be looked at either, it is refused."
-    readable = (crowded / "readable").resolve()
+    """A file that the listing does not show is looked at: it may still be a
+    link. If it cannot be looked at either, it is refused."""
+    readable = crowded / "readable"
     uris, expected = crowded_uris(crowded)
     looked_at = []
     is_link = utils._is_link
@@ -544,17 +512,30 @@ def test_file_that_the_listing_does_not_show_is_looked_at(
     )
 
     assert file_uris_outside_directories(uris, [readable]) == expected
-    names = {path.name for path in looked_at if path.parent == readable}
-    assert names == hidden | {"missing.csv"}
+    directory = readable.resolve()
+    names = {path.name for path in looked_at if path.parent == directory}
+    if hidden is None:
+        assert {"missing.csv"} < names < set(CROWDED)
+    else:
+        assert names == hidden | {"missing.csv"}
+    # A URI given twice is reported twice, in the order given.
+    assert (
+        file_uris_outside_directories(uris + expected[:1], [readable])
+        == expected + expected[:1]
+    )
+    assert file_uris_outside_directories(uris, []) == uris
 
     lstat = os.lstat
 
+    denied = {(str(directory), name) for name in names}
+
     def deny(path, *args, **kwargs):
-        if os.path.dirname(path) == str(readable) and os.path.basename(path) in names:
+        if os.path.split(path) in denied:
             raise PermissionError
         return lstat(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "lstat", deny)
     refused = file_uris_outside_directories(uris, [readable])
-    assert {ensure_uri(readable / name) for name in names} <= set(refused)
-    assert ensure_uri(readable / "000.csv") not in refused
+    assert set(refused) == set(expected) | {
+        ensure_uri(readable / name) for name in names
+    }
