@@ -3,6 +3,15 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- A server whose catalog is a SQLite database in memory logs a warning when
+  it starts: concurrent writes to such a catalog can fail, or be lost without
+  an error, because all the requests share one database connection. This has
+  always been so; `tiled.catalog.in_memory` now says it as well.
+
 ## v0.2.25 (2026-12-21)
 
 ### Changed
