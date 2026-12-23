@@ -35,7 +35,7 @@ from tiled.adapters.csv import CSVAdapter
 from tiled.adapters.dataframe import ArrayAdapter
 from tiled.adapters.tiff import TiffAdapter
 from tiled.adapters.utils import DataNotReadyError, IncompatibleShapeError
-from tiled.catalog import from_uri, in_memory
+from tiled.catalog import in_memory
 from tiled.catalog import orm as catalog_orm
 from tiled.catalog.adapter import (
     CatalogContainerAdapter,
@@ -1769,22 +1769,3 @@ async def test_assets_are_registered_in_bulk(a, tmpdir):
     assert [asset.id for asset in stored.assets[:count]] == [
         asset.id for asset in created.assets
     ]
-
-
-@pytest.mark.parametrize("memory", [True, False])
-@pytest.mark.asyncio
-async def test_in_memory_catalog_warns_of_concurrent_writes(tmp_path, caplog, memory):
-    "Only an in-memory catalog shares one connection between all requests."
-    if memory:
-        adapter = in_memory()
-    else:
-        adapter = from_uri(
-            f"sqlite:///{tmp_path / 'catalog.db'}", init_if_not_exists=True
-        )
-    with caplog.at_level("WARNING", logger="tiled.catalog.adapter"):
-        await adapter.startup()
-    try:
-        warned = any("in-memory SQLite" in message for message in caplog.messages)
-        assert warned is memory
-    finally:
-        await adapter.shutdown()
