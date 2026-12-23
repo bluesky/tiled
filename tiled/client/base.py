@@ -999,8 +999,8 @@ class BaseClient:
         ----------
         recursive : bool, optional
             If True, also close the streams of all descendant nodes, in the
-            same request. Descendants that never received an update have no
-            stream and are skipped.
+            same request. Descendants that never received an update and
+            have no subscriber are skipped.
 
         Raises
         ------

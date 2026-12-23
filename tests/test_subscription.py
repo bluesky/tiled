@@ -349,7 +349,7 @@ def test_subscribe_to_stream_closed(
 
 @pytest.mark.parametrize("batch_size", [500, 1])
 def test_close_stream_recursive(tiled_websocket_context, monkeypatch, batch_size):
-    """A recursive close also closes the active streams of descendant nodes"""
+    """A recursive close also closes the streams of descendant nodes"""
     monkeypatch.setattr("tiled.catalog.adapter.CLOSE_STREAMS_BATCH_SIZE", batch_size)
     context = tiled_websocket_context
     client = from_context(context)
@@ -383,15 +383,14 @@ def test_close_stream_recursive(tiled_websocket_context, monkeypatch, batch_size
             sub.stream_closed.add_callback(callbacks[-1])
 
         run.close_stream(recursive=True)
-        for name in ("run", "stream", "array"):
+        # `untouched` never received an update, but it has a subscriber, so
+        # it is closed too.
+        for name in ("run", "stream", "array", "untouched"):
             assert closed[name].wait(timeout=10.0), f"Stream of {name} not closed"
-        # A descendant that never received an update has no stream and is
-        # skipped. A node outside the closed tree is not touched.
-        for name, node in [("untouched", untouched), ("other", other)]:
-            assert not closed[name].wait(timeout=0.5), f"Stream of {name} closed"
-            # Closing a node directly always closes it, stream or not.
-            node.close_stream(recursive=True)
-            assert closed[name].wait(timeout=10.0), f"Stream of {name} not closed"
+        # A node outside the closed tree is not touched.
+        assert not closed["other"].wait(timeout=0.5)
+        other.close_stream(recursive=True)
+        assert closed["other"].wait(timeout=10.0)
 
 
 def test_close_stream_recursive_unsupported_by_server(tiled_websocket_context):

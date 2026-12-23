@@ -2241,11 +2241,11 @@ class CatalogNodeAdapter:
         """Close the stream of this node, signalling that no more writes will follow.
 
         If `recursive` is True, also close the streams of all descendant nodes
-        that have an active stream, before closing this one. A node has an
-        active stream if it received at least one update (new data, or a new
-        child node) that is still held in the streaming cache. Descendants
-        without an active stream are skipped: no end-of-stream message is
-        published and no webhook is called for them.
+        that have an active stream or a subscriber, before closing this one.
+        A node has an active stream if it received at least one update (new
+        data, or a new child node) that is still held in the streaming cache.
+        Other descendants are skipped: no end-of-stream message is published
+        and no webhook is called for them.
 
         Returns the number of streams closed.
         """
@@ -2267,7 +2267,7 @@ class CatalogNodeAdapter:
         return closed + 1
 
     async def _close_streams_below(self):
-        """Close the active streams of all descendants of this node.
+        """Close the streams of the descendants that have a stream or a subscriber.
 
         Descendants are read from the database in batches, so memory use does
         not grow with the size of the tree. Within each batch, deeper nodes

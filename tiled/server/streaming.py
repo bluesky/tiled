@@ -134,10 +134,11 @@ class StreamingCache:
 
     async def close_many(self, node_ids):
         """
-        Close the active streams among the given nodes, in the given order.
+        Close the streams of the given nodes, in the given order.
 
-        Nodes without an active stream (nothing published, or already
-        expired) are skipped. Returns the ids of the nodes that were closed.
+        Nodes that have neither an active stream (nothing published, or
+        already expired) nor a subscriber are skipped. Returns the ids of the
+        nodes that were closed.
         """
         return await self._datastore.close_many(node_ids)
 
@@ -183,6 +184,9 @@ class PubSub:
         topic_subscribers.discard(ref)
         if not topic_subscribers:
             self._topics.pop(topic, None)
+
+    def has_subscribers(self, topic: str) -> bool:
+        return bool(self._topics.get(topic))
 
     async def publish(self, topic: str, message):
         for ref in list(self._topics.get(topic, ())):
@@ -542,7 +546,10 @@ class TTLCacheDatastore(StreamingDatastore):
     async def close_many(self, node_ids):
         async with self._lock:
             streaming = [
-                node_id for node_id in node_ids if node_id in self._seq_counters
+                node_id
+                for node_id in node_ids
+                if node_id in self._seq_counters
+                or self._pubsub.has_subscribers(f"notify:{node_id}")
             ]
         for node_id in streaming:
             await self.close(node_id)
@@ -610,14 +617,20 @@ class RedisStreamingDatastore(StreamingDatastore):
         await self._close([node_id])
 
     async def close_many(self, node_ids):
-        "Close the nodes that have an active stream; return their ids."
+        "Close the nodes with an active stream or a subscriber; return their ids."
+        if not node_ids:
+            return []
         pipeline = self.client.pipeline()
         for node_id in node_ids:
             pipeline.exists(self._key(f"sequence:{node_id}"))
+        pipeline.pubsub_numsub(
+            *(self._key(f"notify:{node_id}") for node_id in node_ids)
+        )
+        *exists, subscribers = await pipeline.execute()
         streaming = [
             node_id
-            for node_id, exists in zip(node_ids, await pipeline.execute())
-            if exists
+            for node_id, has_stream, (_, count) in zip(node_ids, exists, subscribers)
+            if has_stream or count
         ]
         await self._close(streaming)
         return streaming
