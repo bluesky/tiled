@@ -23,7 +23,9 @@ Write the date in place of the "Unreleased" in the case a new version is release
   `app.dependency_overrides`: while that is not empty, FastAPI analyzes the
   dependencies of a route again on every request. Code that read the settings
   from `app.dependency_overrides[get_settings]()` should call
-  `app.state.get_settings()`.
+  `app.state.get_settings()`. The cached settings that are read from the
+  environment are cleared with `settings_from_environment.cache_clear()`, no
+  longer with `get_settings.cache_clear()`.
 - Looking up a node by its path no longer sends the access tags of the
   principal to the database for each segment of the path. Each node on the way
   is read in one query and checked by the names of its own tags.

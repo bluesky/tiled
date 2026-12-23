@@ -1839,9 +1839,16 @@ async def test_resolved_tag_ids_cache_disabled_with_zero_ttl(a):
     assert len(a.context.access_tag_ids_cache) == 0
 
 
+@pytest.mark.parametrize("ttl", [-1, float("nan")])
+def test_access_tag_ids_cache_ttl_out_of_range(monkeypatch, ttl):
+    "A catalog is not made with a TTL that the cache refuses."
+    monkeypatch.setattr("tiled.catalog.adapter.ACCESS_TAG_IDS_CACHE_TTL", ttl)
+    with pytest.raises(ValueError, match="cache TTL must be a non-negative number"):
+        in_memory()
+
+
 @pytest.mark.parametrize(
-    ("value", "accepted"),
-    [("0", True), ("2.5", True), ("-1", False), ("nan", False), ("soon", False)],
+    ("value", "accepted"), [("0", True), ("2.5", True), ("soon", False)]
 )
 def test_access_tag_ids_cache_ttl_environment_variable(value, accepted):
     "The TTL is read when the module is imported, so check it in a new process."

@@ -221,11 +221,6 @@ ARRAY_NOT_READY_WINDOW = float(os.getenv("TILED_ARRAY_NOT_READY_WINDOW", "10.0")
 # short TTL bounds the staleness while saving a database round trip per
 # request. See resolve_access_tag_ids.
 ACCESS_TAG_IDS_CACHE_TTL = float(os.getenv("TILED_ACCESS_TAG_IDS_CACHE_TTL", "60"))
-if not ACCESS_TAG_IDS_CACHE_TTL >= 0:  # written this way to reject NaN as well
-    raise ValueError(
-        "TILED_ACCESS_TAG_IDS_CACHE_TTL must be a non-negative number of seconds, "
-        f"not {ACCESS_TAG_IDS_CACHE_TTL!r}."
-    )
 ACCESS_TAG_IDS_CACHE_MAX_SIZE = 64
 
 

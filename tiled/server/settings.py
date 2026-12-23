@@ -73,7 +73,8 @@ class Settings(BaseSettings):
 
 
 @cache
-def _settings_from_environment() -> Settings:
+def settings_from_environment() -> Settings:
+    "The settings read from the environment. They are read once, and cached."
     return Settings()
 
 
@@ -93,8 +94,4 @@ def get_settings(connection: HTTPConnection = None) -> Settings:  # type: ignore
         app_settings = getattr(connection.app.state, "get_settings", None)
         if app_settings is not None:
             return app_settings()  # type: ignore[no-any-return]
-    return _settings_from_environment()
-
-
-# The settings read from the environment are cached, and tests clear them.
-get_settings.cache_clear = _settings_from_environment.cache_clear  # type: ignore[attr-defined]
+    return settings_from_environment()
