@@ -134,10 +134,10 @@ class StreamingCache:
 
     async def close_many(self, node_ids):
         """
-        Close the streams of those of the nodes that have one, in the given order.
+        Close the active streams among the given nodes, in the given order.
 
-        A node has a stream once something is published on it, until that
-        expires. Returns the nodes whose stream was closed.
+        Nodes without an active stream (nothing published, or already
+        expired) are skipped. Returns the ids of the nodes that were closed.
         """
         return await self._datastore.close_many(node_ids)
 
@@ -610,7 +610,7 @@ class RedisStreamingDatastore(StreamingDatastore):
         await self._close([node_id])
 
     async def close_many(self, node_ids):
-        "The same as `close` for each of the nodes that have a stream."
+        "Close the nodes that have an active stream; return their ids."
         pipeline = self.client.pipeline()
         for node_id in node_ids:
             pipeline.exists(self._key(f"sequence:{node_id}"))
@@ -623,7 +623,7 @@ class RedisStreamingDatastore(StreamingDatastore):
         return streaming
 
     async def _close(self, node_ids):
-        "Close the streams of the nodes, in two round trips for all of them."
+        "Close the streams of the given nodes, using two round trips in total."
         if not node_ids:
             return
         # Increment the counter for each node.

@@ -222,8 +222,8 @@ DELETE_ASSETS_WORK_MEM = os.getenv("TILED_DELETE_ASSETS_WORK_MEM", "256MB")
 # to keep the number of bound parameters of a statement within what the database accepts.
 ASSETS_BATCH_SIZE = 500
 
-# How many of the nodes below a node are looked at together when their streams
-# are closed with its own. See CatalogNodeAdapter.close_stream.
+# Number of descendant nodes processed per batch when closing streams
+# recursively. See CatalogNodeAdapter.close_stream.
 CLOSE_STREAMS_BATCH_SIZE = 500
 
 # When data is uploaded, how is it saved?
@@ -2238,14 +2238,16 @@ class CatalogNodeAdapter:
                 )
 
     async def close_stream(self, recursive=False):
-        """Declare the end of the stream of writes to this node.
+        """Close the stream of this node, signalling that no more writes will follow.
 
-        If `recursive`, the streams of the nodes below this node are closed
-        first: of those that have one, which is to say that something was
-        published on them and has not expired since. A node that nothing was
-        published on has no stream to close, and nobody is told about it.
+        If `recursive` is True, also close the streams of all descendant nodes
+        that have an active stream, before closing this one. A node has an
+        active stream if it received at least one update (new data, or a new
+        child node) that is still held in the streaming cache. Descendants
+        without an active stream are skipped: no end-of-stream message is
+        published and no webhook is called for them.
 
-        Returns the number of nodes whose stream was closed.
+        Returns the number of streams closed.
         """
         closed = await self._close_streams_below() if recursive else 0
         if self.context.streaming_cache:
@@ -2265,20 +2267,21 @@ class CatalogNodeAdapter:
         return closed + 1
 
     async def _close_streams_below(self):
-        """Close the streams of the descendants of this node that have one.
+        """Close the active streams of all descendants of this node.
 
-        The descendants are read from the database in batches, so that this
-        takes no more memory for a container of millions of nodes than for
-        one of a few: only longer. Within a batch, which holds all of them
-        unless there are many, the deepest nodes are closed first.
+        Descendants are read from the database in batches, so memory use does
+        not grow with the size of the tree. Within each batch, deeper nodes
+        are closed before shallower ones. Most trees fit in a single batch.
 
-        Returns the number of nodes whose stream was closed.
+        Returns the number of streams closed.
         """
         streaming_cache = self.context.streaming_cache
         if not streaming_cache:
-            return 0  # Nothing is published on any node, so none has a stream.
+            return 0  # Without a streaming cache there are no streams.
         closed = 0
-        last = 0  # This is the id of the root node, which is below no node.
+        # Page through the descendants by id. Start below every real id: 0 is
+        # the root node, which is never a descendant.
+        last = 0
         while True:
             statement = (
                 select(orm.NodesClosure.descendant, orm.NodesClosure.depth)
@@ -2302,11 +2305,12 @@ class CatalogNodeAdapter:
                 return closed
 
     async def _dispatch_stream_closed(self, node_ids):
-        "Call the webhooks for the end of the streams of several nodes."
+        "Send a stream-closed webhook event for each of the given nodes."
         if not (self.context.webhook_dispatcher and node_ids):
             return
-        # The path of each node: the keys of the nodes on the way to it, from
-        # the root down. This is `path_segments` for all of them in one query.
+        # Build the path of each node (the keys of its ancestors, from the
+        # root down, ending with its own key). This is the same as
+        # `path_segments`, but for many nodes in one query.
         statement = (
             select(orm.NodesClosure.descendant, orm.Node.key)
             .join(orm.Node, orm.Node.id == orm.NodesClosure.ancestor)

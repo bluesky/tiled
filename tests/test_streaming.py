@@ -153,7 +153,7 @@ async def test_in_memory_cache_datastore_close_sets_end_of_stream():
 
 @pytest.mark.asyncio
 async def test_streaming_cache_close_many():
-    # Only the streams that exist are closed.
+    # Nodes without an active stream are skipped.
     cache = streaming.StreamingCache(
         {"datastore": "memory", "maxsize": 10, "seq_ttl": 60, "data_ttl": 60}
     )
@@ -167,7 +167,7 @@ async def test_streaming_cache_close_many():
 
 @pytest.mark.asyncio
 async def test_redis_datastore_close_many(redis_uri, redis_key_prefix):
-    # The same as closing in turn the streams that exist, in three round trips.
+    # Same result as closing each active stream individually.
     datastore = streaming.RedisStreamingDatastore(
         {
             "uri": redis_uri,
@@ -194,10 +194,10 @@ async def test_redis_datastore_close_many(redis_uri, redis_key_prefix):
             (metadata_bytes,) = await datastore.get(key, "metadata")
             assert orjson.loads(metadata_bytes)["end_of_stream"] is True
         for node_id in ("node-6", "node-7"):
-            # The sequence counter does not outlive the last piece of data for long.
+            # The sequence counter expires soon after the last piece of data.
             ttl = await datastore.client.ttl(f"{redis_key_prefix}sequence:{node_id}")
             assert 0 < ttl <= 61
-        # Nothing is left of a node that had no stream.
+        # No keys were created for the node that had no stream.
         assert not await datastore.client.keys(f"{redis_key_prefix}*node-5*")
         notified = []
         while len(notified) < 2:

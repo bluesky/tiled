@@ -990,8 +990,8 @@ def get_router(
             getattr(request.app.state, "access_policy", None),
         )
         closed = await entry.close_stream(recursive=recursive)
-        # A server that does not know `recursive` closes one stream and responds
-        # with null: the number tells the client that all of them were closed.
+        # Older servers respond with null. Returning the count lets a client
+        # that asked for `recursive` confirm that the server supports it.
         return json_or_msgpack(request, {"closed": closed})
 
     @router.websocket("/stream/single/{path:path}")

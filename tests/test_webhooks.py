@@ -588,9 +588,9 @@ class TestWebhookIntegration:
     def test_close_stream_recursive_fires_webhook_for_each_node(
         self, http: httpx.Client, client: Container, node_key: str
     ) -> None:
-        """Closing the streams of a node and its descendants in one request
-        dispatches the same stream-closed events as closing them one by one.
-        Nothing is dispatched for a descendant that has no stream."""
+        """A recursive close dispatches the same stream-closed events as
+        closing each node individually, and none for a descendant that has
+        no stream."""
         received = _capturing_mock()
 
         run = client.create_container(node_key)

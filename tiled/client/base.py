@@ -993,21 +993,21 @@ class BaseClient:
 
     def close_stream(self, recursive=False):
         """
-        Declare the end of a stream of writes to this node.
+        Close the stream of this node, signalling that no more writes will follow.
 
         Parameters
         ----------
         recursive : bool, optional
-            Also declare the end of the streams of the nodes below this one,
-            in the same request. Only the nodes that something was written to
-            since they were created have a stream to close.
+            If True, also close the streams of all descendant nodes, in the
+            same request. Descendants that never received an update have no
+            stream and are skipped.
 
         Raises
         ------
         NotImplementedError
-            If `recursive` is set and the server is too old to support it. The
-            stream of this node is closed then, but those of the nodes below
-            it are not: close them one by one.
+            If `recursive` is True but the server is too old to support it.
+            In that case only the stream of this node has been closed; close
+            the descendants one by one.
         """
         endpoint = self.uri.replace("/metadata/", "/stream/close/", 1)
         params = {"recursive": True} if recursive else None
@@ -1017,7 +1017,8 @@ class BaseClient:
                     self.context.http_client.delete(endpoint, params=params)
                 )
         if recursive:
-            # An older server ignores the parameter and responds with null.
+            # An older server ignores `recursive` and responds with null
+            # instead of the number of streams closed.
             content = response.json() if response.content else None
             if not (isinstance(content, dict) and "closed" in content):
                 raise NotImplementedError(

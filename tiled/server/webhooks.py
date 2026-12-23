@@ -448,9 +448,9 @@ class WebhookDispatcher:
 
     async def dispatch_many(self, events: list[tuple[WebhookEvent, int]]) -> None:
         """
-        Dispatch several events, each one about the node with the given id.
+        Dispatch several events at once, given as (event, node_id) pairs.
 
-        The webhooks of all the nodes are found by one query, and the
+        The webhooks for all nodes are looked up in one query, and all
         deliveries are recorded in one transaction.
         """
         if self._client is None or not events:

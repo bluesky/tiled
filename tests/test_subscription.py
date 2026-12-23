@@ -349,14 +349,14 @@ def test_subscribe_to_stream_closed(
 
 @pytest.mark.parametrize("batch_size", [500, 1])
 def test_close_stream_recursive(tiled_websocket_context, monkeypatch, batch_size):
-    """Closing a stream recursively closes those of the nodes below it that have one"""
+    """A recursive close also closes the active streams of descendant nodes"""
     monkeypatch.setattr("tiled.catalog.adapter.CLOSE_STREAMS_BATCH_SIZE", batch_size)
     context = tiled_websocket_context
     client = from_context(context)
     unique_key = f"test_close_stream_recursive_{uuid.uuid4().hex[:8]}"
     run = client.create_container(unique_key)
     stream = run.create_container("primary")
-    # Writing the data of the array is published on its node: it has a stream.
+    # Writing data to the array publishes an update, so it has a stream.
     array = stream.write_array(np.arange(3), key="x")
     untouched = stream.create_container("y")
     other = client.create_container(f"{unique_key}_other")
@@ -385,17 +385,17 @@ def test_close_stream_recursive(tiled_websocket_context, monkeypatch, batch_size
         run.close_stream(recursive=True)
         for name in ("run", "stream", "array"):
             assert closed[name].wait(timeout=10.0), f"Stream of {name} not closed"
-        # Nothing was published on this node since it was created: it has no
-        # stream to close. A node that is not below the one closed is left alone.
+        # A descendant that never received an update has no stream and is
+        # skipped. A node outside the closed tree is not touched.
         for name, node in [("untouched", untouched), ("other", other)]:
             assert not closed[name].wait(timeout=0.5), f"Stream of {name} closed"
-            # Naming the node closes its stream, whether it had one or not.
+            # Closing a node directly always closes it, stream or not.
             node.close_stream(recursive=True)
             assert closed[name].wait(timeout=10.0), f"Stream of {name} not closed"
 
 
 def test_close_stream_recursive_unsupported_by_server(tiled_websocket_context):
-    """A server that ignores `recursive` is not mistaken for one that obeys it"""
+    """The client detects an older server that ignores `recursive`"""
     context = tiled_websocket_context
     client = from_context(context)
     x = client.create_container(f"test_close_unsupported_{uuid.uuid4().hex[:8]}")
