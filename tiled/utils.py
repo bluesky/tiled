@@ -12,6 +12,7 @@ import operator
 import os
 import platform
 import re
+import stat
 import sys
 import threading
 import warnings
@@ -743,12 +744,13 @@ LSTAT_THREADS = 16
 def _links_in_listing(directory, names):
     """Find the names in the listing of the directory.
 
-    Returns the names that are symbolic links and the names that were found.
+    Returns, for each name that was found, whether it is a symbolic link.
     A name that was not found is not known to be absent: the listing may have
-    been abandoned, the type of the entry may not have been told, or the filesystem
-    may match names more loosely than Python compares them (ignoring case, for example).
+    been abandoned, the type of the entry may not have been told, or the
+    filesystem may match names more loosely than Python compares them
+    (ignoring case, for example).
     """
-    links, found = set(), set()
+    is_link = {}
     limit = LISTING_ENTRIES_PER_FILE * len(names)
     try:
         with os.scandir(directory) as entries:
@@ -757,28 +759,28 @@ def _links_in_listing(directory, names):
                     try:
                         # Where the listing does not give the type of the
                         # entries, this looks at the file, and may fail.
-                        is_link = entry.is_symlink()
+                        is_link[entry.name] = entry.is_symlink()
                     except OSError:
                         pass
-                    else:
-                        found.add(entry.name)
-                        if is_link:
-                            links.add(entry.name)
-                        if len(found) == len(names):
-                            break
+                    if len(is_link) == len(names):
+                        break
                 if count >= limit:
                     break
     except OSError:
         pass  # Not a directory that can be listed.
-    return links, found
+    return is_link
 
 
 def _is_link(path):
     "Tell whether the path is a symbolic link; None if that cannot be told."
+    # Not Path.is_symlink, which from Python 3.14 on gives False for a file
+    # that cannot be looked at.
     try:
-        return path.is_symlink()
-    except (OSError, RuntimeError, ValueError):
-        return None
+        return stat.S_ISLNK(os.lstat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False  # There is no such file.
+    except (OSError, ValueError):
+        return None  # For example no permission, or a null byte.
 
 
 def file_uris_outside_directories(data_uris, directories):
@@ -795,49 +797,42 @@ def file_uris_outside_directories(data_uris, directories):
     for position, data_uri in enumerate(data_uris):
         if urlparse(data_uri).scheme != "file":
             continue  # not a path
-        try:
-            path = path_from_uri(data_uri)
-            if path.name in ("", ".", ".."):
-                if not in_directories(path, directories):
-                    outside.add(position)
-            else:
-                files_by_parent.setdefault(path.parent, []).append(
-                    (position, path.name)
-                )
-        except (OSError, RuntimeError, ValueError):
-            # For example a loop of symbolic links, or a null byte.
-            outside.add(position)
+        path = path_from_uri(data_uri)
+        if path.name in ("", ".", ".."):
+            if not in_directories(path, directories):
+                outside.add(position)
+        else:
+            files_by_parent.setdefault(path.parent, []).append((position, path.name))
     resolved_parents = {}
-    links = set()  # (parent, name)
+    is_link = {}  # by (parent, name); None where it cannot be told
     unseen = []  # (parent, name) of the files that no listing showed
     for parent, files in files_by_parent.items():
         try:
             resolved_parents[parent] = parent.resolve()
         except (OSError, RuntimeError, ValueError):
+            # For example a loop of symbolic links, or a null byte.
             outside.update(position for position, _ in files)
             continue
         names = {name for _, name in files}
-        found = set()
         if len(names) >= LISTING_MIN_FILES:
-            listed_links, found = _links_in_listing(resolved_parents[parent], names)
-            links.update((parent, name) for name in listed_links)
-        unseen.extend((parent, name) for name in names - found)
+            listed = _links_in_listing(resolved_parents[parent], names)
+            is_link.update(((parent, name), link) for name, link in listed.items())
+            names -= listed.keys()
+        unseen.extend((parent, name) for name in names)
     # These are looked at one by one.
     paths = [resolved_parents[parent] / name for parent, name in unseen]
     if len(paths) >= LSTAT_MIN_FILES:
         with ThreadPoolExecutor(LSTAT_THREADS) as pool:
-            answers = list(pool.map(_is_link, paths))
+            is_link.update(zip(unseen, pool.map(_is_link, paths)))
     else:
-        answers = [_is_link(path) for path in paths]
-    unknown = {file for file, answer in zip(unseen, answers) if answer is None}
-    links.update(file for file, answer in zip(unseen, answers) if answer)
+        is_link.update(zip(unseen, map(_is_link, paths)))
     for parent, resolved_parent in resolved_parents.items():
         for position, name in files_by_parent[parent]:
-            if (parent, name) in unknown:
-                outside.add(position)
-                continue
             resolved = resolved_parent / name
-            if (parent, name) in links:
+            link = is_link[parent, name]
+            if link is None:
+                inside = False
+            elif link:
                 inside = in_directories(resolved, directories)  # Follows the link.
             else:
                 inside = any(resolved.is_relative_to(d) for d in directories)

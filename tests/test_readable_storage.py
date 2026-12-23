@@ -378,6 +378,9 @@ def test_file_uris_outside_directories(layout):
     assert file_uris_outside_directories(uris[:1], []) == uris[:1]
     # Both directories are readable.
     assert file_uris_outside_directories(uris, [readable, layout / "outside"]) == []
+    # A name that no file can have.
+    uri = ensure_uri(readable) + "/a\x00.csv"
+    assert file_uris_outside_directories([uri], [readable]) == [uri]
 
 
 @pytest.fixture
@@ -474,7 +477,7 @@ WAYS = {
     "listing": {},
     "listing-abandoned": {"LISTING_MIN_FILES": 1, "LISTING_ENTRIES_PER_FILE": 1},
     "listing-of-every-directory": {"LISTING_MIN_FILES": 1},
-    "listing-shows-nothing": {"_links_in_listing": lambda *args: (set(), set())},
+    "listing-shows-nothing": {"_links_in_listing": lambda *args: {}},
     "listing-without-types": {"os.scandir": listing_without_types(UNTOLD)},
     "one-by-one-in-threads": {"LISTING_MIN_FILES": 1000},
     "one-by-one": {"LISTING_MIN_FILES": 1000, "LSTAT_MIN_FILES": 1000},
@@ -514,13 +517,13 @@ def test_files_are_judged_alike_however_they_are_looked_at(crowded, way):
 def test_listing_tells_links_among_the_names_that_it_shows(crowded, way, hidden):
     present = set(CROWDED) - {"missing.csv"}
 
-    links, found = utils._links_in_listing(crowded / "readable", set(CROWDED))
+    listed = utils._links_in_listing(crowded / "readable", set(CROWDED))
 
-    assert links == LINKS & found
+    assert listed == {name: name in LINKS for name in listed}
     if hidden is None:
-        assert found < present
+        assert listed.keys() < present
     else:
-        assert found == present - hidden
+        assert listed.keys() == present - hidden
 
 
 @pytest.mark.parametrize(
@@ -532,7 +535,7 @@ def test_file_that_the_listing_does_not_show_is_looked_at(
     crowded, monkeypatch, way, hidden
 ):
     "It may still be a link. If it cannot be looked at either, it is refused."
-    readable = crowded / "readable"
+    readable = (crowded / "readable").resolve()
     uris, expected = crowded_uris(crowded)
     looked_at = []
     is_link = utils._is_link
@@ -541,10 +544,17 @@ def test_file_that_the_listing_does_not_show_is_looked_at(
     )
 
     assert file_uris_outside_directories(uris, [readable]) == expected
-    names = {path.name for path in looked_at if path.parent == readable.resolve()}
+    names = {path.name for path in looked_at if path.parent == readable}
     assert names == hidden | {"missing.csv"}
 
-    monkeypatch.setattr(utils, "_is_link", lambda path: None)
+    lstat = os.lstat
+
+    def deny(path, *args, **kwargs):
+        if os.path.dirname(path) == str(readable) and os.path.basename(path) in names:
+            raise PermissionError
+        return lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", deny)
     refused = file_uris_outside_directories(uris, [readable])
     assert {ensure_uri(readable / name) for name in names} <= set(refused)
     assert ensure_uri(readable / "000.csv") not in refused
