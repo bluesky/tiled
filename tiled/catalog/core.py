@@ -173,14 +173,7 @@ async def register_tag_rows(
 
 async def resolve_access_tag_ids(connection, names):
     """Resolve existing access-tag names to their integer IDs."""
-    if not names:
-        return []
-    from . import orm
-
-    result = await connection.execute(
-        select(orm.AccessTag.id).where(orm.AccessTag.name.in_(list(names)))
-    )
-    return list(result.scalars().all())
+    return list((await access_tag_ids_by_name(connection, names)).values())
 
 
 async def access_tag_ids_by_name(connection, names: Iterable[str]) -> dict[str, int]:
