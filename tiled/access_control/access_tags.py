@@ -13,7 +13,8 @@ from ..graph import orm as graph_orm
 from ..server.connection_pool import get_database_engine
 from ..server.schemas import PrincipalType
 from ..utils import InterningLoader
-from .protocols import PRINCIPAL_TAG_PREFIXES, mark_compiled_tags_changed
+from .caching import mark_compiled_tags_changed
+from .protocols import PRINCIPAL_TAG_PREFIXES
 from .scopes import validate_scopes
 
 # Name of the scope enum, shared by the PostgreSQL enum type and the SQLite

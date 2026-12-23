@@ -1,6 +1,7 @@
 import logging
 import os
 from abc import ABC, abstractmethod
+from functools import partial
 from typing import Generic, TypeVar
 
 import httpx2 as httpx
@@ -12,7 +13,7 @@ from ..server.schemas import Principal
 from ..type_aliases import AccessTags, Filters, Scopes
 from ..utils import Sentinel, import_object
 from .caching import CompiledTagsCache
-from .protocols import AccessPolicy, compiled_tags_version, normalize_access_tags
+from .protocols import AccessPolicy, normalize_access_tags
 from .scopes import ALL_SCOPES, NO_SCOPES, PUBLIC_SCOPES, ScopeName, validate_scopes
 
 ALL_ACCESS = []
@@ -82,11 +83,11 @@ class TagBasedAccessPolicy(AccessPolicy):
         self.provider = provider
         self.scopes = scopes if (scopes is not None) else ALL_SCOPES
         validate_scopes(self.scopes, "TagBasedAccessPolicy 'scopes'")
-        # For how long (in seconds) the set of tags granted to a principal is
-        # reused before `filters` re-derives it by querying the compiled grant
-        # tables. (Deriving it reads the output of the access tags compiler;
-        # it never runs the compiler.) 0 disables the cache.
-        self.granted_tags_cache_ttl = granted_tags_cache_ttl
+        # The set of tags granted to a principal is reused for
+        # `granted_tags_cache_ttl` seconds before `filters` re-derives it by
+        # querying the compiled grant tables. (Deriving it reads the output of
+        # the access tags compiler; it never runs the compiler.) 0 disables
+        # the cache.
         self._granted_tags_cache: CompiledTagsCache[AccessTags] = CompiledTagsCache(
             self.GRANTED_TAGS_CACHE_MAX_SIZE, granted_tags_cache_ttl
         )
@@ -425,25 +426,20 @@ class TagBasedAccessPolicy(AccessPolicy):
         is None: those of a public tag, and those that the compiled grant
         tables give the principal on the tag. Cached like the granted tags.
         """
-        cache_key = (tag, identifier)
-        scopes = self._tag_scopes_cache.get(cache_key)
-        if scopes is not None:
-            return scopes
-        # Read the version before querying, so that a result derived from
-        # tags that change in the meantime is not cached.
-        version = compiled_tags_version()
-        granted: set[str] = set()
-        if await self.is_tag_public(tag):
-            granted.update(self.read_scopes)
-            # The 'public' tag itself has no grants.
-            has_grants = tag != self.public_tag
-        else:
-            has_grants = await self.is_tag_defined(tag)
-        if has_grants and identifier is not None:
-            granted.update(await self.get_scopes_from_tag(tag, identifier))
-        scopes = frozenset(granted)
-        self._tag_scopes_cache.put(cache_key, scopes, version)
-        return scopes
+
+        async def derive() -> frozenset[str]:
+            granted: set[str] = set()
+            if await self.is_tag_public(tag):
+                granted.update(self.read_scopes)
+                # The 'public' tag itself has no grants.
+                has_grants = tag != self.public_tag
+            else:
+                has_grants = await self.is_tag_defined(tag)
+            if has_grants and identifier is not None:
+                granted.update(await self.get_scopes_from_tag(tag, identifier))
+            return frozenset(granted)
+
+        return await self._tag_scopes_cache.get_or_derive((tag, identifier), derive)
 
     async def filters(
         self,
@@ -484,15 +480,17 @@ class TagBasedAccessPolicy(AccessPolicy):
             self_granted,
             None if authn_access_tags is None else frozenset(authn_access_tags),
         )
-        tags = self._granted_tags_cache.get(cache_key)
-        if tags is None:
-            # Read the version before querying, so that a result derived from
-            # tags that change in the meantime is not cached.
-            version = compiled_tags_version()
-            tags = await self._granted_tags(
-                principal, identifier, authn_access_tags, scopes, self_granted
-            )
-            self._granted_tags_cache.put(cache_key, tags, version)
+        tags = await self._granted_tags_cache.get_or_derive(
+            cache_key,
+            partial(
+                self._granted_tags,
+                principal,
+                identifier,
+                authn_access_tags,
+                scopes,
+                self_granted,
+            ),
+        )
         # Return a fresh AccessTagsFilter on every call, even on a cache hit:
         # the filter instance gets mutated downstream (`tag_ids`), so it must
         # not be shared.

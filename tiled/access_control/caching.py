@@ -1,12 +1,30 @@
 """Short-lived caching of data derived from the compiled access tags."""
 
 import time
-from collections.abc import Callable, Hashable
+from collections.abc import Awaitable, Callable, Hashable
 from typing import Generic, TypeVar
 
-from .protocols import compiled_tags_version
-
 V = TypeVar("V")
+
+# Version counter for the compiled-tag state in the database. Incremented
+# after every compiler run in this process, so that the caches of data derived
+# from the compiled tags (see CompiledTagsCache) are invalidated immediately
+# within this process. Changes made by *other* processes are covered by the
+# TTLs of those caches instead. Tag rows that a write registers
+# (catalog.core.register_tag_rows) are not a change in this sense: they grant
+# nothing, and the tag-id cache looks for them on every call.
+_COMPILED_TAGS_VERSION = 0
+
+
+def compiled_tags_version() -> int:
+    "Current version of the compiled-tag state; changes when the tags change."
+    return _COMPILED_TAGS_VERSION
+
+
+def mark_compiled_tags_changed() -> None:
+    "Invalidate caches of compiled-tag state by advancing the version."
+    global _COMPILED_TAGS_VERSION
+    _COMPILED_TAGS_VERSION += 1
 
 
 class CompiledTagsCache(Generic[V]):
@@ -95,6 +113,22 @@ class CompiledTagsCache(Generic[V]):
         while len(self._entries) >= self._maxsize:
             del self._entries[next(iter(self._entries))]
         self._entries[key] = (now + self._ttl, value)
+
+    async def get_or_derive(
+        self, key: Hashable, derive: Callable[[], Awaitable[V]]
+    ) -> V:
+        """
+        Return the value stored under `key`. If there is none, await `derive()`,
+        which queries the compiled tags, then store and return its result.
+        """
+        value = self.get(key)
+        if value is None:
+            # Read the version before querying, so that a value derived from
+            # tags that change in the meantime is not stored.
+            version = compiled_tags_version()
+            value = await derive()
+            self.put(key, value, version)
+        return value
 
     def __len__(self) -> int:
         self._drop_outdated_entries()

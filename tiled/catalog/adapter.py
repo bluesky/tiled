@@ -78,8 +78,8 @@ from tiled.queries import (
     StructureFamilyQuery,
 )
 
-from ..access_control.caching import CompiledTagsCache
-from ..access_control.protocols import compiled_tags_version, normalize_access_tags
+from ..access_control.caching import CompiledTagsCache, compiled_tags_version
+from ..access_control.protocols import normalize_access_tags
 from ..adapters.utils import DataNotReadyError, IncompatibleShapeError
 from ..mimetypes import (
     APACHE_ARROW_FILE_MIME_TYPE,

@@ -14,12 +14,12 @@ from tiled.access_control.access_policies import (
     ExternalPolicyDecisionPoint,
     TagBasedAccessPolicy,
 )
-from tiled.access_control.caching import CompiledTagsCache
-from tiled.access_control.protocols import (
+from tiled.access_control.caching import (
+    CompiledTagsCache,
     compiled_tags_version,
     mark_compiled_tags_changed,
-    normalize_access_tags,
 )
+from tiled.access_control.protocols import normalize_access_tags
 from tiled.access_control.scopes import NO_SCOPES
 from tiled.queries import AccessTagsFilter
 from tiled.server.schemas import Principal, PrincipalType

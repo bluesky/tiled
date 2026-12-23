@@ -33,12 +33,12 @@ from sqlalchemy.pool import AsyncAdaptedQueuePool, QueuePool, StaticPool
 from starlette.status import HTTP_409_CONFLICT
 
 from tiled.access_control.access_policies import DummyAccessPolicy
-from tiled.access_control.caching import CompiledTagsCache
-from tiled.access_control.protocols import (
-    ApprovedAccessTags,
+from tiled.access_control.caching import (
+    CompiledTagsCache,
     compiled_tags_version,
     mark_compiled_tags_changed,
 )
+from tiled.access_control.protocols import ApprovedAccessTags
 from tiled.adapters.csv import CSVAdapter
 from tiled.adapters.dataframe import ArrayAdapter
 from tiled.adapters.tiff import TiffAdapter
