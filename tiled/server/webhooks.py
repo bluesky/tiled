@@ -492,7 +492,7 @@ class WebhookDispatcher:
                         attempts=0,
                     )
                     db.add(delivery)
-                    rows_to_insert.append((wh, delivery, event_id, event_payload))
+                    rows_to_insert.append((wh, delivery, event_id))
 
             if rows_to_insert:
                 await db.flush()  # assign delivery.id before leaving session
@@ -500,12 +500,12 @@ class WebhookDispatcher:
             # Decrypt secrets before leaving the session block; store
             # (webhook, delivery_id, plaintext_secret) for the tasks below.
             deliveries_to_fire = []
-            for wh, delivery, event_id, event_payload in rows_to_insert:
+            for wh, delivery, event_id in rows_to_insert:
                 plaintext_secret: str | None = None
                 if wh.secret:
                     plaintext_secret = _decrypt_secret(wh.secret, self.secret_keys)
                 deliveries_to_fire.append(
-                    (wh, delivery.id, plaintext_secret, event_id, event_payload)
+                    (wh, delivery.id, plaintext_secret, event_id, delivery.payload)
                 )
             await db.commit()
 

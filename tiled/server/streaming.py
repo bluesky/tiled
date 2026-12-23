@@ -607,36 +607,10 @@ class RedisStreamingDatastore(StreamingDatastore):
         await pipeline.execute()
 
     async def close(self, node_id):
-        # Increment the counter for this node.
-        sequence = await self.incr_seq(node_id)
-        # Publish a special message (end_of_stream) that will signal
-        # any open clients to close.
-        metadata = {
-            "timestamp": datetime.now().isoformat(),
-            "end_of_stream": True,
-        }
-
-        pipeline = self.client.pipeline()
-        pipeline.hset(
-            self._key(f"data:{node_id}:{sequence}"),
-            mapping={
-                "sequence": sequence,
-                "metadata": safe_json_dump(metadata),
-            },
-        )
-        pipeline.expire(self._key(f"data:{node_id}:{sequence}"), self.data_ttl)
-        # Expire the sequence more aggressively.  It needs to outlive the last
-        # piece of data for this sequence, but then it can be culled. Any
-        # future writes will restart the sequence from 1.
-        pipeline.expire(self._key(f"sequence:{node_id}"), 1 + self.data_ttl)
-        pipeline.publish(self._key(f"notify:{node_id}"), sequence)
-        await pipeline.execute()
+        await self._close([node_id])
 
     async def close_many(self, node_ids):
-        """
-        The same as `close` for each of the nodes that have a stream, in three
-        round trips for all of them instead of two for each.
-        """
+        "The same as `close` for each of the nodes that have a stream."
         pipeline = self.client.pipeline()
         for node_id in node_ids:
             pipeline.exists(self._key(f"sequence:{node_id}"))
@@ -645,26 +619,36 @@ class RedisStreamingDatastore(StreamingDatastore):
             for node_id, exists in zip(node_ids, await pipeline.execute())
             if exists
         ]
-        if not streaming:
-            return streaming
+        await self._close(streaming)
+        return streaming
+
+    async def _close(self, node_ids):
+        "Close the streams of the nodes, in two round trips for all of them."
+        if not node_ids:
+            return
+        # Increment the counter for each node.
         pipeline = self.client.pipeline()
-        for node_id in streaming:
+        for node_id in node_ids:
             pipeline.incr(self._key(f"sequence:{node_id}"))
         sequences = await pipeline.execute()
+        # Publish a special message (end_of_stream) that will signal
+        # any open clients to close.
         metadata = safe_json_dump(
             {"timestamp": datetime.now().isoformat(), "end_of_stream": True}
         )
         pipeline = self.client.pipeline()
-        for node_id, sequence in zip(streaming, sequences):
+        for node_id, sequence in zip(node_ids, sequences):
             data_key = self._key(f"data:{node_id}:{sequence}")
             pipeline.hset(
                 data_key, mapping={"sequence": sequence, "metadata": metadata}
             )
             pipeline.expire(data_key, self.data_ttl)
+            # Expire the sequence more aggressively.  It needs to outlive the last
+            # piece of data for this sequence, but then it can be culled. Any
+            # future writes will restart the sequence from 1.
             pipeline.expire(self._key(f"sequence:{node_id}"), 1 + self.data_ttl)
             pipeline.publish(self._key(f"notify:{node_id}"), sequence)
         await pipeline.execute()
-        return streaming
 
     async def get(self, key, *fields):
         return await self.client.hmget(self._key(key), *fields)
