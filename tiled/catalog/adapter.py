@@ -1632,10 +1632,9 @@ class CatalogNodeAdapter:
                 )
             # Add assets and associate them with the data_source. An asset
             # that is already associated with it is left as it is.
-            registered = {
-                data_uri: asset_id
-                for data_uri, asset_id in await db.execute(
-                    select(orm.Asset.data_uri, orm.Asset.id)
+            registered = set(
+                await db.scalars(
+                    select(orm.Asset.data_uri)
                     .join(
                         orm.DataSourceAssetAssociation,
                         orm.DataSourceAssetAssociation.asset_id == orm.Asset.id,
@@ -1644,34 +1643,31 @@ class CatalogNodeAdapter:
                         orm.DataSourceAssetAssociation.data_source_id == data_source.id
                     )
                 )
-            }
-            # The location of such an asset was checked when it was registered
-            # and is checked again whenever it is read. A client that sends
-            # all the assets with every update has only the new ones checked.
-            await self._require_readable(
-                [
-                    asset.data_uri
-                    for asset in data_source.assets
-                    if asset.data_uri not in registered
-                ]
             )
-            asset_ids = await self._put_assets(db, data_source.assets)
-            associated = set(registered.values())
-            associations = []
+            # If a new location is given more than once, the first one counts.
+            new_assets = {}
             for asset in data_source.assets:
-                asset_id = asset_ids[asset.data_uri]
-                if asset_id not in associated:
-                    associated.add(asset_id)
-                    associations.append(
+                if asset.data_uri not in registered:
+                    new_assets.setdefault(asset.data_uri, asset)
+            # The location of a registered asset was checked when it was
+            # registered and is checked again whenever it is read. A client
+            # that sends all the assets with every update has only the new
+            # ones checked.
+            await self._require_readable(new_assets)
+            asset_ids = await self._put_assets(db, data_source.assets)
+            if new_assets:
+                await db.execute(
+                    insert(orm.DataSourceAssetAssociation),
+                    [
                         {
-                            "asset_id": asset_id,
+                            "asset_id": asset_ids[asset.data_uri],
                             "data_source_id": data_source.id,
                             "parameter": asset.parameter,
                             "num": asset.num,
                         }
-                    )
-            if associations:
-                await db.execute(insert(orm.DataSourceAssetAssociation), associations)
+                        for asset in new_assets.values()
+                    ],
+                )
 
             await db.commit()
         # Live-streaming updates for `put_data_source` are only defined
