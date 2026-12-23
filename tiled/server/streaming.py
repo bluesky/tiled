@@ -89,6 +89,8 @@ class StreamingDatastore(Protocol):
 
     async def close(self, node_id) -> None: ...
 
+    async def close_many(self, node_ids) -> list[Any]: ...
+
 
 _DATASTORES: dict[str, type[StreamingDatastore]] = {}
 
@@ -131,13 +133,13 @@ class StreamingCache:
         await self._datastore.close(node_id)
 
     async def close_many(self, node_ids):
-        "Close the streams of several nodes, in the given order."
-        close_many = getattr(self._datastore, "close_many", None)
-        if close_many is not None:
-            await close_many(node_ids)
-        else:
-            for node_id in node_ids:
-                await self._datastore.close(node_id)
+        """
+        Close the streams of those of the nodes that have one, in the given order.
+
+        A node has a stream once something is published on it, until that
+        expires. Returns the nodes whose stream was closed.
+        """
+        return await self._datastore.close_many(node_ids)
 
     def make_ws_handler(self, websocket, formatter, uri, node_id, schema):
         return self._datastore.make_ws_handler(
@@ -537,6 +539,15 @@ class TTLCacheDatastore(StreamingDatastore):
             self._data_cache[f"data:{node_id}:{sequence}"] = mapping
         await self._pubsub.publish(f"notify:{node_id}", sequence)
 
+    async def close_many(self, node_ids):
+        async with self._lock:
+            streaming = [
+                node_id for node_id in node_ids if node_id in self._seq_counters
+            ]
+        for node_id in streaming:
+            await self.close(node_id)
+        return streaming
+
     def make_ws_handler(self, websocket, formatter, uri, node_id, schema):
         async def current_sequence_getter():
             async with self._lock:
@@ -561,10 +572,6 @@ class TTLCacheDatastore(StreamingDatastore):
 
 @register_datastore("redis")
 class RedisStreamingDatastore(StreamingDatastore):
-    # How many streams `close_many` closes in one transaction, which Redis
-    # executes without serving any other client.
-    CLOSE_MANY_BATCH_SIZE = 500
-
     def __init__(self, settings: dict[str, Any]):
         self._settings = settings
         self._client = _build_redis_client(settings)
@@ -627,28 +634,37 @@ class RedisStreamingDatastore(StreamingDatastore):
 
     async def close_many(self, node_ids):
         """
-        The same as `close` for each of the nodes, in two round trips for
-        every CLOSE_MANY_BATCH_SIZE of them instead of two for each.
+        The same as `close` for each of the nodes that have a stream, in three
+        round trips for all of them instead of two for each.
         """
+        pipeline = self.client.pipeline()
+        for node_id in node_ids:
+            pipeline.exists(self._key(f"sequence:{node_id}"))
+        streaming = [
+            node_id
+            for node_id, exists in zip(node_ids, await pipeline.execute())
+            if exists
+        ]
+        if not streaming:
+            return streaming
+        pipeline = self.client.pipeline()
+        for node_id in streaming:
+            pipeline.incr(self._key(f"sequence:{node_id}"))
+        sequences = await pipeline.execute()
         metadata = safe_json_dump(
             {"timestamp": datetime.now().isoformat(), "end_of_stream": True}
         )
-        for start in range(0, len(node_ids), self.CLOSE_MANY_BATCH_SIZE):
-            batch = node_ids[start : start + self.CLOSE_MANY_BATCH_SIZE]
-            pipeline = self.client.pipeline()
-            for node_id in batch:
-                pipeline.incr(self._key(f"sequence:{node_id}"))
-            sequences = await pipeline.execute()
-            pipeline = self.client.pipeline()
-            for node_id, sequence in zip(batch, sequences):
-                data_key = self._key(f"data:{node_id}:{sequence}")
-                pipeline.hset(
-                    data_key, mapping={"sequence": sequence, "metadata": metadata}
-                )
-                pipeline.expire(data_key, self.data_ttl)
-                pipeline.expire(self._key(f"sequence:{node_id}"), 1 + self.data_ttl)
-                pipeline.publish(self._key(f"notify:{node_id}"), sequence)
-            await pipeline.execute()
+        pipeline = self.client.pipeline()
+        for node_id, sequence in zip(streaming, sequences):
+            data_key = self._key(f"data:{node_id}:{sequence}")
+            pipeline.hset(
+                data_key, mapping={"sequence": sequence, "metadata": metadata}
+            )
+            pipeline.expire(data_key, self.data_ttl)
+            pipeline.expire(self._key(f"sequence:{node_id}"), 1 + self.data_ttl)
+            pipeline.publish(self._key(f"notify:{node_id}"), sequence)
+        await pipeline.execute()
+        return streaming
 
     async def get(self, key, *fields):
         return await self.client.hmget(self._key(key), *fields)

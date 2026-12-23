@@ -998,10 +998,9 @@ class BaseClient:
         Parameters
         ----------
         recursive : bool, optional
-            Also declare the end of the streams of all the nodes below this
-            one, in the same request. This is meant for the tree of one
-            dataset: the server refuses it for a node with very many
-            descendants.
+            Also declare the end of the streams of the nodes below this one,
+            in the same request. Only the nodes that something was written to
+            since they were created have a stream to close.
 
         Raises
         ------

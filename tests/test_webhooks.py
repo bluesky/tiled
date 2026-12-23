@@ -589,13 +589,15 @@ class TestWebhookIntegration:
         self, http: httpx.Client, client: Container, node_key: str
     ) -> None:
         """Closing the streams of a node and its descendants in one request
-        dispatches the same stream-closed events as closing them one by one."""
+        dispatches the same stream-closed events as closing them one by one.
+        Nothing is dispatched for a descendant that has no stream."""
         received = _capturing_mock()
 
         run = client.create_container(node_key)
         stream = run.create_container("primary")
         stream.create_container("x")
         stream.create_container("y")
+        stream.create_container("without_stream")
         _register_webhook(http, events=[EventType.stream_closed])
 
         paths = [

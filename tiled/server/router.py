@@ -968,7 +968,7 @@ def get_router(
         path: str,
         recursive: bool = Query(
             False,
-            description="Also close the streams of all the nodes below this one",
+            description="Also close the streams of the nodes below this one",
         ),
         principal: schemas.Principal | None = Depends(get_current_principal),
         root_tree: pydantic_settings.BaseSettings = Depends(get_root_tree),

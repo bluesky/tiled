@@ -153,21 +153,21 @@ async def test_in_memory_cache_datastore_close_sets_end_of_stream():
 
 @pytest.mark.asyncio
 async def test_streaming_cache_close_many():
-    # A datastore that cannot close many streams at once closes them in turn.
+    # Only the streams that exist are closed.
     cache = streaming.StreamingCache(
         {"datastore": "memory", "maxsize": 10, "seq_ttl": 60, "data_ttl": 60}
     )
-    assert not hasattr(cache._datastore, "close_many")
     await cache.incr_seq("node-4")
-    await cache.close_many(["node-3", "node-4"])
-    for key in ("data:node-3:1", "data:node-4:2"):
-        (metadata_bytes,) = await cache._datastore.get(key, "metadata")
-        assert orjson.loads(metadata_bytes)["end_of_stream"] is True
+    assert await cache.close_many(["node-3", "node-4"]) == ["node-4"]
+    (metadata_bytes,) = await cache._datastore.get("data:node-4:2", "metadata")
+    assert orjson.loads(metadata_bytes)["end_of_stream"] is True
+    assert await cache._datastore.get("data:node-3:1", "metadata") == [None]
+    assert await cache.close_many(["node-3"]) == []
 
 
 @pytest.mark.asyncio
 async def test_redis_datastore_close_many(redis_uri, redis_key_prefix):
-    # The same as closing them in turn, in two round trips.
+    # The same as closing in turn the streams that exist, in three round trips.
     datastore = streaming.RedisStreamingDatastore(
         {
             "uri": redis_uri,
@@ -180,22 +180,25 @@ async def test_redis_datastore_close_many(redis_uri, redis_key_prefix):
     )
     try:
         pubsub = datastore.client.pubsub()
-        await pubsub.subscribe(
-            f"{redis_key_prefix}notify:node-5", f"{redis_key_prefix}notify:node-6"
-        )
-        for _ in range(2):  # Wait until both subscriptions are confirmed.
+        channels = [f"{redis_key_prefix}notify:node-{i}" for i in (5, 6, 7)]
+        await pubsub.subscribe(*channels)
+        for _ in channels:  # Wait until the subscriptions are confirmed.
             assert (await pubsub.get_message(timeout=5))["type"] == "subscribe"
         await datastore.incr_seq("node-6")
-        await datastore.close_many([])
-        datastore.CLOSE_MANY_BATCH_SIZE = 1  # more than one batch
-        await datastore.close_many(["node-5", "node-6"])
-        for key in ("data:node-5:1", "data:node-6:2"):
+        await datastore.incr_seq("node-7")
+        assert await datastore.close_many([]) == []
+        assert await datastore.close_many(["node-5"]) == []
+        closed = await datastore.close_many(["node-5", "node-6", "node-7"])
+        assert closed == ["node-6", "node-7"]
+        for key in ("data:node-6:2", "data:node-7:2"):
             (metadata_bytes,) = await datastore.get(key, "metadata")
             assert orjson.loads(metadata_bytes)["end_of_stream"] is True
-        for node_id in ("node-5", "node-6"):
+        for node_id in ("node-6", "node-7"):
             # The sequence counter does not outlive the last piece of data for long.
             ttl = await datastore.client.ttl(f"{redis_key_prefix}sequence:{node_id}")
             assert 0 < ttl <= 61
+        # Nothing is left of a node that had no stream.
+        assert not await datastore.client.keys(f"{redis_key_prefix}*node-5*")
         notified = []
         while len(notified) < 2:
             message = await pubsub.get_message(
@@ -204,8 +207,8 @@ async def test_redis_datastore_close_many(redis_uri, redis_key_prefix):
             assert message is not None, "Timeout waiting for messages"
             notified.append((message["channel"].decode(), int(message["data"])))
         assert notified == [
-            (f"{redis_key_prefix}notify:node-5", 1),
             (f"{redis_key_prefix}notify:node-6", 2),
+            (f"{redis_key_prefix}notify:node-7", 2),
         ]
         await pubsub.aclose()
     finally:

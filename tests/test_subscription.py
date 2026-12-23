@@ -13,7 +13,6 @@ import pytest
 import tifffile
 import websockets.exceptions
 from pandas.testing import assert_frame_equal
-from starlette.status import HTTP_400_BAD_REQUEST
 from starlette.testclient import WebSocketDenialResponse
 
 from tiled.client import from_context
@@ -348,14 +347,18 @@ def test_subscribe_to_stream_closed(
         assert event.wait(timeout=10.0), "Timeout waiting for messages"
 
 
-def test_close_stream_recursive(tiled_websocket_context, monkeypatch):
-    """Closing a stream recursively closes those of all the nodes below it"""
+@pytest.mark.parametrize("batch_size", [500, 1])
+def test_close_stream_recursive(tiled_websocket_context, monkeypatch, batch_size):
+    """Closing a stream recursively closes those of the nodes below it that have one"""
+    monkeypatch.setattr("tiled.catalog.adapter.CLOSE_STREAMS_BATCH_SIZE", batch_size)
     context = tiled_websocket_context
     client = from_context(context)
     unique_key = f"test_close_stream_recursive_{uuid.uuid4().hex[:8]}"
     run = client.create_container(unique_key)
     stream = run.create_container("primary")
+    # Writing the data of the array is published on its node: it has a stream.
     array = stream.write_array(np.arange(3), key="x")
+    untouched = stream.create_container("y")
     other = client.create_container(f"{unique_key}_other")
 
     def notify(event):
@@ -371,6 +374,7 @@ def test_close_stream_recursive(tiled_websocket_context, monkeypatch):
             ("run", run),
             ("stream", stream),
             ("array", array),
+            ("untouched", untouched),
             ("other", other),
         ]:
             sub = stack.enter_context(node.subscribe().start_in_thread())
@@ -381,23 +385,13 @@ def test_close_stream_recursive(tiled_websocket_context, monkeypatch):
         run.close_stream(recursive=True)
         for name in ("run", "stream", "array"):
             assert closed[name].wait(timeout=10.0), f"Stream of {name} not closed"
-        # A node that is not below the one closed is left alone.
-        assert not closed["other"].is_set()
-        other.close_stream()
-        assert closed["other"].wait(timeout=10.0)
-
-    # A node with too many descendants is refused, and nothing is closed.
-    monkeypatch.setattr("tiled.catalog.adapter.MAX_NODES_OF_RECURSIVE_STREAM_CLOSE", 1)
-    with stream.subscribe().start_in_thread() as sub:
-        event = threading.Event()
-        callback = notify(event)
-        sub.stream_closed.add_callback(callback)
-        with fail_with_status_code(HTTP_400_BAD_REQUEST):
-            run.close_stream(recursive=True)
-        assert not event.wait(timeout=0.5)
-        # One descendant is within the limit.
-        stream.close_stream(recursive=True)
-        assert event.wait(timeout=10.0)
+        # Nothing was published on this node since it was created: it has no
+        # stream to close. A node that is not below the one closed is left alone.
+        for name, node in [("untouched", untouched), ("other", other)]:
+            assert not closed[name].wait(timeout=0.5), f"Stream of {name} closed"
+            # Naming the node closes its stream, whether it had one or not.
+            node.close_stream(recursive=True)
+            assert closed[name].wait(timeout=10.0), f"Stream of {name} not closed"
 
 
 def test_close_stream_recursive_unsupported_by_server(tiled_websocket_context):
