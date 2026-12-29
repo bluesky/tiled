@@ -101,10 +101,10 @@ class ParquetDatasetAdapter(Adapter[TableStructure]):
         Return None if the partition has not been written yet.
         """
         if urlparse(data_uri).scheme == "file":
-            path = path_from_uri(data_uri)
-            if not path.exists():
+            filepath = path_from_uri(data_uri)
+            if not filepath.exists():
                 return None
-            return dask.dataframe.read_parquet(path, columns=fields)
+            return dask.dataframe.read_parquet(filepath, columns=fields)
         store, path = get_obstore_and_path(data_uri)
         try:
             # One request for the whole object, whatever the columns.
