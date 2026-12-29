@@ -3,6 +3,21 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Tables uploaded as Parquet can be stored in object storage (e.g. S3). As for
+  arrays, the first item of `writable_storage` that the format supports is
+  used, so a server with a bucket listed before a directory now writes new
+  tables to the bucket.
+
+### Fixed
+
+- Deleting a node removes its data from object storage when the data is a
+  single object. Previously only data stored under a prefix, such as a Zarr
+  array, was removed.
+
 ## v0.2.25 (2026-12-21)
 
 ### Changed

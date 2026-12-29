@@ -1,8 +1,9 @@
 import copy
+import io
 from collections.abc import Set
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote_plus
+from urllib.parse import urlparse
 
 import dask.dataframe
 import pandas
@@ -10,7 +11,7 @@ import pandas
 from tiled.adapters.core import Adapter
 
 from ..catalog.orm import Node
-from ..storage import FileStorage, Storage
+from ..storage import FileStorage, ObjectStorage, Storage, get_obstore_and_path
 from ..structures.core import Spec, StructureFamily
 from ..structures.data_source import Asset, DataSource, Management
 from ..structures.table import TableStructure
@@ -18,7 +19,7 @@ from ..type_aliases import JSON
 from ..utils import ensure_uri, path_from_uri
 from .array import ArrayAdapter
 from .dataframe import DataFrameAdapter
-from .utils import init_adapter_from_catalog
+from .utils import init_adapter_from_catalog, init_storage_location
 
 
 class ParquetDatasetAdapter(Adapter[TableStructure]):
@@ -32,15 +33,14 @@ class ParquetDatasetAdapter(Adapter[TableStructure]):
         metadata: JSON | None = None,
         specs: list[Spec] | None = None,
     ) -> None:
-        # TODO Store data_uris instead and generalize to non-file schemes.
         if isinstance(data_uris, str):
             data_uris = [data_uris]
-        self._partition_paths = [path_from_uri(uri) for uri in data_uris]
+        self._data_uris = list(data_uris)
         super().__init__(structure, metadata=metadata, specs=specs)
 
     @classmethod
     def supported_storage(cls) -> Set[type[Storage]]:
-        return {FileStorage}
+        return {FileStorage, ObjectStorage}
 
     @classmethod
     def from_catalog(
@@ -92,17 +92,39 @@ class ParquetDatasetAdapter(Adapter[TableStructure]):
             )
         ]
 
-    @property
-    def dataframe_adapter(self) -> DataFrameAdapter:
-        partitions = []
-        for path in self._partition_paths:
-            if not Path(path).exists():
-                partition = None
-            else:
-                partition = dask.dataframe.read_parquet(path)
-            partitions.append(partition)
+    @staticmethod
+    def _load_partition(
+        data_uri: str, fields: list[str] | None
+    ) -> dask.dataframe.DataFrame | pandas.DataFrame | None:
+        """Read the given columns of one partition, by default all of them.
+
+        Return None if the partition has not been written yet.
+        """
+        if urlparse(data_uri).scheme == "file":
+            path = path_from_uri(data_uri)
+            if not path.exists():
+                return None
+            return dask.dataframe.read_parquet(path, columns=fields)
+        store, path = get_obstore_and_path(data_uri)
+        try:
+            # One request for the whole object, whatever the columns.
+            buffer = store.get(path).bytes()
+        except FileNotFoundError:
+            return None
+        return pandas.read_parquet(io.BytesIO(buffer), columns=fields)
+
+    def _dataframe_adapter(
+        self, data_uris: list[str], fields: list[str] | None
+    ) -> DataFrameAdapter:
+        "Wrap the given partitions, loading only the given columns of each."
+        for field in fields or []:
+            if field not in self.structure().columns:
+                raise KeyError(field)
         return DataFrameAdapter(
-            partitions, self._structure, specs=self.specs, metadata=self.metadata()
+            [self._load_partition(uri, fields) for uri in data_uris],
+            self._structure,
+            specs=self.specs,
+            metadata=self.metadata(),
         )
 
     @classmethod
@@ -113,11 +135,7 @@ class ParquetDatasetAdapter(Adapter[TableStructure]):
         path_parts: list[str],
     ) -> DataSource[TableStructure]:
         data_source = copy.deepcopy(data_source)  # Do not mutate caller input.
-        data_uri = storage.uri + "".join(
-            f"/{quote_plus(segment)}" for segment in path_parts
-        )
-        directory = path_from_uri(data_uri)
-        directory.mkdir(parents=True, exist_ok=True)
+        data_uri = init_storage_location(storage, path_parts)
         assets = [
             Asset(
                 data_uri=f"{data_uri}/partition-{i}.parquet",
@@ -143,20 +161,31 @@ class ParquetDatasetAdapter(Adapter[TableStructure]):
             data to be written
 
         """
-        uri = self._partition_paths[partition]
-        data.to_parquet(uri)
+        data_uri = self._data_uris[partition]
+        if urlparse(data_uri).scheme == "file":
+            data.to_parquet(path_from_uri(data_uri))
+        else:
+            store, path = get_obstore_and_path(data_uri)
+            buffer = io.BytesIO()
+            data.to_parquet(buffer)
+            store.put(path, buffer.getvalue())
 
     def write(self, data: dask.dataframe.DataFrame | pandas.DataFrame) -> None:
         if self.structure().npartitions != 1:
             raise NotImplementedError
-        uri = self._partition_paths[0]
-        data.to_parquet(uri)
+        self.write_partition(0, data)
 
-    def read(self, *args: Any, **kwargs: Any) -> pandas.DataFrame:
-        return self.dataframe_adapter.read(*args, **kwargs)
+    def read(self, fields: list[str] | None = None) -> pandas.DataFrame:
+        return self._dataframe_adapter(self._data_uris, fields).read(fields)
 
-    def read_partition(self, *args: Any, **kwargs: Any) -> pandas.DataFrame:
-        return self.dataframe_adapter.read_partition(*args, **kwargs)
+    def read_partition(
+        self, partition: int, fields: list[str] | None = None
+    ) -> pandas.DataFrame:
+        # Read only the requested partition.
+        adapter = self._dataframe_adapter([self._data_uris[partition]], fields)
+        return adapter.read_partition(0, fields)
 
     def get(self, key: str) -> ArrayAdapter | None:
-        return self.dataframe_adapter.get(key)
+        if key not in self.structure().columns:
+            return None
+        return self._dataframe_adapter(self._data_uris, [key])[key]

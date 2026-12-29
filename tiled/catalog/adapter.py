@@ -115,6 +115,7 @@ from ..storage import (
     ObjectStorage,
     SQLStorage,
     acquire_storage,
+    get_obstore_and_path,
     get_storage,
     mtime_from_uri,
     parse_storage,
@@ -2894,14 +2895,15 @@ def delete_physical_asset(
                 conn.commit()
 
     elif url.scheme in SUPPORTED_OBJECT_URI_SCHEMES:
-        storage = cast(ObjectStorage, get_storage(data_uri))
-        store = storage.get_obstore_location()
-
-        if prefix := data_uri.split(f"{storage.bucket}/", 1)[1]:
-            for batch in store.list(prefix=prefix):
+        store, path = get_obstore_and_path(data_uri)
+        if not path:
+            raise ValueError(f"Cannot delete the entire bucket: {data_uri!r}")
+        if is_directory:
+            for batch in store.list(prefix=path):
                 store.delete([obj["path"] for obj in batch])
         else:
-            raise ValueError(f"Cannot delete the entire bucket: {storage.bucket!r}")
+            # Listing a prefix finds only the objects below it, not an object with exactly that path
+            store.delete(path)
 
     else:
         raise NotImplementedError(

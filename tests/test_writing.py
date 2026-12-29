@@ -31,6 +31,7 @@ from botocore.exceptions import ClientError as BotoClientError
 from pandas.testing import assert_frame_equal
 from starlette.status import (
     HTTP_200_OK,
+    HTTP_400_BAD_REQUEST,
     HTTP_404_NOT_FOUND,
     HTTP_405_METHOD_NOT_ALLOWED,
     HTTP_409_CONFLICT,
@@ -45,6 +46,7 @@ from tiled.client.utils import ClientError
 from tiled.mimetypes import PARQUET_MIMETYPE
 from tiled.queries import Key
 from tiled.server.app import build_app
+from tiled.storage import size_from_uri
 from tiled.structures.array import ArrayStructure, BuiltinDtype
 from tiled.structures.core import Spec, StructureFamily
 from tiled.structures.data_source import DataSource
@@ -102,21 +104,24 @@ def tmp_s3_bucket():
         yield None
 
 
+def s3_storage(uri):
+    "The `writable_storage` item for the test bucket at the given URI."
+    return {
+        "provider": "s3",
+        "uri": uri,
+        "config": {
+            "virtual_hosted_style_request": False,
+            "client_options": {"allow_http": True},
+        },
+    }
+
+
 @pytest.fixture
 def tree(tmpdir, tmp_s3_bucket):
     writable_storage = [f"duckdb:///{tmpdir / 'data.duckdb'}"]
 
     if tmp_s3_bucket:
-        writable_storage.append(
-            {
-                "provider": "s3",
-                "uri": tmp_s3_bucket,
-                "config": {
-                    "virtual_hosted_style_request": False,
-                    "client_options": {"allow_http": True},
-                },
-            }
-        )
+        writable_storage.append(s3_storage(tmp_s3_bucket))
 
     writable_storage.append(ensure_uri(tmpdir / "data"))
 
@@ -464,7 +469,15 @@ def test_invalid_sql_identifier_does_not_create_catalog_node(
         assert key in client
 
 
-def test_write_table_partitioned(tree):
+@pytest.mark.parametrize("storage", ["file", "object"])
+def test_write_table_partitioned(storage, tmpdir, tmp_s3_bucket):
+    "A table in Parquet is written, read by partition and by column, and deleted."
+    if storage == "file":
+        tree = in_memory(writable_storage=[ensure_uri(tmpdir / "data")])
+    elif tmp_s3_bucket:
+        tree = in_memory(writable_storage=[s3_storage(tmp_s3_bucket)])
+    else:
+        pytest.skip("No object storage is available.")
     with Context.from_app(
         build_app(tree, validation_registry=validation_registry)
     ) as context:
@@ -488,6 +501,30 @@ def test_write_table_partitioned(tree):
         pandas.testing.assert_frame_equal(result_dataframe, df)
         assert result.metadata == metadata
         assert result.specs == specs
+
+        data_uris = [asset.data_uri for asset in result.data_sources()[0].assets]
+        assert len(data_uris) == 3
+        assert all(size_from_uri(uri) > 0 for uri in data_uris)
+
+        partition = ddf.partitions[1].compute()
+        columns = ["Column1", "Column3"]
+        assert_frame_equal(result.read_partition(1), partition)
+        assert_frame_equal(result.read(columns), df[columns])
+        assert_frame_equal(result.read_partition(1, columns), partition[columns])
+        numpy.testing.assert_array_equal(result["Column1"].read(), df["Column1"])
+        # The Python client refuses a column that is not in the structure.
+        for url in [
+            result.item["links"]["full"] + "?column=missing",
+            result.item["links"]["partition"].format(index=1) + "&column=missing",
+        ]:
+            response = context.http_client.get(url)
+            assert response.status_code == HTTP_400_BAD_REQUEST
+            assert response.json()["detail"] == "No such field missing."
+
+        result.delete(external_only=False)
+        for uri in data_uris:
+            with pytest.raises(FileNotFoundError):
+                size_from_uri(uri)
 
 
 def test_write_table_dict(tree):
