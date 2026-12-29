@@ -1,7 +1,6 @@
 import copy
 from collections.abc import Set
 from pathlib import Path
-from urllib.parse import quote_plus
 
 import awkward
 
@@ -13,6 +12,7 @@ from ..structures.data_source import Asset, DataSource
 from ..type_aliases import JSON
 from ..utils import path_from_uri
 from .core import Adapter
+from .utils import init_storage_location
 
 
 class AwkwardAdapter(Adapter[AwkwardStructure]):
@@ -67,11 +67,8 @@ class AwkwardAdapter(Adapter[AwkwardStructure]):
         # the keys, come from the client.
         for key in data_source.structure.awkward_form.expected_from_buffers():
             DirectoryContainer.validate_key(key)
-        data_uri = storage.uri + "".join(
-            f"/{quote_plus(segment)}" for segment in path_parts
-        )
+        data_uri = init_storage_location(storage, path_parts)
         directory: Path = path_from_uri(data_uri)
-        directory.mkdir(parents=True, exist_ok=True)
         if any(directory.iterdir()):
             raise FileExistsError(f"Directory not empty: {directory}")
         data_source.assets.append(
@@ -132,11 +129,8 @@ class AwkwardBuffersAdapter(Adapter[AwkwardStructure]):
         # the keys, come from the client.
         for key in data_source.structure.awkward_form.expected_from_buffers():
             DirectoryContainer.validate_key(key)
-        data_uri = storage.uri + "".join(
-            f"/{quote_plus(segment)}" for segment in path_parts
-        )
+        data_uri = init_storage_location(storage, path_parts)
         directory: Path = path_from_uri(data_uri)
-        directory.mkdir(parents=True, exist_ok=True)
         if any(directory.iterdir()):
             raise FileExistsError(f"Directory not empty: {directory}")
         data_source.assets.append(

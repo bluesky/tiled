@@ -2,7 +2,6 @@ import copy
 import itertools
 from collections.abc import Set
 from typing import Any
-from urllib.parse import quote_plus
 
 import dask.dataframe
 import numpy
@@ -20,7 +19,7 @@ from ..structures.data_source import Asset, DataSource
 from ..structures.sparse import COOStructure, SparseStructure
 from ..type_aliases import JSON
 from ..utils import path_from_uri
-from .utils import init_adapter_from_catalog
+from .utils import init_adapter_from_catalog, init_storage_location
 
 
 def load_block(uri: str) -> tuple[list[int], tuple[NDArray[Any], Any]]:
@@ -69,11 +68,7 @@ class SparseBlocksParquetAdapter(Adapter[SparseStructure]):
         path_parts: list[str],
     ) -> DataSource[COOStructure]:
         data_source = copy.deepcopy(data_source)  # Do not mutate caller input.
-        data_uri = storage.uri + "".join(
-            f"/{quote_plus(segment)}" for segment in path_parts
-        )
-        directory = path_from_uri(data_uri)
-        directory.mkdir(parents=True, exist_ok=True)
+        data_uri = init_storage_location(storage, path_parts)
 
         num_blocks = (range(len(n)) for n in data_source.structure.chunks)
         assets = [

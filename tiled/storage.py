@@ -35,6 +35,7 @@ __all__ = [
     "ObjectStorage",
     "Storage",
     "acquire_storage",
+    "get_obstore_and_path",
     "get_storage",
     "parse_storage",
     "release_storage",
@@ -654,6 +655,15 @@ def get_storage(uri: str) -> Storage:
     return _STORAGE[storage_registry_key(uri)]
 
 
+def get_obstore_and_path(
+    data_uri: str,
+) -> tuple["S3Store | AzureStore | GCSStore", str]:
+    "Return the store of the bucket that holds `data_uri`, and the path within it."
+    storage = get_storage(data_uri)
+    _, _, path = ObjectStorage.parse_blob_uri(data_uri)
+    return storage.get_obstore_location(), path
+
+
 def size_from_uri(data_uri: str) -> int:
     """Return the byte length of the asset at `data_uri`.
 
@@ -668,9 +678,7 @@ def size_from_uri(data_uri: str) -> int:
     if scheme == "file":
         return path_from_uri(data_uri).stat().st_size
     if scheme in SUPPORTED_OBJECT_URI_SCHEMES:
-        storage = get_storage(data_uri)
-        _, _, path = ObjectStorage.parse_blob_uri(data_uri)
-        store = storage.get_obstore_location()
+        store, path = get_obstore_and_path(data_uri)
         return int(store.head(path)["size"])
     raise ValueError(
         f"Cannot stat URI with unsupported scheme {scheme!r}: {data_uri!r}"
@@ -693,9 +701,7 @@ def mtime_from_uri(data_uri: str) -> float:
     if scheme == "file":
         return path_from_uri(data_uri).stat().st_mtime
     if scheme in SUPPORTED_OBJECT_URI_SCHEMES:
-        storage = get_storage(data_uri)
-        _, _, path = ObjectStorage.parse_blob_uri(data_uri)
-        store = storage.get_obstore_location()
+        store, path = get_obstore_and_path(data_uri)
         return store.head(path)["last_modified"].timestamp()
     raise ValueError(
         f"Cannot stat URI with unsupported scheme {scheme!r}: {data_uri!r}"

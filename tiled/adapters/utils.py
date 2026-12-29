@@ -1,22 +1,25 @@
 import math
 from collections import defaultdict
 from typing import Any
+from urllib.parse import quote_plus
 
 import dask.array
 import numpy as np
 
 from tiled.adapters.core import A, S
 
+from ..storage import FileStorage, Storage
 from ..structures.data_source import DataSource
 
 # for back-compat
-from ..utils import IndexersMixin
+from ..utils import IndexersMixin, path_from_uri
 from ..utils import node_repr as tree_repr  # noqa: F401
 
 __all__ = [
     "IndexersMixin",
     "asset_parameters_to_adapter_kwargs",
     "init_adapter_from_catalog",
+    "init_storage_location",
 ]
 
 
@@ -77,6 +80,19 @@ def init_adapter_from_catalog(
     kwargs["metadata"] = node.metadata_
     kwargs["specs"] = node.specs
     return adapter_cls(structure=data_source.structure, **kwargs)
+
+
+def init_storage_location(storage: Storage, path_parts: list[str]) -> str:
+    """Return the URI in the storage for the data of the node at the given path.
+
+    In file storage this is a directory, which is created.
+    """
+    data_uri = storage.uri + "".join(
+        f"/{quote_plus(segment)}" for segment in path_parts
+    )
+    if isinstance(storage, FileStorage):
+        path_from_uri(data_uri).mkdir(parents=True, exist_ok=True)
+    return data_uri
 
 
 class ShapeMismatchError(ValueError):
