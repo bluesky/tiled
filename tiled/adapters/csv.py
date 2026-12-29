@@ -2,7 +2,6 @@ import copy
 from collections.abc import Iterable, Iterator, Set
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote_plus
 
 import dask.dataframe
 import numpy
@@ -20,7 +19,11 @@ from ..structures.table import TableStructure
 from ..type_aliases import JSON
 from ..utils import ensure_uri, path_from_uri
 from .array import ArrayAdapter
-from .utils import ColumnMismatchError, init_adapter_from_catalog
+from .utils import (
+    ColumnMismatchError,
+    init_adapter_from_catalog,
+    init_storage_location,
+)
 
 
 class CSVAdapter(Adapter[TableStructure]):
@@ -103,11 +106,7 @@ class CSVAdapter(Adapter[TableStructure]):
             list of assets with each element corresponding to individual partition files
         """
         data_source = copy.deepcopy(data_source)  # Do not mutate caller input.
-        data_uri = storage.uri + "".join(
-            f"/{quote_plus(segment)}" for segment in path_parts
-        )
-        directory = path_from_uri(data_uri)
-        directory.mkdir(parents=True, exist_ok=True)
+        data_uri = init_storage_location(storage, path_parts)
         assets = [
             Asset(
                 data_uri=f"{data_uri}/partition-{i}.csv",

@@ -5,7 +5,7 @@ import os
 from collections.abc import Iterator
 from importlib.metadata import version
 from typing import Any, cast
-from urllib.parse import quote_plus, urljoin, urlparse
+from urllib.parse import urlparse
 
 import zarr
 from numpy._typing import NDArray
@@ -15,7 +15,7 @@ from tiled.adapters.container import ContainerAdapter
 from tiled.adapters.core import Adapter
 from tiled.structures.container import ContainerStructure
 
-from ..adapters.utils import IndexersMixin
+from ..adapters.utils import IndexersMixin, init_storage_location
 from ..catalog.orm import Node
 from ..iterviews import ItemsView, KeysView, ValuesView
 from ..ndslice import NDBlock, NDSlice
@@ -24,7 +24,7 @@ from ..storage import (
     FileStorage,
     ObjectStorage,
     Storage,
-    get_storage,
+    get_obstore_and_path,
 )
 from ..structures.array import ArrayStructure
 from ..structures.core import Spec, StructureFamily
@@ -89,9 +89,7 @@ class ZarrArrayAdapter(Adapter[ArrayStructure]):
         zarr_chunks = tuple(dim[0] for dim in data_source.structure.chunks)
         shape = tuple(dim[0] * len(dim) for dim in data_source.structure.chunks)
         data_type = data_source.structure.data_type.to_numpy_dtype()
-        data_uri = urljoin(
-            storage.uri + "/", "/".join(quote_plus(segment) for segment in path_parts)
-        )
+        data_uri = init_storage_location(storage, path_parts)
 
         if ZARR_LIB_V2:
             zarr_store = LocalStore(str(path_from_uri(data_uri)))
@@ -306,10 +304,8 @@ class ZarrAdapter:
 
         elif urlparse(uri).scheme in SUPPORTED_OBJECT_URI_SCHEMES:
             # This is an object-store-based Zarr storage
-            storage = cast(ObjectStorage, get_storage(uri))
-            _, _, prefix = storage.parse_blob_uri(uri)
-            zarr_store = ObjectStore(store=storage.get_obstore_location())
-            # zarr_obj = zarr.open(store=zarr_store)
+            store, prefix = get_obstore_and_path(uri)
+            zarr_store = ObjectStore(store=store)
 
             if is_container_type:
                 zarr_obj = zarr.open_group(store=zarr_store, path=prefix)
