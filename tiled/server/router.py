@@ -2150,7 +2150,7 @@ def get_router(
             access_tags = normalize_access_tags()
 
         node = await entry.create_node(
-            metadata=body.metadata,
+            metadata=metadata,
             structure_family=body.structure_family,
             key=key,
             specs=body.specs,

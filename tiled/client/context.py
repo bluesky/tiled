@@ -743,8 +743,10 @@ class Context:
                 redirect_uri = httpx.URL(response_from_http.headers["location"])
                 if redirect_uri.scheme == "https" and redirect_uri.host == uri.host:
                     uri = redirect_uri
-        if "/metadata" in uri.path:
-            api_path, _, node_path = uri.path.partition("/metadata")
+        # The route is the path segment `metadata`. The server may be deployed
+        # under a path that holds the word, such as `/metadata-svc/api/v1`.
+        if route := re.search(r"/metadata(?=/|$)", uri.path):
+            api_path, node_path = uri.path[: route.start()], uri.path[route.end() :]
             api_uri = uri.copy_with(path=api_path)
             node_path_parts.extend(
                 [segment for segment in node_path.split("/") if segment]
