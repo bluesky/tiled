@@ -3,6 +3,14 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `create_appendable_table` accepts `order_by_args`, the columns by which the
+  rows of the table are ordered when it is read. Without it, their order is not
+  defined on PostgreSQL.
+
 ## v0.2.25 (2026-12-21)
 
 ### Changed

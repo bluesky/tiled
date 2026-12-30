@@ -1314,6 +1314,7 @@ class Container(BaseClient, collections.abc.Mapping, IndexersMixin):
         specs=None,
         access_tags=None,
         table_name: str | None = None,
+        order_by_args: list[dict[str, str]] | None = None,
     ):
         """Initialize a table whose rows can be appended to a partition.
 
@@ -1335,6 +1336,11 @@ class Container(BaseClient, collections.abc.Mapping, IndexersMixin):
         table_name : str, optional
             Optionally provide a name for the SQL table this should be stored in.
             By default a name unique to the schema will be chosen.
+        order_by_args : list of dict, optional
+            The columns to order the rows by when they are read, each as
+            `{"column": name, "direction": "asc" or "desc"}`. By default the order of
+            the rows is not defined: a database does not keep the order in which
+            they were appended.
 
         See Also
         --------
@@ -1344,6 +1350,8 @@ class Container(BaseClient, collections.abc.Mapping, IndexersMixin):
         parameters = {}
         if table_name is not None:
             parameters["table_name"] = table_name
+        if order_by_args is not None:
+            parameters["order_by_args"] = order_by_args
 
         from ..structures.table import TableStructure
 
