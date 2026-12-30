@@ -11,7 +11,7 @@ response content back through the parsers.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -199,3 +199,19 @@ def data_source_from_ragged(
         structure_family=StructureFamily.ragged,
         mimetype=RAGGED_SQL_MIMETYPE,
     )
+
+
+def split_ragged_blocks(
+    array: CanonicalRaggedArray, structure: RaggedStructure
+) -> Iterator[tuple[int, CanonicalRaggedArray]]:
+    """Split a ragged array into the blocks of a chunked upload.
+
+    Yields the index of each block and its rows. Only the leftmost dimension
+    of a ragged array is chunked.
+    """
+    row_chunks = structure.chunks[0]
+    assert row_chunks is not None  # The leftmost dimension is always chunked.
+    start = 0
+    for block, length in enumerate(row_chunks):
+        yield block, array[start : start + length]  # noqa: E203
+        start += length

@@ -1,6 +1,5 @@
 import pytest
 import pytest_asyncio
-import stamina
 
 from tiled.catalog import in_memory
 from tiled.client import Context, from_context
@@ -9,11 +8,12 @@ from tiled.server.app import build_app
 from tiled.utils import ensure_uri
 
 
-def build_writable_app(tmp_path):
+def build_writable_app(tmp_path, **kwargs):
     """An in-process Tiled app with writable file and SQL (appendable-table) storage.
 
     The catalog is a named in-memory database. In-memory catalogs without a
-    name share one database, and an app drops it when it shuts down.
+    name share one database, and an app drops it when it shuts down. The
+    keyword arguments are passed to `build_app`.
     """
     catalog = in_memory(
         named_memory=tmp_path.name,
@@ -22,7 +22,7 @@ def build_writable_app(tmp_path):
             f"duckdb:///{tmp_path / 'data.duckdb'}",
         ],
     )
-    return build_app(catalog)
+    return build_app(catalog, **kwargs)
 
 
 @pytest.fixture(scope="module")
@@ -41,7 +41,7 @@ def app(tmp_path_factory):
     return build_writable_app(tmp_path_factory.mktemp("aio_app"))
 
 
-@pytest_asyncio.fixture(loop_scope="module")
+@pytest_asyncio.fixture(loop_scope="module", scope="module")
 async def aclient(app):
     "An asynchronous client connected to `app` (driving the app's lifespan)."
     client = await aio_from_app(app)
@@ -55,19 +55,8 @@ def sync_app(tmp_path_factory):
     return build_writable_app(tmp_path_factory.mktemp("sync_app"))
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def sync_client(sync_app):
     "A synchronous client connected to `sync_app` (driving the app's lifespan)."
     with Context.from_app(sync_app) as context:
         yield from_context(context)
-
-
-@pytest.fixture
-def retries_enabled():
-    "Enable stamina retries (disabled in `tests/conftest.py`) without backoff."
-    stamina.set_active(True)
-    try:
-        with stamina.set_testing(True, attempts=3):
-            yield
-    finally:
-        stamina.set_active(False)

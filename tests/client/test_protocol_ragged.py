@@ -16,9 +16,11 @@ from tiled.client._protocol.ragged import (
     draft_request_patch_ragged_full,
     draft_request_write_ragged_block,
     draft_request_write_ragged_full,
+    split_ragged_blocks,
 )
-from tiled.client.utils import patch_conflict_exception
-from tiled.structures.core import StructureFamily, structure_from_json
+from tiled.client.utils import ClientError, translating_patch_conflicts
+from tiled.mimetypes import JSON_MIMETYPE, ZIP_MIMETYPE
+from tiled.structures.core import StructureFamily
 from tiled.structures.ragged import RaggedStructure, make_ragged_array
 from tiled.utils import Conflicts
 
@@ -26,8 +28,6 @@ FULL_LINK = "http://localhost:8000/api/v1/ragged/full/a/b"
 # The server provides the block link with the `block` query parameter as a
 # URL template.
 BLOCK_LINK = "http://localhost:8000/api/v1/ragged/block/a/b?block={0}"
-ZIP_MIMETYPE = "application/zip"
-JSON_MIMETYPE = "application/json"
 
 
 def make_array(data=((1.0, 2.0), (3.0,))):
@@ -188,44 +188,37 @@ def test_draft_request_patch_ragged_full_rejects(array, kwargs, expected_error):
         ),
         # A response without a detail gets a generic message.
         (httpx.codes.BAD_REQUEST, {}, ValueError, "Array parameters conflict."),
+        # Any other error is raised as it is.
+        (httpx.codes.NOT_FOUND, {"detail": "No such entry"}, ClientError, "404"),
     ],
-    ids=["conflict", "bad-request", "no-detail"],
+    ids=["conflict", "bad-request", "no-detail", "other-error"],
 )
-def test_patch_conflict_exception(status_code, body, expected_type, expected_message):
-    exc = patch_conflict_exception(status_code, body)
-    assert isinstance(exc, expected_type)
-    assert str(exc) == expected_message
+def test_translating_patch_conflicts(
+    status_code, body, expected_type, expected_message
+):
+    request = httpx.Request("PATCH", FULL_LINK)
+    response = httpx.Response(status_code, request=request, json=body)
+    with pytest.raises(expected_type, match=expected_message) as exc_info:
+        with translating_patch_conflicts():
+            raise ClientError(str(status_code), request, response)
+    assert type(exc_info.value) is expected_type
 
 
-def test_patch_response_parses_into_the_updated_structure():
-    body = {
-        "data_type": {
-            "endianness": "little",
-            "kind": "f",
-            "itemsize": 8,
-            "dt_units": None,
-        },
-        "shape": [3, None],
-        "size": 5,
-        "chunks": [[3], None],
-        "dims": None,
-        "resizable": False,
-    }
-    structure = structure_from_json(StructureFamily.ragged, body)
-    assert isinstance(structure, RaggedStructure)
-    assert structure.shape == (3, None)
-    assert structure.chunks == ((3,), None)
-    assert structure.size == 5
-
-
-# Data source submitted when creating a ragged node
-
-
-def test_data_source_from_ragged():
+@pytest.mark.parametrize(
+    "max_partition_bytes, expected_row_chunks",
+    [(100_000_000, (2,)), (32, (1, 1))],
+    ids=["one-block", "split"],
+)
+def test_data_source_from_ragged(max_partition_bytes, expected_row_chunks):
     array = make_ragged_array([[1.0, 2.0], [3.0]])
-    data_source = data_source_from_ragged(array, None, 100_000_000)
+    data_source = data_source_from_ragged(array, None, max_partition_bytes)
     assert data_source.structure_family == StructureFamily.ragged
     assert data_source.mimetype == "application/x-ragged+sql"
     assert data_source.structure == RaggedStructure.from_array(
-        array, chunks=((2,), None), dims=None
+        array, chunks=(expected_row_chunks, None), dims=None
     )
+    # The blocks of the upload are the rows of each chunk, in order.
+    blocks = list(split_ragged_blocks(array, data_source.structure))
+    assert [block for block, _ in blocks] == list(range(len(expected_row_chunks)))
+    assert [len(rows) for _, rows in blocks] == list(expected_row_chunks)
+    assert sum((rows.tolist() for _, rows in blocks), []) == array.tolist()

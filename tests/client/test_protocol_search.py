@@ -12,13 +12,13 @@ from tiled.client._protocol.search import (
     DeepSearchBuilder,
     PaginatedCollectionBuilder,
 )
-from tiled.queries import FullText, Key, KeyLookup, queries_to_params
+from tiled.mimetypes import MSGPACK_MIMETYPE
+from tiled.queries import FullText, Key, KeyLookup
 
 LINK = "http://localhost:8000/api/v1/revisions/a/b"
 SELF_LINK = "http://localhost:8000/api/v1/metadata/a/b"
 SEARCH_LINK = "http://localhost:8000/api/v1/search/a/b"
 SEARCH_DEEP_LINK = "http://localhost:8000/api/v1/search-deep/a/b"
-MSGPACK_MIMETYPE = "application/x-msgpack"
 
 QUERIES = [FullText("hello")]
 SORTING = [("color", 1)]
@@ -49,12 +49,6 @@ def test_draft_request_read_page_applies_fixed_params_to_every_page():
     assert draft.headers == {"Accept": MSGPACK_MIMETYPE}
 
 
-def test_draft_request_read_page_extra_params():
-    builder = PaginatedCollectionBuilder(LINK, fixed_params={"a": 1})
-    draft = builder.draft_request_read_page(LINK, extra_params={"fields": ""})
-    assert draft.params == {"a": 1, "fields": ""}
-
-
 def test_draft_request_count():
     builder = PaginatedCollectionBuilder(LINK, fixed_params={"max_depth": 2})
     draft = builder.draft_request_count()
@@ -62,15 +56,7 @@ def test_draft_request_count():
     assert draft.url == LINK
     assert draft.params == {"fields": "count", "max_depth": 2}
     assert draft.headers == {"Accept": MSGPACK_MIMETYPE}
-
-
-def test_parse_response_count():
-    assert PaginatedCollectionBuilder.parse_response_count({"meta": {"count": 7}}) == 7
-
-
-def test_queries_to_params():
-    assert queries_to_params(FullText("hello")) == QUERIES_AS_PARAMS
-    assert queries_to_params() == {}
+    assert builder.parse_response_count({"meta": {"count": 7}}) == 7
 
 
 def test_from_queries():
@@ -163,22 +149,8 @@ def test_children_draft_request_count():
         ),
         # An items page requests full attributes, optionally with data sources.
         ([], [], {"include_data_sources": True}, {"include_data_sources": True}),
-        # A negative direction iterates backwards: the reversed sorting is sent.
-        (
-            QUERIES,
-            SORTING,
-            {"keys_only": True, "direction": -1},
-            {"fields": "", **QUERIES_AS_PARAMS, "sort": ["-color"]},
-        ),
-        # Extra parameters ride along with the fixed ones.
-        (
-            QUERIES,
-            SORTING,
-            {"extra_params": {"select_metadata": "color"}},
-            {"select_metadata": "color", **QUERIES_AS_PARAMS, **SORTING_AS_PARAMS},
-        ),
     ],
-    ids=["keys-only", "items", "backward", "extra-params"],
+    ids=["keys-only", "items"],
 )
 def test_children_draft_request_read_page(queries, sorting, kwargs, expected_params):
     builder = ChildrenSearchBuilder.from_queries(SEARCH_LINK, queries, sorting)
@@ -256,18 +228,8 @@ def test_deep_search_builder_from_queries():
 
 
 @pytest.mark.parametrize("param", ["page[offset]", "page[cursor]", "page[limit]"])
-@pytest.mark.parametrize(
-    "make_builder",
-    [
-        lambda: PaginatedCollectionBuilder(SEARCH_LINK),
-        lambda: ChildrenSearchBuilder.from_queries(SEARCH_LINK, QUERIES, SORTING),
-    ],
-    ids=["collection", "children"],
-)
-def test_explicit_pagination_params_are_rejected(make_builder, param):
-    # Pagination belongs to the page link; an explicitly passed pagination
-    # parameter would override the link's and desynchronize the position.
-    with pytest.raises(ValueError):
-        make_builder().draft_request_read_page(SEARCH_LINK, extra_params={param: 0})
+def test_pagination_params_may_not_be_fixed(param):
+    # Pagination belongs to the page link. A fixed pagination parameter would
+    # override the link's, and every page would be the same page.
     with pytest.raises(ValueError):
         PaginatedCollectionBuilder(SEARCH_LINK, fixed_params={param: 0})

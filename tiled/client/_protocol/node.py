@@ -313,8 +313,8 @@ class CreateNodeRecipe:
         structure_family = StructureFamily(structure_family)
         normalized_specs = normalize_specs(specs or []) or []
 
-        # Backompatibility: if the server is older than 0.2.4,
-        # it can not accept the "properties" field in the data source.
+        # Backward compatibility: a server older than 0.2.4 cannot accept
+        # the "properties" field in the data source.
         # This can be removed in later releases.
         if Version(library_version) < Version("0.2.4"):
             data_sources_as_dicts = [
@@ -401,9 +401,7 @@ class CreateNodeRecipe:
 
         # Ditto for data sources
         if "data_sources" in content:
-            item["attributes"]["data_sources"] = [
-                ds for ds in content.pop("data_sources")
-            ]
+            item["attributes"]["data_sources"] = content.pop("data_sources")
 
         # And for access_tags
         if "access_tags" in content:

@@ -34,6 +34,7 @@ from tiled.client.utils import (
     collapse_key_segments,
     normalize_specs_patch,
 )
+from tiled.mimetypes import JSON_MIMETYPE, MSGPACK_MIMETYPE
 from tiled.structures.array import ArrayStructure, BuiltinDtype
 from tiled.structures.core import Spec, StructureFamily
 from tiled.structures.data_source import Asset, DataSource
@@ -42,8 +43,6 @@ from tiled.utils import patch_mimetypes
 from ..utils import http_status_error as _http_status_error
 
 SELF_LINK = "http://localhost:8000/api/v1/metadata/a/b"
-MSGPACK_MIMETYPE = "application/x-msgpack"
-JSON_MIMETYPE = "application/json"
 
 
 @pytest.mark.parametrize(
@@ -118,9 +117,8 @@ def test_normalize_specs_patch(content_type, specs_patch, expected):
     "content_type, specs_patch, expected_specs, retry_policy",
     [
         # A JSON Patch may hold operations that are not idempotent, so it is
-        # retried only if the server cannot have processed it.
-        (patch_mimetypes.JSON_PATCH, None, None, RetryPolicy.IF_UNPROCESSED),
-        # Specs given as strings are normalized in the body.
+        # retried only if the server cannot have processed it. Specs given
+        # as strings are normalized in the body.
         (
             patch_mimetypes.JSON_PATCH,
             [{"op": "add", "path": "/0", "value": "spec1"}],
@@ -135,7 +133,7 @@ def test_normalize_specs_patch(content_type, specs_patch, expected):
             RetryPolicy.IDEMPOTENT,
         ),
     ],
-    ids=["json-patch", "json-patch-specs", "merge-patch-specs"],
+    ids=["json-patch", "merge-patch"],
 )
 def test_draft_request_patch_metadata(
     content_type, specs_patch, expected_specs, retry_policy
@@ -275,9 +273,6 @@ def make_create_recipe(
     )
 
 
-# Create flow
-
-
 def test_for_new_node():
     recipe = make_create_recipe()
     assert recipe.key == "x"
@@ -342,33 +337,14 @@ def test_for_new_node_metadata(metadata, expected):
     assert recipe.metadata == expected
 
 
-@pytest.mark.parametrize(
-    "assets, expected_url",
-    [
-        # A create whose data sources reference existing assets registers
-        # them, via `/register`; otherwise it posts to the node's own
-        # `/metadata` endpoint.
-        ([], SELF_LINK + "/"),
-        (
-            [
-                Asset(
-                    data_uri="file:///tmp/x.csv",
-                    is_directory=False,
-                    parameter="data_uri",
-                )
-            ],
-            SELF_LINK.replace("/metadata/", "/register/", 1) + "/",
-        ),
-    ],
-    ids=["metadata", "register"],
-)
-def test_for_new_node_endpoint_choice(assets, expected_url):
-    recipe = make_create_recipe(
-        data_sources=[make_array_data_source(assets=assets)],
-        metadata=None,
-        specs=None,
+def test_for_new_node_registers_existing_assets():
+    # A create whose data sources reference existing assets registers them,
+    # via `/register` instead of the node's own `/metadata` endpoint.
+    asset = Asset(
+        data_uri="file:///tmp/x.csv", is_directory=False, parameter="data_uri"
     )
-    assert recipe.draft.url == expected_url
+    recipe = make_create_recipe(data_sources=[make_array_data_source(assets=[asset])])
+    assert recipe.draft.url == SELF_LINK.replace("/metadata/", "/register/", 1) + "/"
 
 
 @pytest.mark.parametrize(
@@ -582,6 +558,7 @@ def test_draft_request_delete_node(self_link, key, expected_url):
     assert draft.method == "DELETE"
     assert draft.url == expected_url
     assert draft.params == {"recursive": True, "external_only": False}
+    assert draft.headers == {}
     assert draft.content is None
 
 

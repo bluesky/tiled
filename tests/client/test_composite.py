@@ -777,19 +777,10 @@ def test_composite_validator(tree):
 
 
 def _fetch_count(array_client):
-    """The number of HTTP requests that an eager read of the array makes.
-
-    The requests are counted on the wire. This makes the count independent
-    of how the client computes its progress totals.
-    """
-    requests = []
-    hooks = array_client.context.http_client.event_hooks["request"]
-    hooks.append(requests.append)
-    try:
+    "The number of HTTP requests that an eager read of the array makes."
+    with record_history() as history:
         array_client.read()
-    finally:
-        hooks.remove(requests.append)
-    return len(requests)
+    return len(history.requests)
 
 
 def test_count_fetches():

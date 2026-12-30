@@ -1,10 +1,12 @@
 import math
+from types import SimpleNamespace
 
 import pytest
 
 from tiled.client import Context, from_context, record_history
 from tiled.queries import Key
 from tiled.server.app import build_app
+from tiled.server.core import pagination_links
 from tiled.server.settings import get_settings
 
 N = 10  # number of items generated in sample
@@ -476,6 +478,10 @@ def test_limit_zero_returns_empty(sorted_client, sort):
     assert "first" in body["links"]
     # The next page would be this page again.
     assert body["links"]["next"] is None
+    # The same holds for a container that hands out a cursor with the page.
+    page = SimpleNamespace(offset=None, cursor=None, limit=0)
+    links = pagination_links("http://x", "/search", ["a"], page, 5, has_more=True)
+    assert links["next"] is None
 
 
 def test_cursor_for_offset_past_end(sorted_client):

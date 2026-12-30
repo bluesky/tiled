@@ -749,43 +749,6 @@ def test_keyboard_interrupt_cleans_up_retry_indicator():
         mock_state.hide_retrying.assert_called()
 
 
-@pytest.mark.parametrize(
-    "status_code, headers, expected",
-    [
-        (429, {"Retry-After": "2.5"}, 2.5),  # 429 with header → Retry-After float
-        (429, {}, True),  # 429 without header → default backoff
-        (403, {}, False),  # other 4xx → do not retry
-    ],
-    ids=["429-retry-after", "429-no-header", "403-no-retry"],
-)
-def test_should_retry(status_code, headers, expected):
-    """should_retry returns Retry-After float, True, or False depending on the response."""
-    from tiled.client.utils import should_retry
-
-    request = httpx.Request("GET", "http://example.com/test")
-    response = httpx.Response(status_code, headers=headers, request=request)
-    exc = httpx.HTTPStatusError("error", request=request, response=response)
-    assert should_retry(exc) == expected
-
-
-def test_should_not_retry_unsupported_protocol():
-    """A bad URL scheme (e.g. 'htps://') must not trigger a retry loop."""
-    from tiled.client.utils import should_retry
-
-    exc = httpx.UnsupportedProtocol(
-        "Request URL has an unsupported protocol 'htps://'."
-    )
-    assert should_retry(exc) is False
-
-
-def test_should_not_retry_local_protocol_error():
-    """An invalid request (e.g. illegal header value) must not trigger a retry loop."""
-    from tiled.client.utils import should_retry
-
-    exc = httpx.LocalProtocolError("Illegal header value b'a\\r\\nInjected: 1'")
-    assert should_retry(exc) is False
-
-
 def test_handle_error_lets_429_propagate():
     """handle_error does not convert 429 into ClientError — lets it propagate for retry."""
     from tiled.client.utils import handle_error

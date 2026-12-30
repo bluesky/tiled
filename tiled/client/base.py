@@ -46,9 +46,11 @@ LENGTH_CACHE_TTL = 1  # second
 
 
 class LengthCacheMixin:
-    """Maintain a cached collection length with a TTL.
+    """Keep the length of a collection for a short time (`LENGTH_CACHE_TTL`).
 
-    Mutating operations invalidate it by setting `_cached_len = None`.
+    Python calls `len()` implicitly (e.g. in `list(container)`), and the
+    cache saves those requests. An operation that changes the length drops
+    the cached value by setting `_cached_len = None`.
 
     A page of entries comes with a count that may be a lower bound or an
     estimate, because an exact count of a large container is expensive. That
@@ -132,16 +134,13 @@ class MetadataRevisions(LengthCacheMixin):
                     self.context,
                     self._pages_builder.draft_request_read_page(next_page_url),
                 ).json()
-                if len(result) == 0:
-                    result = content.copy()
-                else:
-                    result["data"].extend(content["data"])
-                if limit is not None and len(result["data"]) >= limit:
+                result.extend(content["data"])
+                if limit is not None and len(result) >= limit:
                     # The limit caps only the first page, so stop here.
                     break
                 next_page_url = content["links"]["next"]
 
-            return result["data"][:limit]
+            return result[:limit]
 
     def __iter__(self):
         # Fetch all the revisions, one page at a time, rather than one request
@@ -153,7 +152,7 @@ class MetadataRevisions(LengthCacheMixin):
         send_request_draft(self.context, draft)
 
 
-class CommonBaseClient(LengthCacheMixin):
+class CommonBaseClient:
     """State and accessors shared by the synchronous and asynchronous clients.
 
     Everything here is pure: it holds the item, parses its structure, and
@@ -439,7 +438,7 @@ class CommonBaseClient(LengthCacheMixin):
         )
 
 
-class BaseClient(CommonBaseClient):
+class BaseClient(CommonBaseClient, LengthCacheMixin):
     def __init__(self, context: Context, **kwargs):
         super().__init__(context, **kwargs)
         self._metadata_revisions = None
@@ -447,14 +446,7 @@ class BaseClient(CommonBaseClient):
     def _send(
         self, draft: RequestDraft, *, indicator_context: "Context | None" = None
     ) -> httpx.Response:
-        """Send a `RequestDraft`, retrying according to its retry policy.
-
-        The returned response has been vetted by `handle_error`; HTTP
-        errors surface as exceptions (after any retries the draft's policy
-        allows). `indicator_context` optionally routes the retry indicator
-        through a `Context` shared with progress reporting (data-read
-        paths); by default a standalone indicator is used.
-        """
+        "Send a `RequestDraft` through this client's context; see `send_request_draft`."
         return send_request_draft(
             self.context, draft, indicator_context=indicator_context
         )

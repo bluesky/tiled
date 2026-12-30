@@ -22,6 +22,7 @@ import msgpack
 import stamina
 import stamina.instrumentation
 
+from ..mimetypes import MSGPACK_MIMETYPE as MSGPACK_MIME_TYPE
 from ..structures.core import Spec
 from ..type_aliases import Chunks
 from ..utils import Conflicts, patch_mimetypes, path_from_uri
@@ -33,8 +34,6 @@ from ._protocol.request import RequestDraft, RetryPolicy
 # only the built-in default hook (which emits "stamina.retry_scheduled" at
 # WARNING) is removed.
 stamina.instrumentation.set_on_retry_hooks([])
-
-MSGPACK_MIME_TYPE = "application/x-msgpack"
 
 
 def raise_for_status(response) -> None:
@@ -393,37 +392,27 @@ def retry_context(context=None, *, on=None):
             context.signal_retry_resolved()
 
 
-# Status codes with which the server reports that patch parameters conflict
-# with the existing array (e.g. would overwrite without `extend=True`).
-PATCH_CONFLICT_STATUS_CODES = (httpx.codes.BAD_REQUEST, httpx.codes.CONFLICT)
-
-
-def patch_conflict_exception(status_code, body):
-    """Translate a patch-conflict response into the exception to raise.
-
-    A 409 (Conflict) maps to `Conflicts`; a 400 (Bad Request) maps to
-    `ValueError`. The server's `detail` message is surfaced as-is: the server
-    phrases it in interface-neutral terms (NB servers up to 0.2.24 phrase it
-    in terms of URL query parameters).
-    """
-    exception_type = Conflicts if status_code == httpx.codes.CONFLICT else ValueError
-    return exception_type(body.get("detail", "Array parameters conflict."))
-
-
 @contextmanager
 def translating_patch_conflicts():
-    """Translate patch-conflict error responses into the exceptions to raise.
+    """Wrap the send of an array-like `patch` request, translating its conflicts.
 
-    Wraps the send of an array-like `patch` request.
+    The server reports that the patch conflicts with the existing array (e.g.
+    it would overwrite without `extend=True`) with a 409 (Conflict), raised
+    here as `Conflicts`, or a 400 (Bad Request), raised as `ValueError`. The
+    message is the server's `detail`, as it is. (Servers up to 0.2.24 phrase
+    it in terms of URL query parameters.)
     """
     try:
         yield
     except ClientError as err:
-        if err.response.status_code in PATCH_CONFLICT_STATUS_CODES:
-            raise patch_conflict_exception(
-                err.response.status_code, err.response.json()
-            ) from err
-        raise
+        status_code = err.response.status_code
+        if status_code not in (httpx.codes.BAD_REQUEST, httpx.codes.CONFLICT):
+            raise
+        exception_type = (
+            Conflicts if status_code == httpx.codes.CONFLICT else ValueError
+        )
+        detail = err.response.json().get("detail", "Array parameters conflict.")
+        raise exception_type(detail) from err
 
 
 def resolve_api_key(uri: httpx.URL, api_key: "str | None") -> "str | None":
@@ -567,24 +556,6 @@ class UnknownStructureFamily(KeyError):
     pass
 
 
-def resolve_export_format(file, format):
-    """Resolve the export format from the target file when not given explicitly.
-
-    The resulting value is interpreted by the server (see
-    `tiled.media_type_registration`), which accepts a media type like
-    "text/csv" or a file extension like "csv" (no dot). When `file` is a
-    path, an unspecified format is inferred from its suffixes; a writeable
-    buffer carries no name to infer from, so the format must be given.
-    """
-    if isinstance(format, str) and format.startswith("."):
-        format = format[1:]  # e.g. ".csv" -> "csv"
-    if format is None:
-        if not isinstance(file, (str, Path)):
-            raise ValueError("format must be specified when file is writeable buffer")
-        format = ".".join(suffix[1:] for suffix in Path(file).suffixes)  # e.g. "csv"
-    return format
-
-
 def export_util(file, format, context, link, params, *, repeated_param=None):
     """
     Download client data in some format and write to a file.
@@ -614,18 +585,25 @@ def export_util(file, format, context, link, params, *, repeated_param=None):
     """
     if "format" in params:
         raise ValueError("params may not include 'format'. Use the format parameter.")
-    format = resolve_export_format(file, format)
-    if repeated_param is not None:
-        params = dict(params)
-        values = params.pop(repeated_param, None)
+    # The server accepts a media type like "text/csv" or a file extension
+    # like "csv" (no dot) as a "format".
+    if isinstance(format, str) and format.startswith("."):
+        format = format[1:]  # e.g. ".csv" -> "csv"
+    if format is None:
+        if not isinstance(file, (str, Path)):
+            # There is no file name to infer the format from.
+            raise ValueError("format must be specified when file is writeable buffer")
+        format = ".".join(suffix[1:] for suffix in Path(file).suffixes)  # e.g. "csv"
+    params = {"format": format, **params}
+    if repeated_param is None:
+        draft = RequestDraft("GET", link, params=params)
+    else:
         draft = RequestDraft.get_or_post(
             link,
             repeated_param=repeated_param,
-            values=values,
-            params={"format": format, **params},
+            values=params.pop(repeated_param, None),
+            params=params,
         )
-    else:
-        draft = RequestDraft("GET", link, params={"format": format, **params})
     content = send_request_draft(context, draft).read()
     if isinstance(file, (str, Path)):
         with open(file, "wb") as buffer:

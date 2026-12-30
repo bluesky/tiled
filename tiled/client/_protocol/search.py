@@ -36,28 +36,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from ...mimetypes import MSGPACK_MIMETYPE
 from ...queries import KeyLookup, queries_to_params
-from .request import RequestDraft, distinct_link
-
-
-def _reject_pagination_params(params: dict[str, Any]) -> dict[str, Any]:
-    """Reject explicitly passed pagination parameters.
-
-    Pagination parameters (`page[offset]`, `page[cursor]`, `page[limit]`)
-    belong to the page link itself: the client constructs only the first
-    page's link and follows the server's `next` links verbatim. Passing one
-    explicitly would override the link (explicit parameters take precedence
-    in the draft's query folding) and desynchronize the pagination position.
-    """
-    for key in params:
-        if key.startswith("page["):
-            raise ValueError(
-                f"Pagination parameter {key!r} may not be passed explicitly; "
-                "pagination belongs to the page link (see `first_page_link` "
-                "and the server-provided `links['next']`)."
-            )
-    return params
+from .request import RequestDraft, distinct_link, draft_request_get_item
 
 
 @dataclass(frozen=True)
@@ -77,7 +57,15 @@ class PaginatedCollectionBuilder:
     fixed_params: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        _reject_pagination_params(self.fixed_params)
+        # A pagination parameter here would override the one in each page
+        # link, and every page would be the same page.
+        for key in self.fixed_params:
+            if key.startswith("page["):
+                raise ValueError(
+                    f"Pagination parameter {key!r} may not be a fixed parameter. "
+                    "Pagination belongs to the page link: see `first_page_link` "
+                    "and the server-provided `links['next']`."
+                )
 
     def first_page_link(self, offset: int, limit: int | None = None) -> str:
         """The link to the first page of the collection, starting at `offset`.
@@ -91,33 +79,19 @@ class PaginatedCollectionBuilder:
             link += f"&page[limit]={limit}"
         return link
 
-    def draft_request_read_page(
-        self, page_link: str, extra_params: dict[str, Any] | None = None
-    ) -> RequestDraft:
+    def draft_request_read_page(self, page_link: str) -> RequestDraft:
         """Draft the request that fetches one page of the collection.
 
         `page_link` is the first page's link (see `first_page_link`) or a
-        server-provided `links["next"]`; its baked pagination query is
-        preserved by the draft's query folding. The fixed parameters are
-        re-applied to every page.
+        server-provided `links["next"]`. The draft keeps the pagination query
+        of the link and adds the fixed parameters.
         """
-        return RequestDraft(
-            "GET",
-            page_link,
-            params={
-                **self.fixed_params,
-                **_reject_pagination_params(extra_params or {}),
-            },
-            headers={"Accept": MSGPACK_MIMETYPE},
-        )
+        return draft_request_get_item(page_link, self.fixed_params)
 
     def draft_request_count(self) -> RequestDraft:
         "Draft the request that counts the collection's entries, exactly."
-        return RequestDraft(
-            "GET",
-            self.link,
-            params={**self.fixed_params, "fields": "count"},
-            headers={"Accept": MSGPACK_MIMETYPE},
+        return draft_request_get_item(
+            self.link, {**self.fixed_params, "fields": "count"}
         )
 
     @staticmethod
@@ -239,17 +213,14 @@ class ChildrenSearchBuilder(PaginatedCollectionBuilder):
 
     def draft_request_count(self) -> RequestDraft:
         "Draft the request that counts the container's (filtered) entries, exactly."
-        return RequestDraft(
-            "GET",
+        return draft_request_get_item(
             self.link,
-            params={**self.fixed_params, "fields": "count", **self.sorting_params},
-            headers={"Accept": MSGPACK_MIMETYPE},
+            {**self.fixed_params, "fields": "count", **self.sorting_params},
         )
 
     def draft_request_read_page(
         self,
         page_link: str,
-        extra_params: dict[str, Any] | None = None,
         *,
         keys_only: bool = False,
         include_data_sources: bool = False,
@@ -258,23 +229,17 @@ class ChildrenSearchBuilder(PaginatedCollectionBuilder):
         """Draft the request that fetches one page of the container's entries.
 
         `page_link` is the first page's link (see `first_page_link`) or a
-        server-provided `links["next"]`; its baked pagination query is
-        preserved by the draft's query folding. With `keys_only`, no attribute
-        fields are requested: only the entry ids are needed. A negative
-        `direction` iterates the entries backwards (reversed sorting).
+        server-provided `links["next"]`. The draft keeps the pagination query
+        of the link. With `keys_only`, no attribute fields are requested: only
+        the entry ids are needed. A negative `direction` iterates the entries
+        backwards (reversed sorting).
         """
-        params = {
-            **self.fixed_params,
-            **self._directed_sorting_params(direction),
-            **_reject_pagination_params(extra_params or {}),
-        }
+        params = {**self.fixed_params, **self._directed_sorting_params(direction)}
         if keys_only:
             params["fields"] = ""
         if include_data_sources:
             params["include_data_sources"] = True
-        return RequestDraft(
-            "GET", page_link, params=params, headers={"Accept": MSGPACK_MIMETYPE}
-        )
+        return draft_request_get_item(page_link, params)
 
     def draft_request_lookup_key(
         self, key: str, *, include_data_sources: bool = False
@@ -293,9 +258,7 @@ class ChildrenSearchBuilder(PaginatedCollectionBuilder):
             params[name] = [*self.fixed_params.get(name, []), *values]
         if include_data_sources:
             params["include_data_sources"] = True
-        return RequestDraft(
-            "GET", self.link, params=params, headers={"Accept": MSGPACK_MIMETYPE}
-        )
+        return draft_request_get_item(self.link, params)
 
     def draft_request_read_distinct(
         self,
@@ -306,15 +269,13 @@ class ChildrenSearchBuilder(PaginatedCollectionBuilder):
         counts: bool,
     ) -> RequestDraft:
         "Draft the request that fetches distinct metadata values, via `/distinct`."
-        return RequestDraft(
-            "GET",
+        return draft_request_get_item(
             distinct_link(self_link),
-            params={
+            {
                 **self.fixed_params,
                 "metadata": metadata_keys,
                 "structure_families": structure_families,
                 "specs": specs,
                 "counts": counts,
             },
-            headers={"Accept": MSGPACK_MIMETYPE},
         )

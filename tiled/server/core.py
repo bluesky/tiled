@@ -124,7 +124,6 @@ def pagination_links(base_url, route, path_parts, page, next_cursor, has_more):
 
     `has_more` tells whether entries follow an offset-based page. It is not
     used when `next_cursor` is given or when the page was requested by cursor.
-    A page with a limit of 0 has no `next` link: it would be the same page.
     """
     path_str = "/".join(quote(part, safe="") for part in path_parts)
     if page.cursor is not None:
@@ -138,16 +137,13 @@ def pagination_links(base_url, route, path_parts, page, next_cursor, has_more):
         "first": f"{base_url}{route}/{path_str}?page[limit]={page.limit}",
         "next": None,
     }
-    if next_cursor is not None:
+    if page.limit == 0:
+        pass  # The next page would be this page again.
+    elif next_cursor is not None:
         links["next"] = (
             f"{base_url}{route}/{path_str}?page[cursor]={next_cursor}&page[limit]={page.limit}"
         )
-    elif (
-        (page.cursor is None)
-        and (page.offset is not None)
-        and has_more
-        and page.limit > 0
-    ):
+    elif (page.cursor is None) and (page.offset is not None) and has_more:
         links["next"] = (
             f"{base_url}{route}/{path_str}?page[offset]={page.offset + page.limit}&page[limit]={page.limit}"
         )

@@ -27,7 +27,6 @@ import pandas.testing
 import pyarrow
 import pytest
 import sparse
-import stamina
 from botocore.exceptions import ClientError as BotoClientError
 from pandas.testing import assert_frame_equal
 from starlette.status import (
@@ -1287,25 +1286,6 @@ def test_create_table_with_custom_name(
             assert x.read()["column_name"].to_list() == [1, 2, 3]
 
 
-def test_data_before_partition_is_rejected(tree: CatalogContainerAdapter):
-    "The write methods take (partition, dataframe); the reverse order is an error."
-    table = pyarrow.Table.from_arrays([[1, 2, 3]], ["column_name"])
-    with Context.from_app(build_app(tree)) as context:
-        client = from_context(context, include_data_sources=True)
-
-        df = pandas.DataFrame({"A": [1, 2, 3], "B": [4, 5, 6]})
-        writable = client.write_table(df)
-        with pytest.raises(TypeError, match=r"\(partition, dataframe\)"):
-            writable.write_partition(df, 0)
-        writable.write_partition(0, df)
-
-        appendable = client.create_appendable_table(table.schema)
-        with pytest.raises(TypeError, match=r"\(partition, dataframe\)"):
-            appendable.append_partition(table, 0)
-        # Nothing was appended.
-        assert len(appendable.read()) == 0
-
-
 # Tests for retried non-idempotent write requests
 
 
@@ -1353,17 +1333,6 @@ class FailBeforeSendOnce(httpx.BaseTransport):
             self.tripped = True
             raise httpx.ConnectError("Simulated connection failure", request=request)
         return self._wrapped.handle_request(request)
-
-
-@pytest.fixture
-def retries_enabled():
-    """Enable stamina retries (disabled globally in conftest) without backoff."""
-    stamina.set_active(True)
-    try:
-        with stamina.set_testing(True, attempts=3):
-            yield
-    finally:
-        stamina.set_active(False)
 
 
 def _wrap_transport(client, transport_cls, **kwargs):

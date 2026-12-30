@@ -61,14 +61,12 @@ def test_sort(client, key, sorted_list):
         by_name = client.sort((key, named))
         assert by_name.sorting == [(key, direction)]
         assert list(by_name) == list(client.sort((key, direction)))
-
-
-def test_sorted_listing_in_several_pages(client):
-    by_letter = client.sort(("letter", 1))
-    expected = list(by_letter)  # one page
+    # A sorted listing in several pages is the same as in one page.
+    by_key = client.sort((key, 1))
+    expected = list(by_key)
     assert len(expected) > 3
-    assert list(by_letter.keys().page_size(3)) == expected
-    assert [key for key, _ in by_letter.items().page_size(3)] == expected
+    assert list(by_key.keys().page_size(3)) == expected
+    assert [key for key, _ in by_key.items().page_size(3)] == expected
 
 
 def test_sort_two_columns(client):

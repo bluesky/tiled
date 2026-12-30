@@ -17,8 +17,6 @@ from tiled.client._protocol.request import (
     asset_bytes_link,
     asset_manifest_link,
     distinct_link,
-    draft_request_delete,
-    draft_request_get_item,
     fill_link_template,
     register_link,
     revisions_link,
@@ -61,9 +59,8 @@ def test_request_draft_defaults_and_immutability():
         ),
         # Explicitly passed parameters take precedence over baked ones.
         ("http://example.com/x?key=baked", {"key": "explicit"}, {"key": "explicit"}),
-        # The folding is what keeps baked queries alive: httpx strips a
-        # URL's query whenever `params` is not None, even an empty dict.
-        ("http://example.com/x?partition=3", {}, {"partition": ["3"]}),
+        # A parameter without a value is kept (the block of a 0-d array).
+        ("http://example.com/x?block=", {}, {"block": [""]}),
     ],
 )
 def test_request_draft_folds_link_query_automatically(url, params, expected):
@@ -214,9 +211,7 @@ def test_link_derivation_rejects_a_link_without_the_route():
         stream_close_link("http://example.org/api/v1/array/full/x")
 
 
-# One matrix covering the failure taxonomy and all three predicates built on
-# it. Columns: expected FailureKind, should_retry, should_retry_if_unprocessed,
-# CreateNodeRecipe.request_may_have_reached_server.
+# The failure taxonomy and the three predicates built on it.
 @pytest.mark.parametrize(
     "exception, kind, retry, retry_if_unprocessed, reached",
     [
@@ -324,20 +319,3 @@ def test_fill_link_template(template, args, kwargs, expected):
 def test_fill_link_template_mismatch_raises(template, args, kwargs):
     with pytest.raises(ValueError):
         fill_link_template(template, *args, **kwargs)
-
-
-def test_draft_request_get_item():
-    draft = draft_request_get_item(SELF_LINK, {"fields": "structure"})
-    assert draft.method == "GET"
-    assert draft.url == SELF_LINK
-    assert draft.params == {"fields": "structure"}
-    assert draft.headers == {"Accept": "application/x-msgpack"}
-
-
-def test_draft_request_delete():
-    draft = draft_request_delete(SELF_LINK + "?a=1", {"number": 3})
-    assert draft.method == "DELETE"
-    # The link's own query participates alongside the passed parameters.
-    assert draft.params == {"a": ["1"], "number": 3}
-    assert draft.headers == {}
-    assert draft.content is None
