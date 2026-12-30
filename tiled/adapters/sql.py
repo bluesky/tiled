@@ -132,6 +132,18 @@ def is_unique_violation(exc: adbc_driver_manager.Error) -> bool:
     return isinstance(exc, adbc_driver_manager.IntegrityError)
 
 
+def index_name(table_name: str, unique: bool = False) -> str:
+    """The name of the index of a table on its datasets and partitions, or of its unique
+    index on the primary key within a dataset.
+
+    The names of indexes are unique in a database, not in a table, so each table needs
+    its own. A digest of the table name keeps them within the 63 bytes of an identifier.
+    """
+    prefix = "unique_ordering_per_dataset" if unique else "dataset_and_partition"
+    digest = hashlib.md5(table_name.encode()).hexdigest()[:16]
+    return f"{prefix}_index_{digest}"
+
+
 class SQLAdapter(Adapter[TableStructure]):
     """SQLAdapter Class
 
@@ -274,23 +286,32 @@ class SQLAdapter(Adapter[TableStructure]):
             with conn.cursor() as cursor:
                 cursor.execute(create_table_statement)
 
-            # Create an index on the dataset_id and partition_id columns to speed up queries.
-            # If there is a primary_key parameter, include it in the index and ensure uniqueness.
-            create_index_statement = (
-                "CREATE INDEX IF NOT EXISTS dataset_and_partition_index "
-                f'ON "{table_name}"(_dataset_id, _partition_id)'
-            )
+            # Index the table, unless it holds rows already: building an index on a
+            # large table takes long, and blocks writes to it meanwhile.
             with conn.cursor() as cursor:
-                cursor.execute(create_index_statement)
-
-            if primary_key:
-                pkey_columns = ", ".join([f'"{col.lower()}"' for col in primary_key])
-                create_unique_index_statement = (
-                    "CREATE UNIQUE INDEX IF NOT EXISTS unique_ordering_per_dataset_index "
-                    f'ON "{table_name}"(_dataset_id, {pkey_columns})'
+                cursor.execute(f'SELECT 1 FROM "{table_name}" LIMIT 1')
+                is_empty = cursor.fetchone() is None
+            if is_empty:
+                # Create an index on the dataset_id and partition_id columns to speed up queries.
+                # If there is a primary_key parameter, include it in the index and ensure uniqueness.
+                create_index_statement = (
+                    f"CREATE INDEX IF NOT EXISTS {index_name(table_name)} "
+                    f'ON "{table_name}"(_dataset_id, _partition_id)'
                 )
                 with conn.cursor() as cursor:
-                    cursor.execute(create_unique_index_statement)
+                    cursor.execute(create_index_statement)
+
+                if primary_key:
+                    pkey_columns = ", ".join(
+                        [f'"{col.lower()}"' for col in primary_key]
+                    )
+                    create_unique_index_statement = (
+                        "CREATE UNIQUE INDEX IF NOT EXISTS "
+                        f"{index_name(table_name, unique=True)} "
+                        f'ON "{table_name}"(_dataset_id, {pkey_columns})'
+                    )
+                    with conn.cursor() as cursor:
+                        cursor.execute(create_unique_index_statement)
 
             # Just once, create a SEQUENCE (or the closest analogue in SQLite) to
             # provide unique dataset_id for each dataset in this database.

@@ -11,6 +11,16 @@ Write the date in place of the "Unreleased" in the case a new version is release
   rows of the table are ordered when it is read. Without it, their order is not
   defined on PostgreSQL.
 
+### Fixed
+
+- Every table in SQL storage gets its own indexes. They were all given the same
+  two index names, which are unique in a database, so that only the first
+  table created with each of them was indexed: reads of the other tables
+  scanned them in full, and the uniqueness of a `primary_key` (as for the
+  chunks of a ragged array) was not enforced in them. A table that already
+  holds rows is not indexed when a dataset is added to it, as building the
+  index would block writes to it; its indexes have to be created separately.
+
 ## v0.2.25 (2026-12-21)
 
 ### Changed

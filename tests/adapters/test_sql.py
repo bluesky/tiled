@@ -1,4 +1,5 @@
 from collections.abc import Callable, Generator
+from contextlib import closing
 from pathlib import Path
 from typing import Any, cast
 
@@ -10,6 +11,7 @@ from tiled.adapters.sql import (
     COLUMN_NAME_PATTERN,
     TABLE_NAME_PATTERN,
     SQLAdapter,
+    index_name,
     is_safe_identifier,
 )
 from tiled.storage import (
@@ -1167,11 +1169,13 @@ def test_primary_key_enforces_uniqueness(
         pytest.xfail(
             "DuckDB ADBC adbc_ingest does not enforce unique index constraints"
         )
+    uri = request.getfixturevalue(data_uri)
+    # Each table has its own index, also when it is not the first one in the database
+    data_source_from_init_storage(
+        uri, 1, _ts_value_schema.empty_table(), {"primary_key": ["ts"]}
+    )
     data_source = data_source_from_init_storage(
-        request.getfixturevalue(data_uri),
-        1,
-        _ts_val_schema.empty_table(),
-        {"primary_key": ["ts"]},
+        uri, 1, _ts_val_schema.empty_table(), {"primary_key": ["ts"]}
     )
     adapter = adapter_from_data_source(data_source)
     adapter.append_partition(0, pa.table({"ts": [10, 20, 30], "val": [1, 2, 3]}))
@@ -1179,6 +1183,17 @@ def test_primary_key_enforces_uniqueness(
     # Attempting to append a duplicate ts value must fail
     with pytest.raises(Exception):
         adapter.append_partition(0, pa.table({"ts": [10], "val": [99]}))
+
+    # A table that holds rows is not indexed when another dataset is added to it:
+    # that would take long, and block writes to the table meanwhile.
+    with closing(adapter.storage.connect()) as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(f"DROP INDEX {index_name(adapter.table_name, unique=True)}")
+        conn.commit()
+    data_source_from_init_storage(
+        uri, 1, _ts_val_schema.empty_table(), {"primary_key": ["ts"]}
+    )
+    adapter.append_partition(0, pa.table({"ts": [10], "val": [99]}))
 
 
 @pytest.mark.parametrize("data_uri", ["sqlite_uri", "duckdb_uri", "postgres_uri"])
