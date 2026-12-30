@@ -11,6 +11,7 @@ from tiled.adapters.sql import (
     COLUMN_NAME_PATTERN,
     TABLE_NAME_PATTERN,
     SQLAdapter,
+    create_missing_indexes,
     index_name,
     is_safe_identifier,
 )
@@ -1194,6 +1195,23 @@ def test_primary_key_enforces_uniqueness(
         uri, 1, _ts_val_schema.empty_table(), {"primary_key": ["ts"]}
     )
     adapter.append_partition(0, pa.table({"ts": [10], "val": [99]}))
+
+    # The unique index can be created once the duplicate is removed.
+    def create_unique_index() -> list[bool]:
+        primary_keys = {adapter.table_name: ["ts"]}
+        return [
+            created
+            for *_, created in create_missing_indexes(adapter.storage, primary_keys)
+        ]
+
+    assert create_unique_index() == [False]
+    with closing(adapter.storage.connect()) as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(f'DELETE FROM "{adapter.table_name}" WHERE val = 99')
+        conn.commit()
+    assert create_unique_index() == [True]
+    with pytest.raises(Exception):
+        adapter.append_partition(0, pa.table({"ts": [10], "val": [99]}))
 
 
 @pytest.mark.parametrize("data_uri", ["sqlite_uri", "duckdb_uri", "postgres_uri"])

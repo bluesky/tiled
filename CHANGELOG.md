@@ -10,6 +10,10 @@ Write the date in place of the "Unreleased" in the case a new version is release
 - `create_appendable_table` accepts `order_by_args`, the columns by which the
   rows of the table are ordered when it is read. Without it, their order is not
   defined on PostgreSQL.
+- `tiled catalog create-storage-indexes` creates the indexes that tables in SQL
+  storage lack. Run it once per SQL storage after upgrading. On PostgreSQL the
+  indexes are built without blocking writes, so the servers can stay up. The
+  server logs a warning at startup while there are tables without indexes.
 
 ### Fixed
 
@@ -19,7 +23,8 @@ Write the date in place of the "Unreleased" in the case a new version is release
   scanned them in full, and the uniqueness of a `primary_key` (as for the
   chunks of a ragged array) was not enforced in them. A table that already
   holds rows is not indexed when a dataset is added to it, as building the
-  index would block writes to it; its indexes have to be created separately.
+  index would block writes to it; `tiled catalog create-storage-indexes` does
+  that.
 
 ## v0.2.25 (2026-12-21)
 

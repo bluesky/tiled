@@ -17,6 +17,7 @@ import pandas.testing
 import pyarrow
 import pytest
 import pytest_asyncio
+import ragged
 import sqlalchemy.exc
 import tifffile
 import xarray
@@ -28,14 +29,16 @@ from sqlalchemy.dialects import sqlite as sqlite_dialect
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import AsyncAdaptedQueuePool, QueuePool, StaticPool
 from starlette.status import HTTP_409_CONFLICT
+from typer.testing import CliRunner
 
 from tiled.access_control.access_policies import DummyAccessPolicy
 from tiled.access_control.protocols import ApprovedAccessTags
 from tiled.adapters.csv import CSVAdapter
 from tiled.adapters.dataframe import ArrayAdapter
+from tiled.adapters.sql import index_name, tables_and_indexes, tables_without_indexes
 from tiled.adapters.tiff import TiffAdapter
 from tiled.adapters.utils import DataNotReadyError, IncompatibleShapeError
-from tiled.catalog import in_memory
+from tiled.catalog import from_uri, in_memory
 from tiled.catalog import orm as catalog_orm
 from tiled.catalog.adapter import (
     CatalogContainerAdapter,
@@ -48,6 +51,7 @@ from tiled.client import Context, from_context
 from tiled.client.register import register
 from tiled.client.utils import ClientError
 from tiled.client.xarray import write_xarray_dataset
+from tiled.commandline._catalog import catalog_app
 from tiled.ndslice import NDSlice
 from tiled.queries import AccessTagsFilter, Eq, Key
 from tiled.server.app import build_app, build_app_from_config
@@ -1093,6 +1097,53 @@ async def test_delete_sql_assets(sql_storage_uri):
         assert len(assets_after_delete) == 1
 
         # Close and dispose the SQL storage
+    storage.dispose()
+
+
+def test_create_storage_indexes(tmp_path, sql_storage_uri, caplog):
+    "Tables created without indexes are reported at startup and indexed by a command."
+    catalog_uri = f"sqlite:///{tmp_path / 'catalog.db'}"
+    storage = cast(SQLStorage, parse_storage(sql_storage_uri))
+
+    def serve():
+        tree = from_uri(
+            catalog_uri, writable_storage=[sql_storage_uri], init_if_not_exists=True
+        )
+        return Context.from_app(build_app(tree))
+
+    with serve() as context:
+        client = from_context(context)
+        table = pyarrow.Table.from_pydict({"a": [1, 2, 3]})
+        client.create_appendable_table(schema=table.schema, key="table")
+        if storage.dialect != "sqlite":  # which cannot store ragged arrays
+            x = client.write_ragged(ragged.array([[1, 2], [3]]), key="ragged")
+            ragged_table_name = x.data_sources()[0].parameters["table_name"]
+    assert "create-storage-indexes" not in caplog.text
+
+    # Tiled 0.2.25 and older left most tables without indexes.
+    with closing(storage.connect()) as conn:
+        tables, indexes = tables_and_indexes(conn, storage.dialect)
+        expected = {index_name(name) for name in tables}
+        if storage.dialect != "sqlite":
+            expected.add(index_name(ragged_table_name, unique=True))
+        assert expected <= indexes
+        with conn.cursor() as cursor:
+            for name in expected:
+                cursor.execute(f"DROP INDEX {name}")
+        conn.commit()
+    assert tables_without_indexes(storage) == sorted(tables)
+
+    with serve():
+        pass
+    assert "create-storage-indexes" in caplog.text
+
+    storage.dispose()  # The command runs in a process of its own.
+    result = CliRunner().invoke(
+        catalog_app, ["create-storage-indexes", catalog_uri, sql_storage_uri]
+    )
+    assert result.exit_code == 0, result.output
+    with closing(storage.connect()) as conn:
+        assert expected <= tables_and_indexes(conn, storage.dialect)[1]
     storage.dispose()
 
 

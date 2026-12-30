@@ -144,6 +144,131 @@ def index_name(table_name: str, unique: bool = False) -> str:
     return f"{prefix}_index_{digest}"
 
 
+def create_index_statements(
+    table_name: str, primary_key: list[str] | None = None, concurrently: bool = False
+) -> dict[str, str]:
+    """Map the name of each index that a table should have to the statement creating it.
+
+    Every table is indexed on its datasets and partitions, to speed up queries. A table
+    with a primary key also has a unique index on the primary key within a dataset.
+    PostgreSQL can build an index concurrently, without blocking writes to the table.
+    """
+    how = "CONCURRENTLY " if concurrently else ""
+    name = index_name(table_name)
+    statements = {
+        name: f"CREATE INDEX {how}IF NOT EXISTS {name} "
+        f'ON "{table_name}"(_dataset_id, _partition_id)'
+    }
+    if primary_key:
+        name = index_name(table_name, unique=True)
+        pkey_columns = ", ".join([f'"{col.lower()}"' for col in primary_key])
+        statements[name] = (
+            f"CREATE UNIQUE INDEX {how}IF NOT EXISTS {name} "
+            f'ON "{table_name}"(_dataset_id, {pkey_columns})'
+        )
+    return statements
+
+
+def tables_and_indexes(
+    conn: adbc_driver_manager.dbapi.Connection, dialect: str
+) -> tuple[set[str], set[str]]:
+    "The names of the tables that hold datasets, and of the usable indexes, in a database."
+    if dialect == "sqlite":
+        tables_query = (
+            "SELECT m.name FROM sqlite_master m JOIN pragma_table_info(m.name) c "
+            "WHERE m.type = 'table' AND c.name = '_dataset_id'"
+        )
+        indexes_query = "SELECT name FROM sqlite_master WHERE type = 'index'"
+    else:
+        tables_query = (
+            "SELECT table_name FROM information_schema.columns "
+            "WHERE column_name = '_dataset_id' AND table_schema = current_schema()"
+        )
+        if dialect == "duckdb":
+            indexes_query = "SELECT index_name FROM duckdb_indexes()"
+        else:
+            # A concurrent build that failed leaves an invalid index behind.
+            indexes_query = (
+                "SELECT c.relname FROM pg_index i "
+                "JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indisvalid"
+            )
+    names = []
+    for query in (tables_query, indexes_query):
+        with conn.cursor() as cursor:
+            cursor.execute(query)
+            names.append({name for (name,) in cursor.fetchall()})
+    return names[0], names[1]
+
+
+def tables_without_indexes(storage: SQLStorage) -> list[str]:
+    "The names of the tables in a storage that lack the index on datasets and partitions."
+    with closing(storage.connect()) as conn:
+        tables, indexes = tables_and_indexes(conn, storage.dialect)
+    return sorted(table for table in tables if index_name(table) not in indexes)
+
+
+def create_missing_indexes(
+    storage: SQLStorage, primary_keys: dict[str, list[str] | None]
+) -> Iterator[tuple[str, str, bool]]:
+    """Create the indexes that the tables in a storage lack.
+
+    A table is indexed when it is created. This is for tables that were created by
+    Tiled 0.2.25 or older, where one table in the database got each index and the
+    others got none. Those two indexes are dropped at the end.
+
+    Parameters
+    ----------
+    storage : SQLStorage
+    primary_keys : the primary key, if any, of each table, by table name. Tables that
+        are not in the storage are skipped.
+
+    Yields
+    ------
+    The name of a table, the name of an index it lacked, and whether the index was
+    created. A unique index cannot be created on a table that holds duplicates.
+    """
+    concurrently = storage.dialect == "postgresql"
+    how = "CONCURRENTLY " if concurrently else ""
+    with closing(storage.connect()) as conn:
+
+        def execute(statement: str) -> None:
+            with conn.cursor() as cursor:
+                cursor.execute(statement)
+
+        tables, indexes = tables_and_indexes(conn, storage.dialect)
+        conn.commit()
+        # Building an index concurrently cannot run in a transaction.
+        conn.adbc_connection.set_autocommit(True)
+        try:
+            for table_name in sorted(tables & primary_keys.keys()):
+                statements = create_index_statements(
+                    table_name, primary_keys[table_name], concurrently
+                )
+                for name, statement in statements.items():
+                    if name in indexes:
+                        continue
+                    execute(f"DROP INDEX {how}IF EXISTS {name}")  # if invalid
+                    try:
+                        execute(statement)
+                    except adbc_driver_manager.Error as exc:
+                        # DuckDB does not set an SQLSTATE.
+                        if not (
+                            is_unique_violation(exc) or "Constraint Error" in str(exc)
+                        ):
+                            raise
+                        execute(f"DROP INDEX {how}IF EXISTS {name}")
+                        yield table_name, name, False
+                    else:
+                        yield table_name, name, True
+            for name in (
+                "dataset_and_partition_index",
+                "unique_ordering_per_dataset_index",
+            ):
+                execute(f"DROP INDEX {how}IF EXISTS {name}")
+        finally:
+            conn.adbc_connection.set_autocommit(False)
+
+
 class SQLAdapter(Adapter[TableStructure]):
     """SQLAdapter Class
 
@@ -292,26 +417,11 @@ class SQLAdapter(Adapter[TableStructure]):
                 cursor.execute(f'SELECT 1 FROM "{table_name}" LIMIT 1')
                 is_empty = cursor.fetchone() is None
             if is_empty:
-                # Create an index on the dataset_id and partition_id columns to speed up queries.
-                # If there is a primary_key parameter, include it in the index and ensure uniqueness.
-                create_index_statement = (
-                    f"CREATE INDEX IF NOT EXISTS {index_name(table_name)} "
-                    f'ON "{table_name}"(_dataset_id, _partition_id)'
-                )
-                with conn.cursor() as cursor:
-                    cursor.execute(create_index_statement)
-
-                if primary_key:
-                    pkey_columns = ", ".join(
-                        [f'"{col.lower()}"' for col in primary_key]
-                    )
-                    create_unique_index_statement = (
-                        "CREATE UNIQUE INDEX IF NOT EXISTS "
-                        f"{index_name(table_name, unique=True)} "
-                        f'ON "{table_name}"(_dataset_id, {pkey_columns})'
-                    )
+                for statement in create_index_statements(
+                    table_name, primary_key
+                ).values():
                     with conn.cursor() as cursor:
-                        cursor.execute(create_unique_index_statement)
+                        cursor.execute(statement)
 
             # Just once, create a SEQUENCE (or the closest analogue in SQLite) to
             # provide unique dataset_id for each dataset in this database.

@@ -125,3 +125,73 @@ def downgrade_database(
 
     asyncio.run(do_setup())
     downgrade(ALEMBIC_INI_TEMPLATE_PATH, ALEMBIC_DIR, database_uri, revision)
+
+
+@catalog_app.command("create-storage-indexes")
+def create_storage_indexes(
+    database_uri: str = typer.Argument(..., help="The URI of the catalog database"),
+    storage_uri: str = typer.Argument(
+        ..., help="The URI of the SQL storage database, with credentials"
+    ),
+):
+    """
+    Create the indexes that tables in SQL storage lack.
+
+    Tables created by Tiled 0.2.25 or older may lack indexes, which makes reading
+    them slow and lets duplicate rows in. Run this once per SQL storage, after all
+    servers have been upgraded. It can run while the servers are running: on
+    PostgreSQL the indexes are built without blocking writes.
+    """
+    import asyncio
+
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from ..adapters.sql import create_missing_indexes
+    from ..catalog.orm import DataSource
+    from ..mimetypes import RAGGED_SQL_MIMETYPE, TILED_SQL_TABLE_MIMETYPE
+    from ..storage import parse_storage
+    from ..utils import ensure_specified_sql_driver
+
+    async def read_primary_keys():
+        # Only the catalog knows the primary key of a table.
+        engine = create_async_engine(ensure_specified_sql_driver(database_uri))
+        async with engine.connect() as conn:
+            rows = await conn.execute(
+                select(
+                    DataSource.mimetype,
+                    DataSource.parameters["table_name"].as_string(),
+                    DataSource.parameters["primary_key"].as_json(),
+                )
+                .where(
+                    DataSource.mimetype.in_(
+                        [TILED_SQL_TABLE_MIMETYPE, RAGGED_SQL_MIMETYPE]
+                    )
+                )
+                .distinct()
+            )
+            primary_keys = {}
+            for mimetype, table_name, primary_key in rows:
+                if mimetype == RAGGED_SQL_MIMETYPE:
+                    primary_key = ["chunk_index"]
+                primary_keys[table_name] = primary_keys.get(table_name) or primary_key
+        await engine.dispose()
+        return primary_keys
+
+    primary_keys = asyncio.run(read_primary_keys())
+    storage = parse_storage(storage_uri)
+    has_duplicates = []
+    for table_name, name, created in create_missing_indexes(storage, primary_keys):
+        if created:
+            typer.echo(f"Created index {name} on table {table_name}.", err=True)
+        else:
+            has_duplicates.append(table_name)
+    storage.dispose()
+    if has_duplicates:
+        typer.echo(
+            "These tables hold rows with the same primary key in one dataset, so "
+            "their unique index was not created. Remove the duplicates and run "
+            f"this again: {', '.join(has_duplicates)}",
+            err=True,
+        )
+        raise typer.Exit(1)
