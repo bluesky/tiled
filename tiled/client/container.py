@@ -1337,10 +1337,10 @@ class Container(BaseClient, collections.abc.Mapping, IndexersMixin):
             Optionally provide a name for the SQL table this should be stored in.
             By default a name unique to the schema will be chosen.
         order_by_args : list of dict, optional
-            The columns to order the rows by when they are read, each as
-            `{"column": name, "direction": "asc" or "desc"}`. By default the order of
-            the rows is not defined: a database does not keep the order in which
-            they were appended.
+            Columns to sort the rows by on read, for example
+            `[{"column": "time", "direction": "asc"}]`. The direction is "asc" or
+            "desc". Without this, rows may come back in any order, not
+            necessarily the order they were appended in.
 
         See Also
         --------

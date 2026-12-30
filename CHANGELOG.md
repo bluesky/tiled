@@ -7,24 +7,21 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 ### Added
 
-- `create_appendable_table` accepts `order_by_args`, the columns by which the
-  rows of the table are ordered when it is read. Without it, their order is not
-  defined on PostgreSQL.
-- `tiled catalog create-storage-indexes` creates the indexes that tables in SQL
-  storage lack. Run it once per SQL storage after upgrading. On PostgreSQL the
-  indexes are built without blocking writes, so the servers can stay up. The
-  server logs a warning at startup while there are tables without indexes.
+- `create_appendable_table` accepts `order_by_args`, which specify the columns to sort the
+  rows by on read. Without it, PostgreSQL may return the rows in any order.
+- `tiled storage create-missing-indexes` creates the missing indexes on
+  existing tables in SQL storage. Run it once for each SQL storage after
+  upgrading. On PostgreSQL the servers can keep running, because the indexes
+  are built without blocking writes. Until it has been run, the server logs a
+  warning at startup that lists the tables without indexes. The command and
+  the warning are temporary and may be removed in a future release.
 
 ### Fixed
 
-- Every table in SQL storage gets its own indexes. They were all given the same
-  two index names, which are unique in a database, so that only the first
-  table created with each of them was indexed: reads of the other tables
-  scanned them in full, and the uniqueness of a `primary_key` (as for the
-  chunks of a ragged array) was not enforced in them. A table that already
-  holds rows is not indexed when a dataset is added to it, as building the
-  index would block writes to it; `tiled catalog create-storage-indexes` does
-  that.
+- Each table in SQL storage now gets its own indexes. Before, all tables used
+  the same two index names. Index names are unique in a database, so only one
+  table got each index. Reads of the other tables scanned the whole table, and
+  they accepted duplicates of a `primary_key` (e.g., the chunks of a ragged array).
 
 ## v0.2.25 (2026-12-21)
 

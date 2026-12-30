@@ -441,8 +441,8 @@ class Context:
                 continue
             if tables:
                 logger.warning(
-                    "%d tables in %r have no indexes, which makes reading them slow. "
-                    "Create them with `tiled catalog create-storage-indexes`. "
+                    "%d tables in %r have no indexes, so reading them is slow. "
+                    "Run `tiled storage create-missing-indexes` to create them. "
                     "Tables: %s",
                     len(tables),
                     storage,

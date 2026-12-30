@@ -1171,7 +1171,7 @@ def test_primary_key_enforces_uniqueness(
             "DuckDB ADBC adbc_ingest does not enforce unique index constraints"
         )
     uri = request.getfixturevalue(data_uri)
-    # Each table has its own index, also when it is not the first one in the database
+    # The second table in the database gets its own unique index too.
     data_source_from_init_storage(
         uri, 1, _ts_value_schema.empty_table(), {"primary_key": ["ts"]}
     )
@@ -1185,31 +1185,27 @@ def test_primary_key_enforces_uniqueness(
     with pytest.raises(Exception):
         adapter.append_partition(0, pa.table({"ts": [10], "val": [99]}))
 
-    # A table that holds rows is not indexed when another dataset is added to it:
-    # that would take long, and block writes to the table meanwhile.
+    # init_storage does not index a table that already has rows.
+    name = index_name(adapter.table_name, unique=True)
     with closing(adapter.storage.connect()) as conn:
         with conn.cursor() as cursor:
-            cursor.execute(f"DROP INDEX {index_name(adapter.table_name, unique=True)}")
+            cursor.execute(f"DROP INDEX {name}")
         conn.commit()
     data_source_from_init_storage(
         uri, 1, _ts_val_schema.empty_table(), {"primary_key": ["ts"]}
     )
     adapter.append_partition(0, pa.table({"ts": [10], "val": [99]}))
 
-    # The unique index can be created once the duplicate is removed.
-    def create_unique_index() -> list[bool]:
-        primary_keys = {adapter.table_name: ["ts"]}
-        return [
-            created
-            for *_, created in create_missing_indexes(adapter.storage, primary_keys)
+    # create_missing_indexes builds the unique index once the duplicate is gone.
+    primary_keys = {adapter.table_name: ["ts"]}
+    for created in (False, True):
+        assert list(create_missing_indexes(adapter.storage, primary_keys)) == [
+            (adapter.table_name, name, created)
         ]
-
-    assert create_unique_index() == [False]
-    with closing(adapter.storage.connect()) as conn:
-        with conn.cursor() as cursor:
-            cursor.execute(f'DELETE FROM "{adapter.table_name}" WHERE val = 99')
-        conn.commit()
-    assert create_unique_index() == [True]
+        with closing(adapter.storage.connect()) as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(f'DELETE FROM "{adapter.table_name}" WHERE val = 99')
+            conn.commit()
     with pytest.raises(Exception):
         adapter.append_partition(0, pa.table({"ts": [10], "val": [99]}))
 

@@ -536,7 +536,7 @@ def test_write_two_appendable_tables(client_for_writing):
     tab2_client = z.create_appendable_table(schema=tab2.schema, key="table2")
     tab1_client.append_partition(0, tab1)
     tab2_client.append_partition(0, tab2)
-    # The rows are read in the order asked for when the table was created
+    # Rows come back in the order set by order_by_args.
     assert z.base["table1"].read()["A"].tolist() == [3, 2, 1]
     assert z.base["table2"].read() is not None
 
