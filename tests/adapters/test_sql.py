@@ -1,4 +1,5 @@
 from collections.abc import Callable, Generator
+from contextlib import closing
 from pathlib import Path
 from typing import Any, cast
 
@@ -10,6 +11,8 @@ from tiled.adapters.sql import (
     COLUMN_NAME_PATTERN,
     TABLE_NAME_PATTERN,
     SQLAdapter,
+    create_missing_indexes,
+    index_name,
     is_safe_identifier,
 )
 from tiled.storage import (
@@ -1167,16 +1170,42 @@ def test_primary_key_enforces_uniqueness(
         pytest.xfail(
             "DuckDB ADBC adbc_ingest does not enforce unique index constraints"
         )
+    uri = request.getfixturevalue(data_uri)
+    # The second table in the database gets its own unique index too.
+    data_source_from_init_storage(
+        uri, 1, _ts_value_schema.empty_table(), {"primary_key": ["ts"]}
+    )
     data_source = data_source_from_init_storage(
-        request.getfixturevalue(data_uri),
-        1,
-        _ts_val_schema.empty_table(),
-        {"primary_key": ["ts"]},
+        uri, 1, _ts_val_schema.empty_table(), {"primary_key": ["ts"]}
     )
     adapter = adapter_from_data_source(data_source)
     adapter.append_partition(0, pa.table({"ts": [10, 20, 30], "val": [1, 2, 3]}))
 
     # Attempting to append a duplicate ts value must fail
+    with pytest.raises(Exception):
+        adapter.append_partition(0, pa.table({"ts": [10], "val": [99]}))
+
+    # init_storage does not index a table that already has rows.
+    name = index_name(adapter.table_name, unique=True)
+    with closing(adapter.storage.connect()) as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(f"DROP INDEX {name}")
+        conn.commit()
+    data_source_from_init_storage(
+        uri, 1, _ts_val_schema.empty_table(), {"primary_key": ["ts"]}
+    )
+    adapter.append_partition(0, pa.table({"ts": [10], "val": [99]}))
+
+    # create_missing_indexes builds the unique index once the duplicate is gone.
+    primary_keys = {adapter.table_name: ["ts"]}
+    for created in (False, True):
+        assert list(create_missing_indexes(adapter.storage, primary_keys)) == [
+            (adapter.table_name, name, created)
+        ]
+        with closing(adapter.storage.connect()) as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(f'DELETE FROM "{adapter.table_name}" WHERE val = 99')
+            conn.commit()
     with pytest.raises(Exception):
         adapter.append_partition(0, pa.table({"ts": [10], "val": [99]}))
 

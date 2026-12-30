@@ -426,6 +426,28 @@ class Context:
             await self.webhook_dispatcher.startup()
 
         self._acquire_storage()
+        await anyio.to_thread.run_sync(self._warn_about_tables_without_indexes)
+
+    def _warn_about_tables_without_indexes(self):
+        from ..adapters.sql import tables_without_indexes
+
+        for storage in self.writable_storage.values():
+            if not isinstance(storage, SQLStorage):
+                continue
+            try:
+                tables = tables_without_indexes(storage)
+            except Exception:
+                logger.exception("Could not check the indexes of %r", storage)
+                continue
+            if tables:
+                logger.warning(
+                    "%d tables in %r have no indexes, so reading them is slow. "
+                    "Run `tiled storage create-missing-indexes` to create them. "
+                    "Tables: %s",
+                    len(tables),
+                    storage,
+                    ", ".join(tables),
+                )
 
     def _acquire_storage(self):
         "Take a reference to each storage; see release_storage."

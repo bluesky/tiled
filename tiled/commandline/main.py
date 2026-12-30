@@ -34,12 +34,14 @@ from ._catalog import catalog_app  # noqa: E402
 from ._profile import profile_app  # noqa: E402
 from ._register import register  # noqa: E402
 from ._serve import serve_app  # noqa: E402
+from ._storage import storage_app  # noqa: E402
 from ._utils import get_context, get_profile  # noqa E402
 
 cli_app.add_typer(
     catalog_app, name="catalog", help="Manage a catalog of data to be served by Tiled."
 )
 cli_app.add_typer(serve_app, name="serve", help="Launch a Tiled server.")
+cli_app.add_typer(storage_app, name="storage", help="Manage SQL storage.")
 cli_app.add_typer(
     profile_app, name="profile", help="Examine Tiled 'profiles' (client-side config)."
 )

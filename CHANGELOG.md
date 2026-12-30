@@ -3,6 +3,26 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `create_appendable_table` accepts `order_by_args`, which specify the columns to sort the
+  rows by on read. Without it, PostgreSQL may return the rows in any order.
+- `tiled storage create-missing-indexes` creates the missing indexes on
+  existing tables in SQL storage. Run it once for each SQL storage after
+  upgrading. On PostgreSQL the servers can keep running, because the indexes
+  are built without blocking writes. Until it has been run, the server logs a
+  warning at startup that lists the tables without indexes. The command and
+  the warning are temporary and may be removed in a future release.
+
+### Fixed
+
+- Each table in SQL storage now gets its own indexes. Before, all tables used
+  the same two index names. Index names are unique in a database, so only one
+  table got each index. Reads of the other tables scanned the whole table, and
+  they accepted duplicates of a `primary_key` (e.g., the chunks of a ragged array).
+
 ## v0.2.25 (2026-12-21)
 
 ### Changed

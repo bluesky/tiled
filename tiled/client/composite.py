@@ -325,6 +325,7 @@ class CompositeClient(Container):
         specs=None,
         access_tags=None,
         table_name: str | None = None,
+        order_by_args: list[dict[str, str]] | None = None,
     ):
         if set(self.keys()).intersection(schema.names):
             raise ValueError(
@@ -339,4 +340,5 @@ class CompositeClient(Container):
             specs=specs,
             access_tags=access_tags,
             table_name=table_name,
+            order_by_args=order_by_args,
         )

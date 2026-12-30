@@ -528,11 +528,16 @@ def test_write_two_appendable_tables(client_for_writing):
     tab1 = pyarrow.Table.from_pydict({"A": [1, 2, 3], "B": [4, 5, 6]})
     tab2 = pyarrow.Table.from_pydict({"C": [1, 2], "D": [3, 4], "E": [5, 6]})
     z = client_for_writing.create_container(key="z", specs=["composite"])
-    tab1_client = z.create_appendable_table(schema=tab1.schema, key="table1")
+    tab1_client = z.create_appendable_table(
+        schema=tab1.schema,
+        key="table1",
+        order_by_args=[{"column": "A", "direction": "desc"}],
+    )
     tab2_client = z.create_appendable_table(schema=tab2.schema, key="table2")
     tab1_client.append_partition(0, tab1)
     tab2_client.append_partition(0, tab2)
-    assert z.base["table1"].read() is not None
+    # Rows come back in the order set by order_by_args.
+    assert z.base["table1"].read()["A"].tolist() == [3, 2, 1]
     assert z.base["table2"].read() is not None
 
 
