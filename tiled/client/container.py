@@ -152,6 +152,43 @@ class CommonContainer(CommonBaseClient):
         """
         return self.new_variation(sorting=sorting)
 
+    @property
+    def _inlined_contents(self) -> "dict[str, Any] | None":
+        """The entries that the server sent in-line with this node, if any.
+
+        The server may send a container's contents in-line, with the
+        implication that they are not expected to be dynamic. This is how an
+        xarray dataset is navigated without a request per variable.
+        """
+        return self.item["attributes"]["structure"]["contents"]
+
+    def _may_serve_from_inlined_contents(self) -> bool:
+        "Whether the in-lined contents can be listed in place of the entries."
+        return ChildrenSearchBuilder.may_serve_from_inlined_contents(
+            self._inlined_contents, self._queries, self._sorting
+        )
+
+    def _deep_search_parameters(
+        self, queries: Iterable[Any], max_depth: "int | None"
+    ) -> "dict[str, Any]":
+        "The arguments of the results of a deep search of this node."
+        if not queries:
+            raise TypeError("search_deep() requires at least one query")
+        if "search_deep" not in self.item["links"]:
+            raise NotImplementedError("This server does not support deep search.")
+        return dict(
+            context=self.context,
+            link=self.item["links"]["search_deep"],
+            structure_clients=self.structure_clients,
+            queries=queries,
+            max_depth=max_depth,
+            include_data_sources=self._include_data_sources,
+            # The server reports `ancestors` relative to the true root, like
+            # every other endpoint. Strip this node's own path, so that the
+            # keys of the results are relative to the searched node.
+            root_path_parts=[part for part in self.path_parts if part],
+        )
+
     def _adopt_if_matching(self, create_recipe: CreateNodeRecipe, existing: Any) -> Any:
         """Decide whether an existing node is adoptable as the result of a create.
 
@@ -258,8 +295,7 @@ class Container(CommonContainer, BaseClient, collections.abc.Mapping, IndexersMi
         # implication that the contents are not expected to be dynamic. Used the
         # count provided in the structure. The in-lined contents are not
         # filtered, so the count of search results comes from the server.
-        contents = self.item["attributes"]["structure"]["contents"]
-        if contents and not self._queries:
+        if (contents := self._inlined_contents) and not self._queries:
             return len(contents)
 
         if (length := self._length_from_cache()) is not None:
@@ -342,7 +378,7 @@ class Container(CommonContainer, BaseClient, collections.abc.Mapping, IndexersMi
             # to the node of interest without downloading information about
             # intermediate parents.
             for i, key in enumerate(keys):
-                item = (self.item["attributes"]["structure"]["contents"] or {}).get(key)
+                item = (self._inlined_contents or {}).get(key)
                 if item is not None and not _ignore_inlined_contents:
                     # The item was inlined, and we should return it as is
                     result = client_for_item(
@@ -416,91 +452,62 @@ class Container(CommonContainer, BaseClient, collections.abc.Mapping, IndexersMi
 
         return self
 
-    # The following two methods are used by keys(), values(), items().
+    # The following methods are used by keys(), values(), items().
+
+    def _entries_slice(
+        self, start, stop, direction, page_size, keys_only, _ignore_inlined_contents
+    ):
+        "Iterate over the (key, item) pairs of a slice of the entries."
+        # If the contents of this node were provided in-line, and we don't need
+        # to apply any filtering or sorting, we can slice the in-lined data
+        # without fetching anything from the server.
+        if self._may_serve_from_inlined_contents() and not _ignore_inlined_contents:
+            entries = list(self._inlined_contents.items())
+            if direction < 0:
+                entries.reverse()
+            return (yield from entries[start:stop])
+        assert start >= 0
+        assert (stop is None) or (stop >= 0)
+        next_page_url = self._children_search_builder.first_page_link(start, page_size)
+        item_counter = itertools.count(start)
+        while next_page_url is not None:
+            draft = self._children_search_builder.draft_request_read_page(
+                next_page_url,
+                keys_only=keys_only,
+                include_data_sources=not keys_only and self._include_data_sources,
+                direction=direction,
+            )
+            content = self._send(draft).json()
+            self._cache_length_hint(ChildrenSearchBuilder.parse_response_count(content))
+            for item in content["data"]:
+                yield item["id"], item
+                if stop is not None and next(item_counter) == stop - 1:
+                    return
+            next_page_url = content["links"]["next"]
 
     def _keys_slice(
         self, start, stop, direction, page_size=None, *, _ignore_inlined_contents=False
     ):
-        # If the contents of this node was provided in-line, and we don't need
-        # to apply any filtering or sorting, we can slice the in-lined data
-        # without fetching anything from the server.
-        contents = self.item["attributes"]["structure"]["contents"]
-        if ChildrenSearchBuilder.may_serve_from_inlined_contents(
-            contents, self._queries, self.sorting
-        ) and (not _ignore_inlined_contents):
-            keys = list(contents)
-            if direction < 0:
-                keys = list(reversed(keys))
-            return (yield from keys[start:stop])
-        assert start >= 0
-        assert (stop is None) or (stop >= 0)
-        next_page_url = self._children_search_builder.first_page_link(start, page_size)
-        item_counter = itertools.count(start)
-        while next_page_url is not None:
-            draft = self._children_search_builder.draft_request_read_page(
-                next_page_url,
-                keys_only=True,
-                direction=direction,
-            )
-            content = self._send(draft).json()
-            self._cache_length_hint(ChildrenSearchBuilder.parse_response_count(content))
-            for item in content["data"]:
-                yield item["id"]
-                if stop is not None and next(item_counter) == stop - 1:
-                    return
-            next_page_url = content["links"]["next"]
+        for key, _item in self._entries_slice(
+            start, stop, direction, page_size, True, _ignore_inlined_contents
+        ):
+            yield key
 
     def _items_slice(
         self, start, stop, direction, page_size=None, *, _ignore_inlined_contents=False
     ):
-        # If the contents of this node were provided in-line, and we don't need
-        # to apply any filtering or sorting, we can slice the in-lined data
-        # without fetching anything from the server.
-        contents = self.item["attributes"]["structure"]["contents"]
-        if ChildrenSearchBuilder.may_serve_from_inlined_contents(
-            contents, self._queries, self.sorting
-        ) and (not _ignore_inlined_contents):
-            items = list(contents.items())
-            if direction < 0:
-                items = list(reversed(items))
-            for key, item in items[start:stop]:
-                yield (
-                    key,
-                    client_for_item(
-                        self.context,
-                        self.structure_clients,
-                        item,
-                        include_data_sources=self._include_data_sources,
-                    ),
-                )
-            return
-        assert start >= 0
-        assert (stop is None) or (stop >= 0)
-        next_page_url = self._children_search_builder.first_page_link(start, page_size)
-        item_counter = itertools.count(start)
-        while next_page_url is not None:
-            draft = self._children_search_builder.draft_request_read_page(
-                next_page_url,
-                keys_only=False,
-                include_data_sources=self._include_data_sources,
-                direction=direction,
+        for key, item in self._entries_slice(
+            start, stop, direction, page_size, False, _ignore_inlined_contents
+        ):
+            yield (
+                key,
+                client_for_item(
+                    self.context,
+                    self.structure_clients,
+                    item,
+                    include_data_sources=self._include_data_sources,
+                ),
             )
-            content = self._send(draft).json()
-            self._cache_length_hint(ChildrenSearchBuilder.parse_response_count(content))
-            for item in content["data"]:
-                key = item["id"]
-                yield (
-                    key,
-                    client_for_item(
-                        self.context,
-                        self.structure_clients,
-                        item,
-                        include_data_sources=self._include_data_sources,
-                    ),
-                )
-                if stop is not None and next(item_counter) == stop - 1:
-                    return
-            next_page_url = content["links"]["next"]
 
     def keys(self):
         return KeysView(lambda: len(self), self._keys_slice)
@@ -538,22 +545,7 @@ class Container(CommonContainer, BaseClient, collections.abc.Mapping, IndexersMi
 
         >>> tree.search_deep(Key("sample_id") == "abc123", Key("depth") > 1)
         """
-        if not queries:
-            raise TypeError("search_deep() requires at least one query")
-        if "search_deep" not in self.item["links"]:
-            raise NotImplementedError("This server does not support deep search.")
-        return DeepSearchResults(
-            context=self.context,
-            link=self.item["links"]["search_deep"],
-            structure_clients=self.structure_clients,
-            queries=queries,
-            max_depth=max_depth,
-            include_data_sources=self._include_data_sources,
-            # The server reports `ancestors` relative to the true root, like
-            # every other endpoint; strip this Node's own path so that result
-            # keys/paths stay relative to the root that `search_deep` was called on.
-            root_path_parts=[part for part in self.path_parts if part],
-        )
+        return DeepSearchResults(**self._deep_search_parameters(queries, max_depth))
 
     def distinct(
         self, *metadata_keys, structure_families=False, specs=False, counts=False
@@ -868,23 +860,12 @@ class Container(CommonContainer, BaseClient, collections.abc.Mapping, IndexersMi
         access_tags: List[str], optional
             Server-specific authZ tags in list form, used to confer access to the node.
         """
-        import awkward
+        from ._protocol.awkward import data_source_from_awkward
 
-        from ..structures.awkward import AwkwardStructure
-
-        packed = awkward.to_packed(array)
-        form, length, container = awkward.to_buffers(packed)
-        structure = AwkwardStructure(
-            length=length,
-            form=form.to_dict(),
-        )
+        data_source, container = data_source_from_awkward(array)
         client = self.new(
             StructureFamily.awkward,
-            [
-                DataSource(
-                    structure=structure, structure_family=StructureFamily.awkward
-                ),
-            ],
+            [data_source],
             key=key,
             metadata=metadata,
             specs=specs,
@@ -928,11 +909,9 @@ class Container(CommonContainer, BaseClient, collections.abc.Mapping, IndexersMi
         if not appendable:
             raise NotImplementedError("appendable=False is not yet implemented")
 
-        import numpy
-
         from tiled.structures.ragged import make_ragged_array
 
-        from ._protocol.ragged import data_source_from_ragged
+        from ._protocol.ragged import data_source_from_ragged, split_ragged_blocks
 
         array = make_ragged_array(array)
         data_source = data_source_from_ragged(
@@ -950,10 +929,8 @@ class Container(CommonContainer, BaseClient, collections.abc.Mapping, IndexersMi
         if not client.chunked:
             client.write(array)
         else:
-            divisions = numpy.cumsum((0, *data_source.structure.chunks[0]))
-            starts, stops = divisions[:-1], divisions[1:]
-            for block_id, (start, stop) in enumerate(zip(starts, stops, strict=True)):
-                client.write_block(array[start:stop], block=block_id)
+            for block, rows in split_ragged_blocks(array, data_source.structure):
+                client.write_block(rows, block=block)
         return client
 
     def write_sparse(
@@ -1339,7 +1316,7 @@ class Container(CommonContainer, BaseClient, collections.abc.Mapping, IndexersMi
         )
 
 
-class CommonDeepSearchResults(LengthCacheMixin):
+class CommonDeepSearchResults:
     """Pure state of deep-search results, shared by the sync and async clients.
 
     Holds the encoded queries (and the pages builder they define) and relativizes result
@@ -1379,7 +1356,9 @@ class CommonDeepSearchResults(LengthCacheMixin):
         return full_path[len(self._root_path_parts) :]  # noqa: E203
 
 
-class DeepSearchResults(CommonDeepSearchResults, collections.abc.Mapping):
+class DeepSearchResults(
+    CommonDeepSearchResults, LengthCacheMixin, collections.abc.Mapping
+):
     """Lazy, paginated results of `Container.search_deep(...)`.
 
     Keys are tuples of path segments relative to the Node that the search

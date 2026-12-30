@@ -3,8 +3,6 @@ import functools
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse
 
-import dask
-import dask.dataframe
 import httpx2 as httpx
 
 from ._protocol.node import draft_request_lookup_node
@@ -139,6 +137,8 @@ class _DaskDataFrameClient(CommonDataFrameClient, BaseClient):
 
         Optionally select a subset of the columns.
         """
+        import dask.dataframe
+
         structure = self.structure()
         npartitions = structure.npartitions
         if not (0 <= partition < npartitions):
@@ -168,6 +168,8 @@ class _DaskDataFrameClient(CommonDataFrameClient, BaseClient):
 
         The result will be internally partitioned with dask.
         """
+        import dask.dataframe
+
         structure = self.structure()
         # Build a client-side dask dataframe whose partitions pull from a
         # server-side dask array.
@@ -249,6 +251,7 @@ class _DaskDataFrameClient(CommonDataFrameClient, BaseClient):
             self.context,
             self.item["links"]["full"],
             params=params,
+            repeated_param="column",
         )
 
     def subscribe(

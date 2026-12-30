@@ -35,6 +35,9 @@ from .utils import (
 )
 
 USER_AGENT = f"python-tiled/{tiled_version}"
+# The URI under which an in-process app is addressed. The host is arbitrary:
+# requests never leave the process.
+IN_PROCESS_APP_URI = "http://local-tiled-app/api/v1"
 API_KEY_AUTH_HEADER_PATTERN = re.compile(r"^Apikey (\w+)$")
 # Default cap on simultaneous outgoing HTTP connections and in-flight
 # data-fetch requests.  Keeps spike loads on the server bounded while
@@ -768,7 +771,7 @@ class Context:
         Construct a Context around a FastAPI app. Primarily for testing.
         """
         context = cls(
-            uri="http://local-tiled-app/api/v1" if not uri else uri,
+            uri=uri or IN_PROCESS_APP_URI,
             headers=headers,
             api_key=None,
             cache=cache,

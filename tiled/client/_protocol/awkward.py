@@ -22,6 +22,8 @@ import meteorjson as orjson
 from ...mimetypes import JSON_MIMETYPE, ZIP_MIMETYPE
 from ...serialization.awkward import from_zipped_buffers, to_zipped_buffers
 from ...structures.awkward import AwkwardStructure, project_form
+from ...structures.core import StructureFamily
+from ...structures.data_source import DataSource
 from .request import RequestDraft
 
 
@@ -96,3 +98,18 @@ def draft_request_write_awkward_full(
         headers={"Content-Type": ZIP_MIMETYPE},
         content=bytes(to_zipped_buffers(ZIP_MIMETYPE, components, {})),
     )
+
+
+def data_source_from_awkward(
+    array: Any,
+) -> tuple[DataSource[AwkwardStructure], Any]:
+    """The data source that describes an awkward array upload, and its buffers.
+
+    The buffers are the container to pass to `draft_request_write_awkward_full`.
+    """
+    form, length, container = awkward.to_buffers(awkward.to_packed(array))
+    structure = AwkwardStructure(length=length, form=form.to_dict())
+    data_source = DataSource(
+        structure=structure, structure_family=StructureFamily.awkward
+    )
+    return data_source, container

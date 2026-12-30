@@ -10,14 +10,15 @@ import pytest
 
 from tiled.client._protocol.awkward import (
     AwkwardReadRecipe,
+    data_source_from_awkward,
     draft_request_write_awkward_full,
 )
+from tiled.mimetypes import JSON_MIMETYPE, ZIP_MIMETYPE
 from tiled.structures.awkward import AwkwardStructure
+from tiled.structures.core import StructureFamily
 
 BUFFERS_LINK = "http://localhost:8000/api/v1/awkward/buffers/a/b"
 FULL_LINK = "http://localhost:8000/api/v1/awkward/full/a/b"
-ZIP_MIMETYPE = "application/zip"
-JSON_MIMETYPE = "application/json"
 
 
 def make_array():
@@ -31,8 +32,10 @@ def make_array():
 
 
 def make_structure_and_container(array):
-    form, length, container = awkward.to_buffers(array)
-    return AwkwardStructure(length=length, form=form.to_dict()), container
+    data_source, container = data_source_from_awkward(array)
+    assert isinstance(data_source.structure, AwkwardStructure)
+    assert data_source.structure_family == StructureFamily.awkward
+    return data_source.structure, container
 
 
 def test_for_buffers_full():

@@ -69,9 +69,10 @@ Write the date in place of the "Unreleased" in the case a new version is release
   the canonical constructor, so an array with a structured (record) dtype is
   described field by field and can be written. It was described as an opaque
   void type, which the write rejected.
-- `Container.export` with a long `fields` selection now switches to an
-  equivalent POST when the URL would exceed the client's URL length limit,
-  as table reads already did, instead of sending an over-long URL.
+- `Container.export` with a long `fields` selection, and the `export` of a
+  table with a long `columns` selection, now switch to an equivalent POST
+  when the URL would exceed the client's URL length limit, as table reads
+  already did, instead of sending an over-long URL.
 - The length of a GET URL is estimated with its values percent-encoded and
   its other parameters counted, so a selection of non-ASCII column names
   switches to POST when it should.

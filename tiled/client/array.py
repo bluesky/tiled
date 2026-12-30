@@ -2,8 +2,6 @@ import concurrent.futures
 import math
 from typing import TYPE_CHECKING
 
-import dask
-import dask.array
 import numpy
 from numpy.typing import NDArray
 
@@ -169,6 +167,8 @@ class _DaskArrayClient(CommonArrayClient, BaseClient):
         Optionally, access only a slice *within* this block.
         """
 
+        import dask.array
+
         block, block_slice = NDBlock(block), NDSlice(slice)
         recipe = self._read_block_recipe(block, block_slice)
         return dask.array.from_delayed(
@@ -182,6 +182,8 @@ class _DaskArrayClient(CommonArrayClient, BaseClient):
 
         The array will be internally chunked with dask.
         """
+        import dask.array
+
         array_slice = NDSlice(slice)
         recipe = ArrayReadRecipe.for_full(
             self.item["links"]["full"],

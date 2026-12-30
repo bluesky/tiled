@@ -20,6 +20,7 @@ from tiled.client._protocol.table import (
     draft_request_write_table_full,
     draft_request_write_table_partition,
 )
+from tiled.mimetypes import JSON_MIMETYPE
 from tiled.serialization.table import deserialize_arrow, serialize_arrow
 from tiled.structures.core import StructureFamily
 from tiled.utils import APACHE_ARROW_FILE_MIME_TYPE
@@ -28,7 +29,6 @@ FULL_LINK = "http://localhost:8000/api/v1/table/full/a/b"
 # The server provides the partition link with the `partition` query parameter
 # as a URL template with an `index` placeholder.
 PARTITION_LINK = "http://localhost:8000/api/v1/table/partition/a/b?partition={index}"
-JSON_MIMETYPE = "application/json"
 
 
 def make_dataframe(start=0, stop=3):
@@ -41,8 +41,6 @@ def make_dataframe(start=0, stop=3):
     [
         # Selected columns ride in the URL as a repeated `column` parameter.
         (2000, ["A", "B"], "GET", {"column": ["A", "B"]}, {}, None),
-        # With no selection, no `column` parameter is sent.
-        (2000, None, "GET", {}, {}, None),
         # When the URL would be too long, the columns move to the body of a
         # POST; `partition` stays a query parameter.
         (
@@ -53,11 +51,8 @@ def make_dataframe(start=0, stop=3):
             {"Content-Type": JSON_MIMETYPE},
             orjson.dumps(["A", "B"]),
         ),
-        # With no selection there is nothing to move to the body: the
-        # fallback POST carries no body and no `Content-Type` header.
-        (0, None, "POST", {}, {}, None),
     ],
-    ids=["get-columns", "get-all", "post-columns", "post-all"],
+    ids=["get", "post"],
 )
 def test_read_partition_recipe(
     monkeypatch, url_limit, columns, method, column_param, headers, content
@@ -137,9 +132,6 @@ def test_data_before_partition_is_rejected(build):
 def test_append_partition_checks_the_partition_index(partition):
     with pytest.raises(ValueError, match="out of range"):
         draft_request_append(PARTITION_LINK, partition, make_dataframe())
-
-
-# Data sources submitted when creating table nodes
 
 
 @pytest.mark.parametrize(

@@ -117,9 +117,6 @@ def test_draft_request_write_sparse_block():
     numpy.testing.assert_array_equal(parsed.todense(), coo.todense())
 
 
-# Data source submitted when creating a sparse node
-
-
 def test_data_source_from_coo():
     coords = numpy.array([[2, 5]], dtype="int64")
     data = numpy.array([1.3, 7.5], dtype="float64")

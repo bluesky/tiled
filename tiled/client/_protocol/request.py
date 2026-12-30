@@ -143,19 +143,19 @@ class RequestDraft:
         # Values parsed from the link are lists (`parse_qs` form) while
         # passed values keep their type; httpx accepts both. The dataclass
         # is frozen, so assign through `object.__setattr__`.
-        object.__setattr__(
-            self, "params", {**parse_qs(urlparse(self.url).query), **self.params}
-        )
+        # A parameter without a value (`?block=`) is kept, as httpx keeps it.
+        query = parse_qs(urlparse(self.url).query, keep_blank_values=True)
+        object.__setattr__(self, "params", {**query, **self.params})
 
 
 def draft_request_get_item(
     link: str, params: dict[str, Any] | None = None
 ) -> RequestDraft:
-    """Draft a GET of one item (msgpack-encoded JSON on the wire).
+    """Draft a GET of an item or a page of items (msgpack-encoded JSON on the wire).
 
-    The generic shape of single-item reads in the Tiled API, such as the
-    item describing a node. Operations with more to say have named builders
-    that delegate here.
+    The generic shape of the reads in the Tiled API that return JSON, such
+    as the item describing a node. Operations with more to say have named
+    builders that delegate here.
     """
     return RequestDraft(
         "GET",

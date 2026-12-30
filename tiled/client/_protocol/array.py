@@ -79,7 +79,7 @@ class ArrayReadRecipe:
         sub-result is the result (returned as-is, without a copy).
         """
         if not results:
-            return self.empty()
+            return numpy.empty(self.shape, dtype=self.dtype)
         if len(results) == 1:
             (result,) = results.values()
             return result
@@ -217,14 +217,6 @@ class ArrayReadRecipe:
         and ragged recipes read their decode parameters from the instance.)
         """
         return numpy.frombuffer(content, dtype=dtype).reshape(shape)
-
-    def empty(self) -> NDArray[Any]:
-        """The (empty) result of a read short-circuited client-side.
-
-        An array with 0 in its shape contains no data, so no request is
-        needed (`drafts` is empty).
-        """
-        return numpy.array([], dtype=self.dtype).reshape(self.shape)
 
 
 def draft_request_read_referenced_array(uri: str) -> RequestDraft:

@@ -33,6 +33,17 @@ def deactivate_retries():
     stamina.set_active(False)
 
 
+@pytest.fixture
+def retries_enabled():
+    "Enable HTTP retries (see `deactivate_retries`), without backoff."
+    stamina.set_active(True)
+    try:
+        with stamina.set_testing(True, attempts=3):
+            yield
+    finally:
+        stamina.set_active(False)
+
+
 @pytest.fixture(autouse=True, scope="session")
 def s3_bucket_uri():
     """Provide an S3 endpoint for object-storage tests via TILED_TEST_BUCKET.
