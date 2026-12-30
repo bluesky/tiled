@@ -100,6 +100,8 @@ def test_validators(client):
     metadata_lower, _ = lower_case_dict(metadata_upper)
     result = client.write_table(df, metadata=metadata_upper, specs=["foo"])
     assert result.metadata == metadata_lower
+    # The metadata is stored as the validator returned it.
+    assert client[result.item["id"]].metadata == metadata_lower
     result_df = result.read()
     pd.testing.assert_frame_equal(result_df, df)
 

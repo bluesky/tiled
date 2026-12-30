@@ -55,6 +55,37 @@ def test_from_uri_deprecated_parameters_warn():
             from_uri(unreachable, prompt_for_reauthentication=False)
 
 
+@pytest.mark.parametrize(
+    "uri, api_path, node_path_parts",
+    [
+        ("https://example.com/api/v1/metadata/a/b", "/api/v1", ["a", "b"]),
+        # A node key, or the path that the server is deployed under, may hold
+        # the name of the route.
+        (
+            "https://example.com/api/v1/metadata/a/metadata",
+            "/api/v1",
+            ["a", "metadata"],
+        ),
+        (
+            "https://example.com/metadata-svc/api/v1/metadata/a",
+            "/metadata-svc/api/v1",
+            ["a"],
+        ),
+        ("https://example.com/metadata-svc", "/metadata-svc/api/v1", []),
+    ],
+)
+def test_node_uri_is_split_at_the_metadata_route(
+    monkeypatch, uri, api_path, node_path_parts
+):
+    api_uris = []
+    monkeypatch.setattr(
+        Context, "__init__", lambda self, uri, **kwargs: api_uris.append(uri)
+    )
+    _, actual_node_path_parts = Context.from_any_uri(uri)
+    assert api_uris[0].path == api_path
+    assert actual_node_path_parts == node_path_parts
+
+
 def test_client_version_check(caplog):
     with Context.from_app(build_app(tree)) as context:
         client = from_context(context)

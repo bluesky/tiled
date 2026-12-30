@@ -3,6 +3,19 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A node created with a spec whose validator modifies the metadata stores the
+  metadata as the validator returned it. The response to the create already
+  carried the modified metadata, but the submitted metadata was stored.
+- A slice with a bound of 0, such as `[0:0]` or `[:0]`, is sent to the server
+  as given by the Python client's sparse and ragged reads, block writes and
+  exports. The bound was dropped, so `[0:0]` selected everything.
+- `from_uri` accepts the URI of a server that is deployed under a path that
+  holds the word "metadata", such as `https://example.com/metadata-svc`.
+
 ## v0.2.25 (2026-12-21)
 
 ### Changed

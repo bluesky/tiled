@@ -51,6 +51,8 @@ def test_sparse_single_chunk(client):
     )
     assert numpy.array_equal(actual_via_slice.todense(), a)
     assert numpy.array_equal(actual_via_todense, a)
+    # A bound of 0 is a bound: an empty slice selects nothing.
+    assert sc[0:0].nnz == 0
     assert sc.shape == a.shape
     assert sc.ndim == a.ndim
     assert sc.chunks == tuple((i,) for i in a.shape)
