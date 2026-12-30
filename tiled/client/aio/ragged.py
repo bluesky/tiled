@@ -6,9 +6,7 @@ same protocol layer, returning `ragged.array` objects.
 
 from __future__ import annotations
 
-from typing import Any
-
-import ragged
+from typing import TYPE_CHECKING, Any
 
 from ...structures.core import structure_from_json
 from ...structures.ragged import RaggedCompatibleType
@@ -21,6 +19,9 @@ from .._protocol.ragged import (
 from ..ragged import CommonRaggedClient
 from ..utils import translating_patch_conflicts
 from .base import AsyncBaseClient
+
+if TYPE_CHECKING:
+    import ragged
 
 
 class AsyncRaggedClient(CommonRaggedClient, AsyncBaseClient):

@@ -46,9 +46,8 @@ place of blocking methods, returning in-memory structures (numpy arrays,
 pandas DataFrames, and so on; there is no dask integration):
 
 ```python
-node = await client.lookup(
-    "experiment", "scan_042"
-)  # instead of client["experiment"]["scan_042"]
+# In place of client["experiment", "scan_042"]:
+node = await client.lookup("experiment", "scan_042")
 array = await node.read()
 table = await (await client.lookup("tables", "results")).read(["a", "b"])
 ```
@@ -56,7 +55,8 @@ table = await (await client.lookup("tables", "results")).read(["a", "b"])
 A read that is too large for one request (a large array, a multi-partition
 table) is split into multiple requests and fetched *concurrently*, bounded
 by the connection limit of the client's context. Independent operations can
-be fanned out the same way:
+be run concurrently with `asyncio.gather`. The context still caps the number
+of requests in flight:
 
 ```python
 import asyncio
@@ -109,6 +109,7 @@ it is uploaded, on the event loop's thread. The chunks are computed one by
 one, so a computation that they share is repeated for each; compute such an
 array first. A dask dataframe is not accepted by `write_table`; compute it
 into a pandas DataFrame first.
+
 Metadata updates (`update_metadata`, `patch_metadata`, `replace_metadata`)
 and deletion (`delete`, `delete_contents`) are coroutines with the same
 signatures as their synchronous counterparts.
@@ -128,7 +129,10 @@ The following synchronous-client features are deliberately absent for now, but m
 - pickling (an async client is bound to its event loop; reconnect in the
   target process instead);
 - `register` (file-registration tooling);
-- `from_profile`, and `parent` on a node.
+- `from_profile`, and `parent` on a node;
+- indexing a node (`array[1:3]`, `table["column"]`); use `read(...)`;
+- connection options other than `api_key`, `timeout`, `verify` and
+  `max_connections`.
 
 Some things work differently:
 
@@ -149,22 +153,17 @@ Some things work differently:
   `len(container)` keeps the count for one second, because Python calls it
   implicitly (for example in `list(container)`).
 
-The test `tests/client/test_surface_parity.py` is the ledger of the
-divergences between each client class and its synchronous counterpart. It
-compares the public names of each pair, and the signatures of the methods
-that both have.
-
 ## Concurrency
 
 Every request that a client sends goes through its `AsyncContext`, which caps
 the number of requests in flight (`max_connections`, an argument of
-`from_uri`). The
-client's own fan-outs (split reads, multi-partition tables, chunked uploads)
-use `AsyncContext.gather`. If one request of a fan-out fails, the others are
-cancelled before the error is raised.
+`from_uri`). The client's own fan-outs (split reads, multi-partition tables,
+chunked uploads) use `AsyncContext.gather`. If one request of a fan-out
+fails, the others are cancelled before the error is raised.
 
-A context belongs to the event loop it is used on. An in-process app
-(`from_app`) has one lifespan: connect one context per app.
+Use a context on one event loop only: it cannot move to another loop once it
+has sent a request. An in-process app (`from_app`) has one lifespan: connect
+one context per app.
 
 Requests, responses and retries are reported to the `tiled.client` logger,
 as for the synchronous client (see `tiled.client.show_logs`).

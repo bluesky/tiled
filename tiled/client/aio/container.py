@@ -25,7 +25,6 @@ from .._protocol.node import (
     draft_request_delete_node,
     draft_request_lookup_node,
 )
-from .._protocol.search import ChildrenSearchBuilder
 from ..container import CommonContainer, CommonDeepSearchResults
 from ..utils import (
     ClientError,
@@ -54,20 +53,8 @@ class AsyncContainer(CommonContainer, AsyncBaseClient):
     """
 
     def __repr__(self) -> str:
-        path = "/".join(self.item["attributes"]["ancestors"] + [self.item["id"] or ""])
-        return f"<{type(self).__name__} {path}>"
-
-    def _inlined_contents(self) -> dict[str, Any] | None:
-        """The entries that the server sent in-line with this node, if any.
-
-        The server may send a container's contents in-line, with the
-        implication that they are not expected to be dynamic. This is how
-        an xarray dataset is navigated without a request per variable.
-        """
-        contents: dict[str, Any] | None = self.item["attributes"]["structure"][
-            "contents"
-        ]
-        return contents
+        path = "/".join(part for part in self.path_parts if part)
+        return f"<{type(self).__name__} /{path}>"
 
     async def len(self) -> int:
         """The number of entries, honoring any active queries.
@@ -77,7 +64,7 @@ class AsyncContainer(CommonContainer, AsyncBaseClient):
         entries may be in flight at the same time.
         """
         # Inlined contents are not filtered, so they count only without queries.
-        if (contents := self._inlined_contents()) and not self._queries:
+        if (contents := self._inlined_contents) and not self._queries:
             return len(contents)
         builder = self._children_search_builder
         content = (await self.context.send(builder.draft_request_count())).json()
@@ -95,15 +82,11 @@ class AsyncContainer(CommonContainer, AsyncBaseClient):
         Each page is a list of (key, item) pairs. Inlined contents, when they
         can serve, are one page that costs no request.
         """
-        contents = self._inlined_contents()
-        if contents is not None and (
-            ChildrenSearchBuilder.may_serve_from_inlined_contents(
-                contents, self._queries, self.sorting
-            )
-        ):
+        _check_page_size(page_size)
+        contents = self._inlined_contents
+        if contents is not None and self._may_serve_from_inlined_contents():
             yield list(contents.items())
             return
-        _check_page_size(page_size)
         builder = self._children_search_builder
         next_page_url = builder.first_page_link(0, page_size)
         while next_page_url is not None:
@@ -207,7 +190,7 @@ class AsyncContainer(CommonContainer, AsyncBaseClient):
                 "The key lookup query must never return more than one result."
             )
             (item,) = data
-        elif (item := (self._inlined_contents() or {}).get(head)) is None:
+        elif (item := (self._inlined_contents or {}).get(head)) is None:
             # There are no queries, and the first key is not inlined. Fetch
             # the whole path in one request, without information about the
             # intermediate parents.
@@ -233,22 +216,8 @@ class AsyncContainer(CommonContainer, AsyncBaseClient):
         Returns an `AsyncDeepSearchResults`; see the synchronous
         `Container.search_deep` for semantics and examples.
         """
-        if not queries:
-            raise TypeError("search_deep() requires at least one query")
-        if "search_deep" not in self.item["links"]:
-            raise NotImplementedError("This server does not support deep search.")
         return AsyncDeepSearchResults(
-            context=self.context,
-            link=self.item["links"]["search_deep"],
-            structure_clients=self.structure_clients,
-            queries=queries,
-            max_depth=max_depth,
-            include_data_sources=self._include_data_sources,
-            # The server reports `ancestors` relative to the true root, like
-            # every other endpoint; strip this container's own path so that
-            # result keys stay relative to the container that `search_deep`
-            # was called on.
-            root_path_parts=[part for part in self.path_parts if part],
+            **self._deep_search_parameters(queries, max_depth)
         )
 
     async def distinct(
@@ -464,16 +433,12 @@ class AsyncContainer(CommonContainer, AsyncBaseClient):
 
         See the synchronous `Container.write_awkward` for parameters.
         """
-        import awkward
+        from .._protocol.awkward import data_source_from_awkward
 
-        from ...structures.awkward import AwkwardStructure
-
-        packed = awkward.to_packed(array)
-        form, length, container = awkward.to_buffers(packed)
-        structure = AwkwardStructure(length=length, form=form.to_dict())
+        data_source, container = data_source_from_awkward(array)
         client = await self.new(
             StructureFamily.awkward,
-            [DataSource(structure=structure, structure_family=StructureFamily.awkward)],
+            [data_source],
             key=key,
             metadata=metadata,
             specs=specs,
@@ -535,10 +500,8 @@ class AsyncContainer(CommonContainer, AsyncBaseClient):
         if not appendable:
             raise NotImplementedError("appendable=False is not yet implemented")
 
-        import numpy
-
         from ...structures.ragged import make_ragged_array
-        from .._protocol.ragged import data_source_from_ragged
+        from .._protocol.ragged import data_source_from_ragged, split_ragged_blocks
 
         array = make_ragged_array(array)
         data_source = data_source_from_ragged(
@@ -555,16 +518,11 @@ class AsyncContainer(CommonContainer, AsyncBaseClient):
         if not client.chunked:
             await client.write(array)
         else:
-            # The leftmost dimension of a ragged array is always chunked.
-            row_chunks = data_source.structure.chunks[0]
-            assert row_chunks is not None
-            divisions = numpy.cumsum((0, *row_chunks))
-            starts, stops = divisions[:-1], divisions[1:]
             # The blocks are written sequentially, NOT concurrently: ragged
             # storage is designed for a single producer per dataset, and its
             # SQL backend does not accept concurrent chunk writes.
-            for block_id, (start, stop) in enumerate(zip(starts, stops, strict=True)):
-                await client._write_block(array[start:stop], block_id)
+            for block, rows in split_ragged_blocks(array, data_source.structure):
+                await client._write_block(rows, block)
         return client
 
     async def write_table(

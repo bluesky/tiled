@@ -11,6 +11,7 @@ The two flavors connect to separate servers (see conftest), so a key only
 has to be unique within this module.
 """
 
+import dataclasses
 import inspect
 
 import numpy
@@ -19,6 +20,8 @@ import pandas.testing
 import pytest
 
 from tiled.queries import Key
+from tiled.structures.data_source import DataSource
+from tiled.structures.table import TableStructure
 from tiled.utils import Conflicts
 
 # The app fixture is shared per module, so every test must use the
@@ -50,8 +53,9 @@ def flavor(request):
 
 
 @pytest.fixture
-def client(flavor, sync_client, aclient):
-    return {"sync": sync_client, "aio": aclient}[flavor]
+def client(flavor, request):
+    # Only the client of this flavor is set up.
+    return request.getfixturevalue({"sync": "sync_client", "aio": "aclient"}[flavor])
 
 
 @pytest.fixture
@@ -127,6 +131,20 @@ async def test_round_trip_table(client, call):
     assert await to_list(node) == ["a", "b"]
     with pytest.raises(IndexError):
         await call(node.read_partition, 99)
+    # The partition comes first; the data in its place is rejected.
+    with pytest.raises(TypeError, match=r"\(partition, dataframe\)"):
+        await call(node.write_partition, expected, 0)
+
+    # A table of two partitions, written one by one and read as a whole.
+    structure = dataclasses.replace(TableStructure.from_pandas(expected), npartitions=2)
+    data_source = DataSource(structure=structure, structure_family="table")
+    partitioned = await call(client.new, "table", [data_source], key="partitioned")
+    await call(partitioned.write_partition, 0, expected.iloc[:2])
+    await call(partitioned.write_partition, 1, expected.iloc[2:])
+    pandas.testing.assert_frame_equal(await call(partitioned.read), expected)
+    pandas.testing.assert_frame_equal(
+        await call(partitioned.read_partition, 1), expected.iloc[2:]
+    )
 
 
 async def test_round_trip_appendable_table(client, call):
@@ -136,9 +154,10 @@ async def test_round_trip_appendable_table(client, call):
     node = await call(client.create_appendable_table, expected.schema, key="appendable")
     await call(node.append_partition, 0, expected)
     await call(node.append_partition, 0, expected)
-    # The partition comes first; the data in its place is rejected.
-    with pytest.raises(TypeError):
-        await call(node.append_partition, expected, 0)
+    # The table has one partition, so only index 0 exists.
+    for partition in (1, -1):
+        with pytest.raises(ValueError, match="out of range"):
+            await call(node.append_partition, partition, expected)
     actual = await call(node.read)
     assert len(actual) == 2 * expected.num_rows
     pandas.testing.assert_frame_equal(
@@ -215,7 +234,7 @@ async def test_round_trip_container(client, call):
     await call(parent.refresh)
     assert dict(parent.metadata) == {"only": "this"}
 
-    # search() and sort() are shared (pure) and honored by both clients.
+    # search() and sort()
     reds = parent.search(Key("color") == "red")
     assert await length_of(reds) == 1
     assert await to_list(reds.keys()) == ["r"]
@@ -245,9 +264,14 @@ async def test_round_trip_search_deep(client, call):
     assert await length_of(results) == 2
     keys = await to_list(results.keys())
     assert set(keys) == {("inner", "target"), ("shallow",)}
-    # Values are live clients; keys are relative to the searched node.
-    found = await call(results.get, ("inner", "target"))
-    numpy.testing.assert_array_equal(await call(found.read), numpy.arange(3))
+    assert await to_list(results) == keys
+    values = await to_list(results.values())
+    assert {value.item["id"] for value in values} == {"target", "shallow"}
+    # Values are live clients; keys are relative to the searched node, and
+    # may be given as a path.
+    for key in [("inner", "target"), "inner/target"]:
+        found = await call(results.get, key)
+        numpy.testing.assert_array_equal(await call(found.read), numpy.arange(3))
     assert await call(results.get, ("no", "such", "key")) is None
     # Narrower search: limit the depth.
     shallow_only = parent.search_deep(Key("tag") == "x", max_depth=1)

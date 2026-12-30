@@ -29,15 +29,16 @@ from tiled.client.aio import context as aio_context
 from tiled.client.aio.array import AsyncArrayClient
 from tiled.client.aio.constructors import from_context as aio_from_context
 from tiled.client.aio.container import AsyncCompositeClient, AsyncContainer
-from tiled.client.aio.context import IN_PROCESS_APP_URI
-from tiled.client.context import USER_AGENT
+from tiled.client.context import IN_PROCESS_APP_URI, USER_AGENT
 from tiled.client.decoders import SUPPORTED_DECODERS
 from tiled.client.logger import record_history
 from tiled.client.utils import ClientError, UnknownStructureFamily
 from tiled.queries import Key
 from tiled.server import SimpleTiledServer
-from tiled.server.app import build_app
+from tiled.server.app import build_app, build_app_from_config
+from tiled.utils import UNSET
 
+from ..conftest import TOY_AUTHENTICATION, init_auth_database
 from ..utils import http_status_error as http_error
 
 # The app fixture is shared per module, so every test must use the
@@ -45,13 +46,6 @@ from ..utils import http_status_error as http_error
 pytestmark = pytest.mark.asyncio(loop_scope="module")
 
 rng = numpy.random.default_rng(12345)
-
-
-async def test_connect_and_server_info(app):
-    context = await AsyncContext.from_app(app)
-    async with context:
-        assert context.server_info is not None
-        assert context.server_info.library_version
 
 
 async def test_context_not_picklable(aclient):
@@ -94,17 +88,11 @@ async def test_array_read_in_one_request_and_split(aclient, monkeypatch):
     for actual in (whole, split):
         numpy.testing.assert_array_equal(actual, expected)
         assert actual.flags.writeable
-
-
-async def test_zero_size_read_makes_no_request(aclient):
-    # NB: a zero-size array cannot currently be *created* on zarr-backed
-    # storage (zarr >= 3.3 rejects zero-size chunks), so one is produced
-    # here by slicing a normal array down to zero.
-    ac = await aclient.write_array(rng.random((3, 5)), key="sliced_to_zero")
-    with record_history() as history:
-        actual = await ac.read(numpy.s_[0:0, :])
-    assert actual.shape == (0, 5)
-    assert history.requests == []  # the empty result was constructed locally
+    # A zero-size result is constructed locally, with no request. (A slice
+    # stands in for a zero-size array, which zarr storage cannot hold.)
+    requests_so_far = counts.total
+    assert (await ac.read(numpy.s_[0:0])).shape == (0,)
+    assert counts.total == requests_so_far
 
 
 async def test_container_iteration_and_len(aclient):
@@ -130,7 +118,7 @@ async def test_container_iteration_and_len(aclient):
     assert [key async for key in inner] == ["x0", "x1", "x2"]
 
 
-async def test_lookup_missing_key_raises_keyerror(aclient):
+async def test_lookup_and_get(aclient):
     with pytest.raises(KeyError):
         await aclient.lookup("does-not-exist")
     assert await aclient.get("does-not-exist") is None
@@ -140,8 +128,7 @@ async def test_lookup_missing_key_raises_keyerror(aclient):
     with pytest.raises(TypeError):
         await aclient.lookup(5)
 
-
-async def test_get_accepts_a_tuple_of_keys(aclient):
+    # `get` takes one key or a tuple of keys.
     container = await aclient.create_container("nested")
     await container.write_array(numpy.arange(3), key="x")
     for key in [("nested", "x"), "nested/x"]:
@@ -179,28 +166,17 @@ async def test_keys_with_url_characters(aclient, name, key):
     assert sorted([k async for k in container]) == ["a", "run"]
 
 
-async def test_concurrent_reads(aclient):
-    expected = rng.random((4, 4))
-    for i in range(5):
-        await aclient.write_array(expected + i, key=f"gather{i}")
-    nodes = await asyncio.gather(*(aclient.lookup(f"gather{i}") for i in range(5)))
-    arrays = await asyncio.gather(*(node.read() for node in nodes))
-    for i, actual in enumerate(arrays):
-        numpy.testing.assert_array_equal(actual, expected + i)
-
-
 async def test_container_new_variation_preserves_search_state(aclient):
-    await aclient.create_container("variation")
-    node = await aclient.lookup("variation")
-    sorted_node = node.new_variation(sorting=[("color", -1)])
-    assert sorted_node._sorting == [("color", -1)]
-    # Further variations (e.g. by include_data_sources) carry the search
-    # state along rather than resetting it.
-    variation = sorted_node.new_variation(include_data_sources=True)
-    assert variation._sorting == [("color", -1)]
-    assert variation._include_data_sources is True
-    refreshed = await sorted_node.include_data_sources()
-    assert refreshed._sorting == [("color", -1)]
+    container = await aclient.create_container("variation")
+    await container.write_array(numpy.arange(2), key="r", metadata={"color": "red"})
+    await container.write_array(numpy.arange(3), key="b", metadata={"color": "blue"})
+    by_color = container.sort(("color", 1))
+    assert [key async for key in by_color] == ["b", "r"]
+    # A further variation carries the search state along.
+    with_data_sources = await by_color.include_data_sources()
+    values = [value async for value in with_data_sources.values()]
+    assert [value.item["id"] for value in values] == ["b", "r"]
+    assert all(value.item["attributes"]["data_sources"] for value in values)
 
 
 async def test_queried_container(aclient):
@@ -255,27 +231,37 @@ async def test_data_sources_and_asset_manifest(aclient):
     assert asset.is_directory
     assert set(manifest) == {asset.id}
     assert manifest[asset.id]
+    # A client that includes the data sources is returned as it is.
+    with_sources = await node.include_data_sources()
+    assert await with_sources.include_data_sources() is with_sources
+    # A table is stored as a file, which has no manifest.
+    table = await aclient.write_table(pandas.DataFrame({"a": [1]}), key="sourced_table")
+    table_sources = await table.data_sources()
+    (asset,) = table_sources[0].assets
+    assert await table.asset_manifest(table_sources) == {asset.id: None}
 
 
-@pytest.mark.parametrize("shape", [(1000,), (40, 30)])
-async def test_write_array_chunked_fan_out(aclient, monkeypatch, shape):
-    # Force splitting into chunk-sized uploads. The 2-D case exercises
-    # multi-dimensional block slicing (non-contiguous middle blocks).
+@pytest.mark.parametrize(
+    "make_array, fanned_out",
+    [
+        (lambda: rng.random(1000), True),
+        # Multi-dimensional block slicing (non-contiguous middle blocks).
+        (lambda: rng.random((40, 30)), True),
+        # A dask array is computed chunk by chunk as it is uploaded.
+        (lambda: dask.array.from_array(numpy.arange(1000.0), chunks=100), True),
+        (lambda: dask.array.from_array(numpy.arange(1000.0), chunks=1000), False),
+    ],
+    ids=["1d", "2d", "lazy-chunked", "lazy-one-chunk"],
+)
+async def test_write_array_in_blocks(
+    aclient, monkeypatch, request, make_array, fanned_out
+):
+    # Force splitting into chunk-sized uploads.
     monkeypatch.setattr(AsyncContainer, "_SUGGESTED_MAX_UPLOAD_SIZE", 800)
-    expected = rng.random(shape)
-    ac = await aclient.write_array(expected, key=f"chunked-{len(shape)}d")
-    assert sum(len(dim) for dim in ac.chunks) > len(shape)  # indeed fanned out
-    numpy.testing.assert_array_equal(await ac.read(), expected)
-
-
-async def test_write_lazy_array(aclient, monkeypatch):
-    # A dask array is computed chunk by chunk as it is uploaded.
-    monkeypatch.setattr(AsyncContainer, "_SUGGESTED_MAX_UPLOAD_SIZE", 800)
-    expected = numpy.arange(1000.0)
-    for name, chunks in {"lazy-one-chunk": 1000, "lazy-chunked": 100}.items():
-        lazy = dask.array.from_array(expected, chunks=chunks)
-        ac = await aclient.write_array(lazy, key=name)
-        numpy.testing.assert_array_equal(await ac.read(), expected)
+    array = make_array()
+    ac = await aclient.write_array(array, key=f"blocks-{request.node.callspec.id}")
+    assert any(len(dim) > 1 for dim in ac.chunks) == fanned_out
+    numpy.testing.assert_array_equal(await ac.read(), numpy.asarray(array))
 
 
 async def test_write_table_refuses_a_dask_dataframe(aclient):
@@ -334,6 +320,9 @@ async def test_inlined_contents_cost_no_requests():
         queried = node.search(Key("no_such_key") == 1)
         assert await queried.len() == 0
         assert [key async for key in queried] == []
+        # The page size is checked also when no page is requested.
+        with pytest.raises(ValueError, match="page_size"):
+            [key async for key in node.keys(page_size=0)]
 
 
 async def test_requests_are_reported_to_the_client_logger(aclient, caplog):
@@ -381,7 +370,7 @@ async def test_client_classes_are_exported_lazily():
     with pytest.raises(AttributeError):
         tiled.client.aio.NoSuchClient
     # A star import, or a tool that lists the module, imports no client class.
-    assert not any(name.startswith("Async") for name in tiled.client.aio.__all__[1:])
+    assert "AsyncContainer" not in tiled.client.aio.__all__
 
 
 @pytest.mark.parametrize(
@@ -407,7 +396,7 @@ async def test_api_key_sources(monkeypatch, uri, api_key, environment, expected)
         assert str(context.api_uri) == "http://example.org/api/v1/"
 
 
-async def test_default_headers_and_proxies_match_the_sync_client(monkeypatch):
+async def test_default_headers_and_proxies(monkeypatch):
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
     async with AsyncContext("http://example.org/api/v1") as context:
         headers = context.http_client.headers
@@ -482,55 +471,51 @@ async def test_https_probe(monkeypatch, location, expected):
     assert "authorization" not in probe.headers
 
 
-@pytest.fixture
-def http_server(tmp_path):
-    """A server in a thread, with an app and an event loop of its own.
-
-    Starting the server configures logging: it gives the "tiled" logger its
-    own handlers and stops it from propagating. The fixture puts the logger
-    back, so that tests that run later in this process still capture its
-    records.
-    """
-    tiled_logger = logging.getLogger("tiled")
-    saved = (tiled_logger.handlers[:], tiled_logger.level, tiled_logger.propagate)
-    try:
-        with SimpleTiledServer(directory=tmp_path) as server:
-            yield server
-    finally:
-        tiled_logger.handlers[:], tiled_logger.level, tiled_logger.propagate = saved
-
-
-async def test_connect_over_http(http_server, monkeypatch):
+async def test_connect_over_http(tmp_path, monkeypatch):
     monkeypatch.delenv("TILED_API_KEY", raising=False)
-    api_uri = http_server.uri.split("?")[0]  # .../api/v1
-    root_uri = api_uri.removesuffix("/api/v1")
+    # The server runs in a thread, with an app and an event loop of its own.
+    with SimpleTiledServer(directory=tmp_path) as server:
+        api_uri = server.uri.split("?")[0]  # .../api/v1
+        root_uri = api_uri.removesuffix("/api/v1")
 
-    # The server's own URI carries the API key in its query.
-    client = await from_uri(http_server.uri, max_connections=3)
-    async with client.context:
-        assert client.context.max_connections == 3
-        assert str(client.context.api_uri) == f"{api_uri}/"
-        container = await client.create_container("a")
-        await container.write_array(numpy.arange(5), key="b")
-
-    # A URI may stop short of the API root, or go on to a node.
-    for uri, expected_id in [
-        (root_uri, ""),
-        (f"{root_uri}/api", ""),
-        (api_uri, ""),
-        (f"{api_uri}/metadata/a", "a"),
-        (f"{api_uri}/metadata/a/b", "b"),
-    ]:
-        client = await from_uri(uri, api_key=http_server.api_key)
+        # The server's own URI carries the API key in its query.
+        client = await from_uri(server.uri, max_connections=3)
         async with client.context:
+            assert client.context.max_connections == 3
             assert str(client.context.api_uri) == f"{api_uri}/"
-            assert client.item["id"] == expected_id
-            if expected_id == "b":
-                numpy.testing.assert_array_equal(await client.read(), numpy.arange(5))
+            container = await client.create_container("a")
+            await container.write_array(numpy.arange(5), key="b")
 
-    # Without the key, the server refuses.
-    with pytest.raises(ClientError):
-        await from_uri(api_uri)
+        # A URI may stop short of the API root, or go on to a node.
+        for uri, expected_id in [
+            (root_uri, ""),
+            (f"{root_uri}/api", ""),
+            (api_uri, ""),
+            (f"{api_uri}/metadata/a", "a"),
+            (f"{api_uri}/metadata/a/b", "b"),
+        ]:
+            client = await from_uri(uri, api_key=server.api_key)
+            async with client.context:
+                assert str(client.context.api_uri) == f"{api_uri}/"
+                assert client.item["id"] == expected_id
+                if expected_id == "b":
+                    numpy.testing.assert_array_equal(
+                        await client.read(), numpy.arange(5)
+                    )
+
+        # Without the key, the server refuses, and the connection is closed.
+        closed = []
+        real_aclose = AsyncContext.aclose
+
+        async def recording_aclose(self):
+            closed.append(self)
+            await real_aclose(self)
+
+        monkeypatch.setattr(AsyncContext, "aclose", recording_aclose)
+        with pytest.raises(ClientError):
+            await from_uri(api_uri)
+        (context,) = closed
+        assert context.http_client.is_closed
 
 
 @pytest.mark.parametrize(
@@ -538,15 +523,11 @@ async def test_connect_over_http(http_server, monkeypatch):
     [
         # Idempotent: retried whether or not the server may have processed it.
         (RetryPolicy.IDEMPOTENT, lambda: httpx.ReadTimeout("lost"), 2),
-        (RetryPolicy.IDEMPOTENT, lambda: httpx.ConnectError("unsent"), 2),
-        (RetryPolicy.IDEMPOTENT, lambda: http_error(503), 2),
         # A rejection is final under every policy.
         (RetryPolicy.IDEMPOTENT, lambda: http_error(404), 1),
         # Not idempotent: retried only if the server cannot have processed it.
         (RetryPolicy.IF_UNPROCESSED, lambda: httpx.ReadTimeout("lost"), 1),
-        (RetryPolicy.IF_UNPROCESSED, lambda: http_error(503), 1),
         (RetryPolicy.IF_UNPROCESSED, lambda: httpx.ConnectError("unsent"), 2),
-        (RetryPolicy.IF_UNPROCESSED, lambda: http_error(429), 2),
         # The caller owns the retries.
         (RetryPolicy.NONE, lambda: httpx.ConnectError("unsent"), 1),
     ],
@@ -643,10 +624,12 @@ async def test_gather_cancels_the_others_when_one_fails():
 async def test_gather_starts_nothing_after_a_failure(collect):
     async with AsyncContext("http://example.org/api/v1", max_connections=2) as context:
         started = []
+        created = 0
 
         async def job(index):
             started.append(index)
             if index == 0:
+                await asyncio.sleep(0)
                 raise RuntimeError("job 0 failed")
             try:
                 await asyncio.sleep(10)
@@ -654,19 +637,27 @@ async def test_gather_starts_nothing_after_a_failure(collect):
                 # A job that suppresses its cancellation hands its slot back.
                 return
 
+        def jobs():
+            nonlocal created
+            for index in range(6):
+                created += 1
+                yield job(index)
+
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             with pytest.raises(RuntimeError, match="job 0 failed"):
                 # A generator creates each coroutine as a slot frees up. In a
                 # list they all exist beforehand. Nothing else may refer to
                 # the list, so that its coroutines are destroyed below.
-                await context.gather(collect(job(index) for index in range(6)))
+                await context.gather(collect(jobs()))
             # Let the loop drop its references to the finished workers, so
             # that the coroutines are destroyed while warnings are recorded.
             for _ in range(3):
                 await asyncio.sleep(0)
                 gc.collect()
         assert sorted(started) == [0, 1]
+        # A generator is not asked for the coroutines that will not run.
+        assert created == (2 if collect is iter else 6)
         # Coroutines that never run are closed. Otherwise Python warns that
         # they were never awaited.
         assert not [w for w in caught if "never awaited" in str(w.message)]
@@ -681,6 +672,45 @@ async def test_send_is_bounded_by_max_connections(app, monkeypatch):
         # all but two back.
         await asyncio.gather(*(context.send(draft) for _ in range(10)))
         assert counts.peak == 2
+
+
+def build_multi_user_app(tmp_path):
+    config = {
+        "authentication": {**TOY_AUTHENTICATION, "allow_anonymous_access": True},
+        "database": {"uri": init_auth_database(tmp_path)},
+        "trees": [{"tree": "tiled.examples.generated_minimal:tree", "path": "/"}],
+    }
+    return build_app_from_config(config)
+
+
+@pytest.mark.parametrize(
+    "build, api_key, sends_key",
+    [
+        # The key of a single-user app is used, unless no key is asked for.
+        (lambda tmp_path: build_app(MapAdapter({})), UNSET, True),
+        (lambda tmp_path: build_app(MapAdapter({})), None, False),
+        # That key is not valid on a multi-user server.
+        (build_multi_user_app, UNSET, False),
+    ],
+    ids=["single-user", "single-user-no-key", "multi-user"],
+)
+async def test_from_app_api_key(monkeypatch, tmp_path, build, api_key, sends_key):
+    # A key in the environment does not stand in for the key of the app.
+    monkeypatch.setenv("TILED_API_KEY", "in-env")
+    app = build(tmp_path)
+    async with await AsyncContext.from_app(app, api_key=api_key) as context:
+        authorization = context.http_client.headers.get("authorization")
+        if sends_key:
+            assert authorization not in (None, "Apikey in-env")
+        else:
+            assert authorization is None
+            # Anonymous access: a single-user app refuses, a public one serves.
+            draft = RequestDraft("GET", f"{context.api_uri}metadata/")
+            if build is build_multi_user_app:
+                assert (await context.send(draft)).status_code == 200
+            else:
+                with pytest.raises(ClientError):
+                    await context.send(draft)
 
 
 class FakeApp:

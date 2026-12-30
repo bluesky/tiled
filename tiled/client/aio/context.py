@@ -18,7 +18,7 @@ handing the context out, preferably as an async context manager:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Coroutine, Iterable
+from collections.abc import Callable, Coroutine, Generator, Iterable
 from typing import Any, NoReturn
 
 import httpx2 as httpx
@@ -27,8 +27,8 @@ from pydantic import TypeAdapter
 
 from ...schemas import About
 from ...utils import UNSET
-from .._protocol.request import RequestDraft, RetryPolicy
-from ..context import MAX_CONCURRENT_CONNECTIONS, USER_AGENT
+from .._protocol.request import RequestDraft, RetryPolicy, draft_request_get_item
+from ..context import IN_PROCESS_APP_URI, MAX_CONCURRENT_CONNECTIONS, USER_AGENT
 from ..decoders import SUPPORTED_DECODERS
 from ..logger import (
     collect_request,
@@ -39,7 +39,6 @@ from ..logger import (
 )
 from ..utils import (
     DEFAULT_TIMEOUT_PARAMS,
-    MSGPACK_MIME_TYPE,
     TILED_RETRY_ATTEMPTS,
     TILED_RETRY_TIMEOUT,
     TiledResponse,
@@ -51,10 +50,6 @@ from ..utils import (
     should_retry_if_unprocessed,
     split_node_uri,
 )
-
-# The URI under which an in-process app is addressed. The host is arbitrary:
-# requests never leave the process.
-IN_PROCESS_APP_URI = "http://local-tiled-app/api/v1"
 
 
 async def _inject_trace_context(request: httpx.Request) -> None:
@@ -161,8 +156,6 @@ class AsyncContext:
                 key for key in SUPPORTED_DECODERS if key != "identity"
             ),
         }
-        if api_key is not None:
-            headers["Authorization"] = f"Apikey {api_key}"
         if timeout is None:
             timeout = httpx.Timeout(**DEFAULT_TIMEOUT_PARAMS)
         client_kwargs: dict[str, Any] = {}
@@ -188,6 +181,7 @@ class AsyncContext:
             },
             **client_kwargs,
         )
+        self._set_api_key(api_key)
         self.max_connections = max_connections
         # Cap the number of requests in flight at once. Fan-outs additionally
         # go through `gather`, which starts at most this many at a time.
@@ -258,14 +252,7 @@ class AsyncContext:
         lifespan: two contexts that each run it would shut the app down under
         each other.
         """
-        if api_key is UNSET:
-            # Extract the single-user API key from the app, as the
-            # synchronous `Context.from_app` does.
-            from ...server.settings import get_settings
-
-            settings = app.dependency_overrides[get_settings]()
-            api_key = settings.single_user_api_key or None
-        context = cls(uri, api_key=api_key, app=app)
+        context = cls(uri, app=app)
         try:
             if run_lifespan:
                 lifespan_context = app.router.lifespan_context(app)
@@ -275,18 +262,29 @@ class AsyncContext:
         except BaseException:
             await context.aclose()
             raise
+        if api_key is UNSET:
+            api_key = None
+            assert context.server_info is not None
+            if not context.server_info.authentication.providers:
+                # A single-user server: use the API key of the app. On a
+                # multi-user server that key is not valid.
+                from ...server.settings import get_settings
+
+                settings = app.dependency_overrides[get_settings]()
+                api_key = settings.single_user_api_key or None
+        # An explicit None means no key, whatever `TILED_API_KEY` holds.
+        context._set_api_key(api_key)
         return context
 
+    def _set_api_key(self, api_key: str | None) -> None:
+        "Send the API key in a header with each request, or no key if None."
+        if api_key is None:
+            self.http_client.headers.pop("Authorization", None)
+        else:
+            self.http_client.headers["Authorization"] = f"Apikey {api_key}"
+
     async def _fetch_server_info(self) -> None:
-        draft = RequestDraft(
-            "GET",
-            str(self.api_uri),
-            headers={
-                "Accept": MSGPACK_MIME_TYPE,
-                "Cache-Control": "no-cache, no-store",
-            },
-        )
-        response = await self.send(draft)
+        response = await self.send(draft_request_get_item(str(self.api_uri)))
         self.server_info = TypeAdapter(About).validate_python(response.json())
 
     async def __aenter__(self) -> AsyncContext:
@@ -362,28 +360,26 @@ class AsyncContext:
           free. What a coroutine builds before its request is sent (e.g. the
           encoded body of one block of an upload) is therefore not held in
           memory for the whole fan-out.
-        - If one coroutine fails, the others are cancelled and awaited before
-          the exception propagates, and no further coroutine is started. No
-          request of a failed operation keeps running in the background.
+        - If one coroutine fails, no further coroutine is started, and the
+          running ones are cancelled and awaited before the exception
+          propagates. No request of a failed operation keeps running in the
+          background.
         """
         pending = enumerate(coroutines)
         results: dict[int, Any] = {}
         failed = False
 
-        def close(coroutine: Any) -> None:
-            # Close a coroutine that is not going to run, so that Python does
-            # not warn that it was never awaited.
-            if hasattr(coroutine, "close"):
-                coroutine.close()
-
         async def worker() -> None:
             # The workers share one iterator. That is safe: nothing is awaited
             # between taking a coroutine and starting it.
-            for index, coroutine in pending:
-                if failed:
-                    close(coroutine)
-                    break
-                results[index] = await coroutine
+            nonlocal failed
+            try:
+                while not failed and (job := next(pending, None)) is not None:
+                    index, coroutine = job
+                    results[index] = await coroutine
+            except BaseException:
+                failed = True
+                raise
 
         workers = [asyncio.ensure_future(worker()) for _ in range(self.max_connections)]
         try:
@@ -393,7 +389,12 @@ class AsyncContext:
             for task in workers:
                 task.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
+            # Close the coroutines that are not going to run, so that Python
+            # does not warn that they were never awaited. A generator is
+            # closed instead: it has not created the rest.
+            if isinstance(coroutines, Generator):
+                coroutines.close()
             for _, coroutine in pending:
-                close(coroutine)
+                coroutine.close()
             raise
         return [results[index] for index in range(len(results))]
