@@ -354,3 +354,62 @@ Tiled currently includes two clients for each structure family:
 
    tiled.client.sync.copy
 ```
+
+## Asynchronous Client (Experimental)
+
+See {doc}`../user-guide/async-client`.
+
+```{eval-rst}
+.. autosummary::
+   :toctree: generated
+
+   tiled.client.aio.from_uri
+   tiled.client.aio.from_context
+   tiled.client.aio.from_app
+   tiled.client.aio.context.AsyncContext
+   tiled.client.aio.context.AsyncContext.connect
+   tiled.client.aio.context.AsyncContext.from_app
+   tiled.client.aio.context.AsyncContext.send
+   tiled.client.aio.context.AsyncContext.gather
+   tiled.client.aio.context.AsyncContext.aclose
+   tiled.client.aio.container.AsyncContainer
+   tiled.client.aio.container.AsyncContainer.lookup
+   tiled.client.aio.container.AsyncContainer.get
+   tiled.client.aio.container.AsyncContainer.len
+   tiled.client.aio.container.AsyncContainer.keys
+   tiled.client.aio.container.AsyncContainer.values
+   tiled.client.aio.container.AsyncContainer.items
+   tiled.client.aio.container.AsyncContainer.search_deep
+   tiled.client.aio.container.AsyncContainer.distinct
+   tiled.client.aio.container.AsyncContainer.delete_contents
+   tiled.client.aio.container.AsyncContainer.new
+   tiled.client.aio.container.AsyncContainer.create_container
+   tiled.client.aio.container.AsyncContainer.write_array
+   tiled.client.aio.container.AsyncContainer.write_table
+   tiled.client.aio.container.AsyncContainer.create_appendable_table
+   tiled.client.aio.container.AsyncContainer.write_sparse
+   tiled.client.aio.container.AsyncContainer.write_awkward
+   tiled.client.aio.container.AsyncContainer.write_ragged
+   tiled.client.aio.container.AsyncCompositeClient
+   tiled.client.aio.container.AsyncDeepSearchResults
+   tiled.client.aio.base.AsyncBaseClient
+   tiled.client.aio.base.AsyncBaseClient.refresh
+   tiled.client.aio.base.AsyncBaseClient.update_metadata
+   tiled.client.aio.base.AsyncBaseClient.patch_metadata
+   tiled.client.aio.base.AsyncBaseClient.replace_metadata
+   tiled.client.aio.base.AsyncBaseClient.delete
+   tiled.client.aio.array.AsyncArrayClient
+   tiled.client.aio.array.AsyncArrayClient.read
+   tiled.client.aio.array.AsyncArrayClient.write
+   tiled.client.aio.array.AsyncArrayClient.patch
+   tiled.client.aio.dataframe.AsyncDataFrameClient
+   tiled.client.aio.dataframe.AsyncDataFrameClient.read
+   tiled.client.aio.dataframe.AsyncDataFrameClient.read_partition
+   tiled.client.aio.dataframe.AsyncDataFrameClient.write
+   tiled.client.aio.dataframe.AsyncDataFrameClient.write_partition
+   tiled.client.aio.dataframe.AsyncDataFrameClient.append_partition
+   tiled.client.aio.sparse.AsyncSparseClient
+   tiled.client.aio.awkward.AsyncAwkwardClient
+   tiled.client.aio.ragged.AsyncRaggedClient
+   tiled.client.aio.bytes.AsyncBytesClient
+```

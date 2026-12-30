@@ -18,7 +18,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from tiled.client import context
-from tiled.client.base import BaseClient
+from tiled.client._protocol.request import RequestDraft
 from tiled.utils import ensure_specified_sql_driver
 
 # Mount on an app (`app.include_router(error_router)`) to get a `/error` route
@@ -121,7 +121,7 @@ def enter_username_password(username, password):
 
 class URL_LIMITS(IntEnum):
     HUGE = 80_000
-    DEFAULT = BaseClient.URL_CHARACTER_LIMIT
+    DEFAULT = RequestDraft.URL_CHARACTER_LIMIT
     TINY = 10
 
 
@@ -192,3 +192,10 @@ def sql_table_exists(conn: Connection, dialect: str, table_name: str) -> bool:
     with conn.cursor() as cursor:
         cursor.execute(query)
         return cursor.fetchone() is not None
+
+
+def http_status_error(status_code, cls=httpx.HTTPStatusError, headers=None):
+    "An HTTP error with a response of the given status, as a failed request raises."
+    request = httpx.Request("GET", "http://example.com/")
+    response = httpx.Response(status_code, request=request, headers=headers)
+    return cls(f"HTTP {status_code}", request=request, response=response)

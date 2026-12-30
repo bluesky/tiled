@@ -15,10 +15,9 @@ import re
 import sys
 import threading
 import warnings
-from collections import namedtuple
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, NamedTuple, TypeVar
 from urllib.parse import urlparse, urlunparse
 
 import anyio
@@ -59,10 +58,12 @@ def filter_known_kwargs(target: Any, data: collections.abc.Mapping) -> dict:
 
 # helper for avoiding re-typing patch mimetypes
 # namedtuple for the lack of StrEnum in py<3.11
-patch_mimetypes = namedtuple(
-    "patch_mimetypes",
-    "JSON_PATCH MERGE_PATCH",
-)(
+class PatchMimetypes(NamedTuple):
+    JSON_PATCH: str
+    MERGE_PATCH: str
+
+
+patch_mimetypes = PatchMimetypes(
     JSON_PATCH="application/json-patch+json",
     MERGE_PATCH="application/merge-patch+json",
 )
@@ -580,7 +581,7 @@ def prepend_to_sys_path(*paths: str | Path) -> Iterator[None]:
             sys.path.pop(0)
 
 
-def safe_json_dump(content, *, auto_json_types=None):
+def safe_json_dump(content: Any, *, auto_json_types: Any = None) -> bytes:
     """
     Baes64-encode raw bytes, and provide a fallback if meteorjson numpy handling fails.
 
@@ -778,7 +779,12 @@ def node_repr(tree, sample) -> str:
             break
         out += ", " + sample_repr
         counter += 1
-    approx_len = operator.length_hint(tree)  # cheaper to compute than len(tree)
+    # A hint is cheaper to compute than len(tree). Ask for it directly,
+    # because operator.length_hint tries len(tree) first.
+    if hasattr(tree, "__length_hint__"):
+        approx_len = tree.__length_hint__()
+    else:
+        approx_len = operator.length_hint(tree)
     # Are there more in the tree that what we displayed above?
     if approx_len > counter:
         out += f", ...}} ~{approx_len} entries>"

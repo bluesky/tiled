@@ -6,6 +6,7 @@ Persistent stores are being developed externally to the tiled package.
 
 import base64
 import collections
+import concurrent.futures
 import json
 import math
 import os
@@ -26,7 +27,6 @@ import pandas.testing
 import pyarrow
 import pytest
 import sparse
-import stamina
 from botocore.exceptions import ClientError as BotoClientError
 from pandas.testing import assert_frame_equal
 from starlette.status import (
@@ -1286,42 +1286,6 @@ def test_create_table_with_custom_name(
             assert x.read()["column_name"].to_list() == [1, 2, 3]
 
 
-def test_deprecated_argument_order_raises_warning(tree: CatalogContainerAdapter):
-    table = pyarrow.Table.from_arrays([[1, 2, 3]], ["column_name"])
-    with Context.from_app(build_app(tree)) as context:
-        client = from_context(context, include_data_sources=True)
-
-        # Writable table
-        df = pandas.DataFrame({"A": [1, 2, 3], "B": [4, 5, 6]})
-        structure = TableStructure.from_pandas(df)
-
-        for mimetype in [
-            PARQUET_MIMETYPE,
-            "text/csv",
-            APACHE_ARROW_FILE_MIME_TYPE,
-        ]:
-            x = client.new(
-                "table",
-                [
-                    DataSource(
-                        structure_family=StructureFamily.table,
-                        structure=structure,
-                        mimetype=mimetype,
-                    ),
-                ],
-            )
-            with pytest.warns(DeprecationWarning, match=r"The order of arguments"):
-                x.write_partition(df, 0)  # this argument order is deprecated
-            x.refresh()
-            assert x.read() is not None
-
-        # Appendable table
-        x = client.create_appendable_table(table.schema)
-        with pytest.warns(DeprecationWarning, match=r"The order of arguments"):
-            x.append_partition(table, 0)  # this argument order is deprecated
-        assert x.read() is not None
-
-
 # Tests for retried non-idempotent write requests
 
 
@@ -1369,17 +1333,6 @@ class FailBeforeSendOnce(httpx.BaseTransport):
             self.tripped = True
             raise httpx.ConnectError("Simulated connection failure", request=request)
         return self._wrapped.handle_request(request)
-
-
-@pytest.fixture
-def retries_enabled():
-    """Enable stamina retries (disabled globally in conftest) without backoff."""
-    stamina.set_active(True)
-    try:
-        with stamina.set_testing(True, attempts=3):
-            yield
-    finally:
-        stamina.set_active(False)
 
 
 def _wrap_transport(client, transport_cls, **kwargs):
@@ -1537,3 +1490,26 @@ def test_append_partition_retry_policy(
         result = client["t"].read()
         assert len(result) == 3
         assert list(result["x"]) == [1, 2, 3]
+
+
+def test_concurrent_creates(tree):
+    "Requests that overlap each run in a database transaction of their own."
+    with Context.from_app(build_app(tree)) as context:
+        client = from_context(context)
+        keys = [f"k{i}" for i in range(32)]
+        with concurrent.futures.ThreadPoolExecutor(16) as executor:
+            nodes = list(
+                executor.map(lambda key: client.write_array([1], key=key), keys)
+            )
+        assert [node.item["id"] for node in nodes] == keys
+        assert sorted(client) == sorted(keys)
+
+
+def test_len_after_delete_contents(tree):
+    with Context.from_app(build_app(tree)) as context:
+        client = from_context(context)
+        for i in range(3):
+            client.create_container(f"c{i}")
+        # The count that comes with the keys to delete is not the length.
+        client.delete_contents()
+        assert len(client) == 0

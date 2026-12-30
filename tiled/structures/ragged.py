@@ -399,7 +399,7 @@ def make_ragged_array(
 
 def make_ragged_chunks(
     array: CanonicalRaggedArray, limit_bytes: int
-) -> tuple[int, ...]:
+) -> tuple[tuple[int, ...] | None, ...]:
     """Row-wise partitioning of a ragged array into chunks of at most `limit_bytes` bytes."""
     ndim_fixed = array.shape.index(None) if None in array.shape else len(array.shape)
     chunks_none = (None,) * (array.ndim - ndim_fixed)
