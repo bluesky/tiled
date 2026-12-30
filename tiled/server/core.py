@@ -119,7 +119,12 @@ async def len_or_approx(tree, exact=False, threshold=5000):
     return await anyio.to_thread.run_sync(len, tree)
 
 
-def pagination_links(base_url, route, path_parts, page, next_cursor, length_hint):
+def pagination_links(base_url, route, path_parts, page, next_cursor, has_more):
+    """Build the `self`, `first` and `next` links of a page.
+
+    `has_more` tells whether entries follow an offset-based page. It is not
+    used when `next_cursor` is given or when the page was requested by cursor.
+    """
     path_str = "/".join(quote(part, safe="") for part in path_parts)
     if page.cursor is not None:
         offset_or_cursor = f"page[cursor]={page.cursor}&"
@@ -132,15 +137,13 @@ def pagination_links(base_url, route, path_parts, page, next_cursor, length_hint
         "first": f"{base_url}{route}/{path_str}?page[limit]={page.limit}",
         "next": None,
     }
-    if next_cursor is not None:
+    if page.limit == 0:
+        pass  # The next page would be this page again.
+    elif next_cursor is not None:
         links["next"] = (
             f"{base_url}{route}/{path_str}?page[cursor]={next_cursor}&page[limit]={page.limit}"
         )
-    elif (
-        (page.cursor is None)
-        and (page.offset is not None)
-        and (page.offset + page.limit < length_hint)
-    ):
+    elif (page.cursor is None) and (page.offset is not None) and has_more:
         links["next"] = (
             f"{base_url}{route}/{path_str}?page[offset]={page.offset + page.limit}&page[limit]={page.limit}"
         )
@@ -309,6 +312,12 @@ async def construct_entries_response(
         )
 
     next_cursor = None
+    # Whether entries follow this page. `count` cannot tell, because it may be
+    # a lower bound or an estimate. The branches below that page by offset
+    # read one entry past the page instead.
+    has_more = False
+    # Only the default sort order (key "") has cursors.
+    default_sort = all(key == "" for key, _ in sorting or [])
     if fields == [schemas.EntryFields.none]:
         # Pull a page of just the keys, which is cheaper.
         if hasattr(tree, "keys_page"):
@@ -316,15 +325,16 @@ async def construct_entries_response(
                 keys, next_cursor = await tree.keys_page(page.cursor, page.limit)
             else:
                 page.cursor = await tree.cursor_for_offset(page.offset)
-                if page.cursor is not None or page.offset == 0:
+                if page.cursor is not None or (page.offset == 0 and default_sort):
                     # Cursor available (or first page): use cursor pagination
                     keys, next_cursor = await tree.keys_page(page.cursor, page.limit)
                 else:
                     # Non-default sort: use offset pagination
-                    keys = await tree.keys_range(page.offset, page.limit)
+                    keys = await tree.keys_range(page.offset, page.limit + 1)
         else:
-            keys = tree.keys()[page.offset : page.offset + page.limit]
-        items = [(key, None) for key in keys]
+            keys = tree.keys()[page.offset : page.offset + page.limit + 1]
+        has_more = len(keys) > page.limit
+        items = [(key, None) for key in keys[: page.limit]]
     elif fields == [schemas.EntryFields.count]:
         # Only count is requested, so we do not need to pull any items.
         items = []
@@ -335,17 +345,19 @@ async def construct_entries_response(
                 items, next_cursor = await tree.items_page(page.cursor, page.limit)
             else:
                 page.cursor = await tree.cursor_for_offset(page.offset)
-                if page.cursor is not None or page.offset == 0:
+                if page.cursor is not None or (page.offset == 0 and default_sort):
                     # Cursor available (or first page): use cursor pagination
                     items, next_cursor = await tree.items_page(page.cursor, page.limit)
                 else:
                     # Non-default sort: use offset pagination
-                    items = await tree.items_range(page.offset, page.limit)
+                    items = await tree.items_range(page.offset, page.limit + 1)
         else:
-            items = tree.items()[page.offset : page.offset + page.limit]
+            items = tree.items()[page.offset : page.offset + page.limit + 1]
+        has_more = len(items) > page.limit
+        items = items[: page.limit]
 
     # Construct pagination links
-    links = pagination_links(base_url, route, path_parts, page, next_cursor, count)
+    links = pagination_links(base_url, route, path_parts, page, next_cursor, has_more)
 
     # This value will not leak out. It just used to seed comparisons.
     metadata_stale_at = datetime.now(UTC) + timedelta(days=1_000_000)
@@ -425,7 +437,8 @@ async def construct_revisions_response(
             },
         }
         data.append(item)
-    links = pagination_links(base_url, route, path_parts, page, None, count)
+    has_more = (page.offset is not None) and (page.offset + page.limit < count)
+    links = pagination_links(base_url, route, path_parts, page, None, has_more)
     return schemas.Response(data=data, links=links, meta={"count": count})
 
 

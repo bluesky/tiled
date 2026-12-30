@@ -1544,19 +1544,21 @@ class CatalogNodeAdapter:
                 # Cache data in Redis with a TTL, and publish
                 # a notification about it.
                 await self.context.streaming_cache.set(self.node.id, sequence, message)
-            if self.context.webhook_dispatcher:
-                await self.context.webhook_dispatcher.dispatch(
-                    ContainerChildCreatedEvent(
-                        timestamp=datetime.now(tz=UTC),
-                        key=key,
-                        structure_family=structure_family,
-                        specs=[spec.model_dump() for spec in (specs or [])],
-                        metadata=refreshed_node.metadata_ or {},
-                        path=child_path,
-                    ),
-                    node_id=self.node.id,
-                )
-            return type(self)(self.context, refreshed_node)
+        # The dispatcher opens a database session of its own, so it runs after
+        # this method's session has returned its connection to the pool.
+        if self.context.webhook_dispatcher:
+            await self.context.webhook_dispatcher.dispatch(
+                ContainerChildCreatedEvent(
+                    timestamp=datetime.now(tz=UTC),
+                    key=key,
+                    structure_family=structure_family,
+                    specs=[spec.model_dump() for spec in (specs or [])],
+                    metadata=refreshed_node.metadata_ or {},
+                    path=child_path,
+                ),
+                node_id=self.node.id,
+            )
+        return type(self)(self.context, refreshed_node)
 
     async def _put_assets(self, db: AsyncSession, assets) -> dict[str, int]:
         """Find the given assets, creating those that do not exist yet.

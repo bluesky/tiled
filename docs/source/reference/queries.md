@@ -34,6 +34,15 @@ Follow the links in the table below for examples specific to each query.
 (Some have the word `Query` at the end of their name to avoid confusion with
 other objects in the Tiled codebase.)
 
+## Encoding
+
+```{eval-rst}
+.. autosummary::
+   :toctree: generated
+
+   tiled.queries.queries_to_params
+```
+
 ## Query expressions
 
 The `Key` object can be used to construct queries in a readable way using
