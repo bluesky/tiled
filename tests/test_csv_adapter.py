@@ -2,6 +2,7 @@ import enum
 import string
 from pathlib import Path
 
+import dask.dataframe
 import numpy
 import pandas
 import pytest
@@ -134,6 +135,42 @@ def test_csv_table_from_uris(context, csv_table_uri, nullable):
     assert set(read_df.columns) == set(df1.columns)
     assert (read_df == df1).all().all()
     assert read_df["C"].dtype == numpy.dtype("float64") if nullable else df1["C"].dtype
+
+
+@pytest.mark.parametrize("rows_per_file", [(150,), (150, 1), (150, 150), (1, 1)])
+@pytest.mark.parametrize("assume_missing", [False, True])
+def test_csv_partition_count_matches_files(
+    tmp_path, monkeypatch, rows_per_file, assume_missing
+):
+    # Scale down Dask's default byte-block threshold instead of constructing
+    # tens of megabytes of data in the test. Dask still performs real splitting.
+    monkeypatch.setattr("dask.dataframe.io.csv.AUTO_BLOCKSIZE", 128)
+    frames = [
+        pandas.DataFrame({"a": numpy.arange(rows) + 1000 * i, "b": numpy.arange(rows)})
+        for i, rows in enumerate(rows_per_file)
+    ]
+    paths = [tmp_path / f"part-{i}.csv" for i in range(len(frames))]
+    for frame, path in zip(frames, paths):
+        frame.to_csv(path, index=False)
+
+    if max(rows_per_file) > 1:
+        assert dask.dataframe.read_csv(paths).npartitions > len(paths)
+
+    adapter = CSVAdapter.from_uris(
+        *(path.as_uri() for path in paths),
+        usecols=["b", "a"],
+        assume_missing=assume_missing,
+    )
+    assert adapter.structure().columns == ["b", "a"]
+    assert adapter.structure().npartitions == len(paths)
+    dtype = "float64" if assume_missing else "int64"
+    for i, frame in enumerate(frames):
+        expected = frame[["b", "a"]].astype(dtype)
+        pandas.testing.assert_frame_equal(adapter.read_partition(i), expected)
+    pandas.testing.assert_frame_equal(
+        adapter.read(),
+        pandas.concat([frame[["b", "a"]].astype(dtype) for frame in frames]),
+    )
 
 
 def test_csv_struct_dtype_array(context, csv_table_uri):
