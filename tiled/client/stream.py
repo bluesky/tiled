@@ -393,14 +393,16 @@ class Subscription(abc.ABC):
             raise RuntimeError("Cannot be restarted once stopped.")
 
         while not self._disconnect_event.is_set():
+            # Resume from last received sequence if reconnecting. _connect
+            # already retries; if its attempts are exhausted, propagate the
+            # error instead of starting another round of connection attempts.
+            start_from = (
+                self._last_received_sequence + 1
+                if self._last_received_sequence is not None
+                else start
+            )
+            self._connect(start_from, max_size=max_size)
             try:
-                # Resume from last received sequence if reconnecting
-                start_from = (
-                    self._last_received_sequence + 1
-                    if self._last_received_sequence is not None
-                    else start
-                )
-                self._connect(start_from, max_size=max_size)
                 self._receive()
             except (websockets.exceptions.ConnectionClosedError, OSError) as exc:
                 # Check if it's a "message too big" error

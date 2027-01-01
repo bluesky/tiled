@@ -3,6 +3,15 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A streaming subscription stops retrying if its initial connection or a
+  reconnection exhausts the configured retry attempts, instead of restarting
+  the connection retry loop indefinitely. Transient disconnections still
+  resume from the last received sequence.
+
 ## v0.2.25 (2026-12-21)
 
 ### Changed
