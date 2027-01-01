@@ -3,6 +3,14 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Starting a server with xarray installed no longer requires the optional
+  Excel dependency openpyxl. Excel export is offered only when its dependencies
+  are available; table JSON and JSON-seq exports work without openpyxl.
+
 ## v0.2.25 (2026-12-21)
 
 ### Changed
