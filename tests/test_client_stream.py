@@ -8,13 +8,23 @@ handshake: 'Apikey SECRET' or 'Bearer TOKEN'. The server side of this lives in
 tiled.server.authentication.websocket_credentials.
 """
 
+import threading
 from unittest.mock import MagicMock, patch
 
 import httpx
+import msgpack
 import pytest
+import stamina
+import websockets.exceptions
+from websockets.frames import Close
 
 from tiled.client.auth import TiledAuth
-from tiled.client.stream import API_KEY_LIFETIME, Subscription, _RegularWebsocketWrapper
+from tiled.client.stream import (
+    API_KEY_LIFETIME,
+    ContainerSubscription,
+    Subscription,
+    _RegularWebsocketWrapper,
+)
 
 
 def test_regular_websocket_wrapper_sends_auth_header():
@@ -130,3 +140,99 @@ def test_connect_revokes_short_lived_key_when_connect_fails():
         Subscription._connect.__wrapped__(sub)
 
     sub.context.revoke_api_key.assert_called_once_with("12345678")
+
+
+@pytest.fixture
+def retrying_subscription():
+    context = MagicMock()
+    context.api_uri = httpx.URL("http://example.com/api/v1/")
+    context.http_client.app = None
+    context.authenticated = False
+    subscription = ContainerSubscription(context, segments=["node"])
+    stamina.set_active(True)
+    try:
+        with stamina.set_testing(True, attempts=2):
+            yield subscription
+    finally:
+        subscription.disconnect()
+        stamina.set_active(False)
+
+
+@pytest.mark.parametrize("how", ["start", "start_in_thread"])
+def test_subscription_initial_connection_retry_exhaustion(
+    retrying_subscription, monkeypatch, how
+):
+    error = OSError("connection refused")
+    thread_errors = []
+    # _run records the error for start_in_thread and also re-raises it on
+    # the background thread. Capture the latter to compare both errors.
+    monkeypatch.setattr(
+        threading, "excepthook", lambda args: thread_errors.append(args.exc_value)
+    )
+    # An extra attempt is a regression. Fail immediately instead of looping.
+    with patch(
+        "tiled.client.stream.connect",
+        side_effect=[error, error, AssertionError("restarted exhausted retries")],
+    ) as mock_connect:
+        with pytest.raises(OSError) as exc_info:
+            getattr(retrying_subscription, how)(start=3)
+        retrying_subscription.disconnect()
+    assert exc_info.value is error
+    assert thread_errors == ([error] if how == "start_in_thread" else [])
+    assert mock_connect.call_count == 2
+
+
+@pytest.mark.parametrize("recovers", [False, True])
+@pytest.mark.parametrize(
+    "receive_error",
+    [
+        OSError("connection lost"),
+        websockets.exceptions.ConnectionClosedError(None, None),
+    ],
+)
+def test_subscription_reconnection_retries_from_last_sequence(
+    retrying_subscription, recovers, receive_error
+):
+    socket = MagicMock()
+    schema = msgpack.packb({"type": "container-schema", "version": 1})
+    update = msgpack.packb(
+        {
+            "type": "container-child-metadata-updated",
+            "sequence": 3,
+            "timestamp": "2026-01-01T00:00:00Z",
+            "key": "child",
+            "metadata": {"value": 1},
+            "specs": [],
+        }
+    )
+    socket.recv.side_effect = [schema, update, receive_error]
+    connection = MagicMock()
+    connection.__enter__.return_value = socket
+    error = OSError("connection refused")
+    if recovers:
+        recovered_socket = MagicMock()
+        close = Close(1000, "Producer ended stream")
+        recovered_socket.recv.side_effect = [
+            schema,
+            websockets.exceptions.ConnectionClosedOK(close, close, True),
+        ]
+        recovered_connection = MagicMock()
+        recovered_connection.__enter__.return_value = recovered_socket
+        attempts = [connection, error, recovered_connection]
+    else:
+        attempts = [connection, error, error]
+    # Guard against the exhausted handshake retry loop starting again.
+    attempts.append(AssertionError("restarted exhausted retries"))
+    with patch("tiled.client.stream.connect", side_effect=attempts) as mock_connect:
+        if recovers:
+            retrying_subscription.start(start=3)
+        else:
+            with pytest.raises(OSError) as exc_info:
+                retrying_subscription.start(start=3)
+            assert exc_info.value is error
+    assert mock_connect.call_count == 3
+    starts = [
+        httpx.URL(call.args[0]).params["start"] for call in mock_connect.call_args_list
+    ]
+    assert starts == ["3", "4", "4"]
+    socket.close.assert_called()
