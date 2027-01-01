@@ -51,7 +51,11 @@ class CSVAdapter(Adapter[TableStructure]):
         self._file_paths = [path_from_uri(uri) for uri in data_uris]
         self._read_csv_kwargs = kwargs
         if structure is None:
-            ddf = dask.dataframe.read_csv(self._file_paths, **self._read_csv_kwargs)
+            # read_partition reads one whole file by index. Do not let Dask
+            # split large files into additional partitions during inference.
+            ddf = dask.dataframe.read_csv(
+                self._file_paths, **{**self._read_csv_kwargs, "blocksize": None}
+            )
             if usecols := self._read_csv_kwargs.get("usecols"):
                 ddf = ddf[usecols]  # Ensure the order of columns is preserved
             structure = TableStructure.from_dask_dataframe(ddf)

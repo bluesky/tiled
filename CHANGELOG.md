@@ -3,6 +3,14 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Inferring the structure of a CSV table now reports one partition per input
+  file. Large CSV files no longer advertise additional partitions created by
+  Dask's byte-block splitting that cannot be read by the CSV adapter.
+
 ## v0.2.25 (2026-12-21)
 
 ### Changed

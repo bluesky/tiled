@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import dask.dataframe
 import h5py
 import numpy
 import pandas
@@ -155,6 +156,40 @@ def test_register_single_source(
     else:
         numpy.testing.assert_array_equal(fresh.read(), expected)
         numpy.testing.assert_array_equal(node.read(), fresh.read())
+
+
+@pytest.mark.parametrize("rows_per_file", [(150,), (150, 1)])
+def test_register_csv_with_multiple_dask_blocks(tmp_path, monkeypatch, rows_per_file):
+    monkeypatch.setattr("dask.dataframe.io.csv.AUTO_BLOCKSIZE", 128)
+    paths = [tmp_path / f"part-{i}.csv" for i in range(len(rows_per_file))]
+    frames = []
+    for i, (path, rows) in enumerate(zip(paths, rows_per_file)):
+        frame = pandas.DataFrame(
+            {"a": numpy.arange(rows) + 1000 * i, "b": numpy.arange(rows)}
+        )
+        frame.to_csv(path, index=False)
+        frames.append(frame)
+    assert dask.dataframe.read_csv(paths).npartitions > len(paths)
+
+    catalog = in_memory(
+        writable_storage=str(tmp_path / "data"),
+        readable_storage=[str(tmp_path)],
+    )
+    with Context.from_app(build_app(catalog)) as context:
+        client = from_context(context)
+        client.register(*(str(path) for path in paths), key="table")
+        # Check the catalog's stored structure, not solely the initial client.
+        table = client["table"]
+        assert table.structure().npartitions == len(paths)
+        for i, expected in enumerate(frames):
+            pandas.testing.assert_frame_equal(table.read_partition(i), expected)
+        pandas.testing.assert_frame_equal(
+            table.read().reset_index(drop=True),
+            pandas.concat(frames, ignore_index=True),
+        )
+        # The client rejects nonexistent partitions before sending a request.
+        with pytest.raises(IndexError, match="out of range"):
+            table.read_partition(len(paths))
 
 
 def test_register_keys(client, files_dir):
