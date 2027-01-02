@@ -326,6 +326,9 @@ async def _resolve_access_tags(db, access_tag_names):
     return list(tag_rows)
 
 
+class ConcurrentModificationError(Exception):
+    """Raised when a node has been modified by another request."""
+
 class Context:
     def __init__(
         self,
@@ -2166,10 +2169,13 @@ class CatalogNodeAdapter:
                     revision_number=next_revision_number,
                 )
                 db.add(revision)
-            if values:
-                await db.execute(
-                    update(orm.Node).where(orm.Node.id == self.node.id).values(**values)
+
+            result = await db.execute(
+                    update(orm.Node).where(orm.Node.id == self.node.id, orm.Node.version == self.node.version).values(**values, version=orm.Node.version + 1)
                 )
+            if result.rowcount != 1:
+                raise ConcurrentModificationError(f"Node {self.node.id} was modified concurrently.")
+
             if access_tags is not None:
                 # Replace the node's tag set: drop existing association rows
                 # and insert one per (deduplicated) tag name.
@@ -2262,7 +2268,7 @@ class CatalogContainerAdapter(CatalogNodeAdapter):
         """True when no user-specified sort key is active.
 
         Cursor-based pagination is only correct when the ORDER BY is purely
-        id ASC or id DESC — i.e. the default.  Any custom leading sort key
+        id ASC or id DESC â€” i.e. the default.  Any custom leading sort key
         changes the row order in a way that the id-only cursor cannot track.
         """
         return all(key == "" for key, _ in self.sorting)
@@ -2273,7 +2279,7 @@ class CatalogContainerAdapter(CatalogNodeAdapter):
         Returns the modified statement. Callers must still execute it and trim
         the extra row used to detect whether a next page exists.
         Only call this when cursor is None (first page) or a valid cursor id.
-        Do not call this for offset-based pagination — use keys_range/items_range instead.
+        Do not call this for offset-based pagination â€” use keys_range/items_range instead.
 
         The default ORDER BY is `id` ASC (or DESC); the cursor condition
         `id > cursor` (or `id < cursor`) is therefore exact with no need
@@ -2480,7 +2486,7 @@ class CatalogContainerAdapter(CatalogNodeAdapter):
         """Return the id of the node just before the given offset, for cursor pagination.
 
         Returns None when cursor pagination is not applicable:
-        - offset is 0 (first page — no previous item)
+        - offset is 0 (first page â€” no previous item)
         - a non-default sort is active (cursor correctness requires default sort)
         """
         if offset == 0 or not self._is_default_sort:
