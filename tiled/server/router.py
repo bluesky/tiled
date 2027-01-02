@@ -53,7 +53,7 @@ from tiled.query_registration import QueryRegistry
 from tiled.schemas import About
 from tiled.server.protocols import ExternalAuthenticator, InternalAuthenticator
 from tiled.server.schemas import Principal
-
+from tiled.catalog.adapter import ConcurrentModificationError
 from .. import __version__
 from ..access_control.protocols import ApprovedAccessTags, normalize_access_tags
 from ..links import links_for_node
@@ -2576,6 +2576,7 @@ def get_router(
         await ensure_awaitable(entry.write, data)
         return json_or_msgpack(request, None)
 
+
     @router.patch("/metadata/{path:path}", response_model=schemas.PatchMetadataResponse)
     async def patch_metadata(
         request: Request,
@@ -2590,132 +2591,166 @@ def get_router(
         session_state: dict = Depends(get_session_state),
         _=Security(check_scopes, scopes=["write:metadata"]),
     ):
-        entry = await get_entry(
-            path,
-            ["write:metadata"],
-            principal,
-            authn_access_tags,
-            authn_scopes,
-            root_tree,
-            session_state,
-            request.state.metrics,
-            None,
-            getattr(request.app.state, "access_policy", None),
-        )
-        if not hasattr(entry, "replace_metadata"):
-            raise HTTPException(
-                status_code=HTTP_405_METHOD_NOT_ALLOWED,
-                detail="This node does not support update of metadata.",
+        # A concurrent update can invalidate the version loaded by get_entry().
+        # Retry a bounded number of times, reloading the node and reapplying the
+        # original patch on each attempt.
+        max_attempts = 3
+
+        for attempt in range(max_attempts):
+            entry = await get_entry(
+                path,
+                ["write:metadata"],
+                principal,
+                authn_access_tags,
+                authn_scopes,
+                root_tree,
+                session_state,
+                request.state.metrics,
+                None,
+                getattr(request.app.state, "access_policy", None),
             )
 
-        if body.content_type == patch_mimetypes.JSON_PATCH:
-            metadata = apply_json_patch(entry.metadata(), (body.metadata or []))
-            specs = apply_json_patch((entry.specs or []), (body.specs or []))
-            # Patch against the same deterministic (sorted) list that the
-            # server serves, so that index-based patch operations are stable.
-            access_tags = apply_json_patch(
-                sorted(entry.access_tags), (body.access_tags or [])
-            )
-        elif body.content_type == patch_mimetypes.MERGE_PATCH:
-            metadata = apply_merge_patch(entry.metadata(), (body.metadata or {}))
-            # body.specs = [] clears specs, as per json merge patch specification
-            # but we treat body.specs = None as "no modifications"
-            current_specs = entry.specs or []
-            target_specs = current_specs if body.specs is None else body.specs
-            specs = apply_merge_patch(current_specs, target_specs)
-            # sorted() makes a mutable copy, protecting the in-memory node
-            # from in-place modification by json_merge_patch so that the
-            # access policy can compare the node against the proposed tags.
-            access_tags = apply_merge_patch(
-                sorted(entry.access_tags), (body.access_tags or [])
-            )
-        else:
-            raise HTTPException(
-                status_code=HTTP_406_NOT_ACCEPTABLE,
-                detail=f"valid content types: {', '.join(patch_mimetypes)}",
-            )
-        # A patch is unconstrained by the request schema, so validate that it
-        # produced a flat list of tag names, and normalize to AccessTags.
-        if isinstance(access_tags, list) and all(
-            isinstance(tag, str) for tag in access_tags
-        ):
-            access_tags = normalize_access_tags(access_tags)
-        else:
-            raise HTTPException(
-                status_code=HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="access_tags patch must produce a list of strings",
-            )
-
-        # BACK-COMPAT: a client older than v0.2.19 patches an `access_blob`
-        # dict rather than a tag list, so its patch has to be applied in that
-        # shape. Remove with the helpers in _backcompat.py.
-        if legacy_access_blob(body) is not None:
-            try:
-                access_tags = access_tags_from_patch_request(
-                    body,
-                    entry.access_tags,
-                    apply_json_patch
-                    if body.content_type == patch_mimetypes.JSON_PATCH
-                    else apply_merge_patch,
-                )
-            except ValueError as e:
-                raise legacy_access_blob_error(e)
-
-        # Manually validate limits that bypass pydantic validation via patch
-        if len(specs) > schemas.MAX_ALLOWED_SPECS:
-            raise HTTPException(
-                status_code=HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=f"Update cannot result in more than {schemas.MAX_ALLOWED_SPECS} specs",
-            )
-        if len(specs) != len(set(specs)):
-            raise HTTPException(
-                status_code=HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Update cannot result in non-unique specs",
-            )
-
-        metadata_modified, metadata = await validate_specs(
-            specs=specs,
-            metadata=metadata,
-            entry=entry,
-            settings=settings,
-        )
-
-        if (policy := request.app.state.access_policy) and hasattr(
-            policy, "modify_node"
-        ):
-            try:
-                (access_tags_modified, access_tags) = await policy.modify_node(
-                    entry, principal, authn_access_tags, authn_scopes, access_tags
-                )
-                access_tags = ApprovedAccessTags(access_tags)
-            except ValueError as e:
+            if not hasattr(entry, "replace_metadata"):
                 raise HTTPException(
-                    status_code=HTTP_403_FORBIDDEN,
-                    detail=f"Access policy rejects the provided access tags.\n{e}",
+                    status_code=HTTP_405_METHOD_NOT_ALLOWED,
+                    detail="This node does not support update of metadata.",
                 )
-        else:
-            # Cannot modify the access tags if there is no access policy
-            access_tags_modified = access_tags != entry.access_tags
-            access_tags = entry.access_tags
 
-        await entry.replace_metadata(
-            metadata=metadata,
-            specs=specs,
-            access_tags=access_tags,
-            drop_revision=drop_revision,
-        )
+            # Recalculate the patch against the freshly loaded node.
+            # Do not move this processing outside the retry loop: doing so would
+            # reuse stale metadata/specs/access tags after a concurrent update.
+            if body.content_type == patch_mimetypes.JSON_PATCH:
+                metadata = apply_json_patch(entry.metadata(), (body.metadata or []))
+                specs = apply_json_patch((entry.specs or []), (body.specs or []))
+
+                # Patch against the same deterministic (sorted) list that the
+                # server serves, so that index-based patch operations are stable.
+                access_tags = apply_json_patch(
+                    sorted(entry.access_tags), (body.access_tags or [])
+                )
+
+            elif body.content_type == patch_mimetypes.MERGE_PATCH:
+                metadata = apply_merge_patch(entry.metadata(), (body.metadata or {}))
+
+                # body.specs = [] clears specs, as per JSON Merge Patch.
+                # body.specs = None means "no modifications".
+                current_specs = entry.specs or []
+                target_specs = current_specs if body.specs is None else body.specs
+                specs = apply_merge_patch(current_specs, target_specs)
+
+                # sorted() makes a mutable copy, protecting the in-memory node
+                # from in-place modification by json_merge_patch.
+                access_tags = apply_merge_patch(
+                    sorted(entry.access_tags), (body.access_tags or [])
+                )
+
+            else:
+                raise HTTPException(
+                    status_code=HTTP_406_NOT_ACCEPTABLE,
+                    detail=f"valid content types: {', '.join(patch_mimetypes)}",
+                )
+
+            # A patch is unconstrained by the request schema, so validate that it
+            # produced a flat list of tag names, and normalize to AccessTags.
+            if isinstance(access_tags, list) and all(
+                isinstance(tag, str) for tag in access_tags
+            ):
+                access_tags = normalize_access_tags(access_tags)
+            else:
+                raise HTTPException(
+                    status_code=HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="access_tags patch must produce a list of strings",
+                )
+
+            # BACK-COMPAT: clients older than v0.2.19 patch an access_blob dict
+            # rather than a tag list, so apply their patch in that original shape.
+            # Remove this handling with the helpers in _backcompat.py.
+            if legacy_access_blob(body) is not None:
+                try:
+                    access_tags = access_tags_from_patch_request(
+                        body,
+                        entry.access_tags,
+                        apply_json_patch
+                        if body.content_type == patch_mimetypes.JSON_PATCH
+                        else apply_merge_patch,
+                    )
+                except ValueError as e:
+                    raise legacy_access_blob_error(e)
+
+            # Manually validate limits that bypass Pydantic validation via patch.
+            if len(specs) > schemas.MAX_ALLOWED_SPECS:
+                raise HTTPException(
+                    status_code=HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=f"Update cannot result in more than {schemas.MAX_ALLOWED_SPECS} specs",
+                )
+
+            if len(specs) != len(set(specs)):
+                raise HTTPException(
+                    status_code=HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="Update cannot result in non-unique specs",
+                )
+
+            metadata_modified, metadata = await validate_specs(
+                specs=specs,
+                metadata=metadata,
+                entry=entry,
+                settings=settings,
+            )
+
+            if (policy := request.app.state.access_policy) and hasattr(
+                policy, "modify_node"
+            ):
+                try:
+                    (access_tags_modified, access_tags) = await policy.modify_node(
+                        entry, principal, authn_access_tags, authn_scopes, access_tags
+                    )
+                    access_tags = ApprovedAccessTags(access_tags)
+                except ValueError as e:
+                    raise HTTPException(
+                        status_code=HTTP_403_FORBIDDEN,
+                        detail=f"Access policy rejects the provided access tags.\n{e}",
+                    )
+            else:
+                # Cannot modify access tags if there is no access policy.
+                access_tags_modified = access_tags != entry.access_tags
+                access_tags = entry.access_tags
+
+            try:
+                await entry.replace_metadata(
+                    metadata=metadata,
+                    specs=specs,
+                    access_tags=access_tags,
+                    drop_revision=drop_revision,
+                )
+
+                # The update succeeded. All response variables now correspond
+                # to the state used by this successful attempt.
+                break
+
+            except ConcurrentModificationError:
+                # The database version no longer matches the version we loaded.
+                # Retry with fresh state, unless the retry budget is exhausted.
+                if attempt == max_attempts - 1:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Node was modified concurrently. Please retry.",
+                    )
 
         response_data = {"id": entry.node.key}
+
         if metadata_modified:
             response_data["metadata"] = metadata
+
         if access_tags_modified:
             response_data["access_tags"] = (
                 sorted(access_tags) if access_tags is not None else None
             )
-        # NOTE: Back-compatibility for clients older than v0.2.19
+
+        # NOTE: Back-compatibility for clients older than v0.2.19.
         return json_or_msgpack(
             request, _write_response_backcompat(request, response_data)
         )
+
 
     @router.put("/metadata/{path:path}", response_model=schemas.PutMetadataResponse)
     async def put_metadata(
@@ -2731,84 +2766,112 @@ def get_router(
         session_state: dict = Depends(get_session_state),
         _=Security(check_scopes, scopes=["write:metadata"]),
     ):
-        entry = await get_entry(
-            path,
-            ["write:metadata"],
-            principal,
-            authn_access_tags,
-            authn_scopes,
-            root_tree,
-            session_state,
-            request.state.metrics,
-            None,
-            getattr(request.app.state, "access_policy", None),
-        )
-        if not hasattr(entry, "replace_metadata"):
-            raise HTTPException(
-                status_code=HTTP_405_METHOD_NOT_ALLOWED,
-                detail="This node does not support update of metadata.",
+        # Retry when another request modifies the node between our read and write.
+        max_attempts = 3
+
+        for attempt in range(max_attempts):
+            # Fetch fresh state on every attempt.
+            entry = await get_entry(
+                path,
+                ["write:metadata"],
+                principal,
+                authn_access_tags,
+                authn_scopes,
+                root_tree,
+                session_state,
+                request.state.metrics,
+                None,
+                getattr(request.app.state, "access_policy", None),
             )
 
-        metadata, specs, access_tags = (
-            body.metadata if body.metadata is not None else entry.metadata(),
-            body.specs if body.specs is not None else entry.specs,
-            normalize_access_tags(body.access_tags)
-            if body.access_tags is not None
-            else entry.access_tags,
-        )
-        # BACK-COMPAT: a client older than v0.2.19 spells this `access_blob`.
-        # Remove with the helpers in _backcompat.py.
-        if legacy_access_blob(body) is not None:
-            try:
-                access_tags = access_tags_from_request(body)
-            except ValueError as e:
-                raise legacy_access_blob_error(e)
-            if access_tags is None:
+            if not hasattr(entry, "replace_metadata"):
+                raise HTTPException(
+                    status_code=HTTP_405_METHOD_NOT_ALLOWED,
+                    detail="This node does not support update of metadata.",
+                )
+
+            # Recalculate replacement values against the freshly loaded entry.
+            # Fields omitted from the request retain their current values.
+            metadata, specs, access_tags = (
+                body.metadata if body.metadata is not None else entry.metadata(),
+                body.specs if body.specs is not None else entry.specs,
+                normalize_access_tags(body.access_tags)
+                if body.access_tags is not None
+                else entry.access_tags,
+            )
+
+            # BACK-COMPAT: a client older than v0.2.19 spells this `access_blob`.
+            # Remove with the helpers in _backcompat.py.
+            if legacy_access_blob(body) is not None:
+                try:
+                    access_tags = access_tags_from_request(body)
+                except ValueError as e:
+                    raise legacy_access_blob_error(e)
+
+                if access_tags is None:
+                    access_tags = entry.access_tags
+
+            metadata_modified, metadata = await validate_specs(
+                specs=specs,
+                metadata=metadata,
+                entry=entry,
+                settings=settings,
+            )
+
+            if (policy := request.app.state.access_policy) and hasattr(
+                policy, "modify_node"
+            ):
+                try:
+                    (access_tags_modified, access_tags) = await policy.modify_node(
+                        entry, principal, authn_access_tags, authn_scopes, access_tags
+                    )
+                    access_tags = ApprovedAccessTags(access_tags)
+                except ValueError as e:
+                    raise HTTPException(
+                        status_code=HTTP_403_FORBIDDEN,
+                        detail=f"Access policy rejects the provided access tags.\n{e}",
+                    )
+            else:
+                # Cannot modify access tags if there is no access policy.
+                access_tags_modified = access_tags != entry.access_tags
                 access_tags = entry.access_tags
 
-        metadata_modified, metadata = await validate_specs(
-            specs=specs,
-            metadata=metadata,
-            entry=entry,
-            settings=settings,
-        )
-
-        if (policy := request.app.state.access_policy) and hasattr(
-            policy, "modify_node"
-        ):
             try:
-                (access_tags_modified, access_tags) = await policy.modify_node(
-                    entry, principal, authn_access_tags, authn_scopes, access_tags
+                await entry.replace_metadata(
+                    metadata=metadata,
+                    specs=specs,
+                    access_tags=access_tags,
+                    drop_revision=drop_revision,
                 )
-                access_tags = ApprovedAccessTags(access_tags)
-            except ValueError as e:
-                raise HTTPException(
-                    status_code=HTTP_403_FORBIDDEN,
-                    detail=f"Access policy rejects the provided access tags.\n{e}",
-                )
-        else:
-            # Cannot modify the access tags if there is no access policy
-            access_tags_modified = access_tags != entry.access_tags
-            access_tags = entry.access_tags
 
-        await entry.replace_metadata(
-            metadata=metadata,
-            specs=specs,
-            access_tags=access_tags,
-            drop_revision=drop_revision,
-        )
+                # The replacement succeeded. Use this attempt's values
+                # to construct the response.
+                break
+
+            except ConcurrentModificationError:
+                # The node's version changed after we loaded it.
+                # Retry with fresh state, or return HTTP 409 when exhausted.
+                if attempt == max_attempts - 1:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Node was modified concurrently. Please retry.",
+                    )
 
         response_data = {"id": entry.node.key}
+
         if metadata_modified:
             response_data["metadata"] = metadata
+
         if access_tags_modified:
             response_data["access_tags"] = (
                 sorted(access_tags) if access_tags is not None else None
             )
-        # NOTE: Back-compatibility for clients older than v0.2.19
+
+        # NOTE: Back-compatibility for clients older than v0.2.19.
         return json_or_msgpack(
             request, _write_response_backcompat(request, response_data)
         )
+
 
     @router.get("/revisions/{path:path}")
     async def get_revisions(

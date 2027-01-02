@@ -3,7 +3,9 @@ import contextlib
 import json
 import warnings
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from threading import Barrier, Lock
 
 import numpy
 import pytest
@@ -14,6 +16,10 @@ from starlette.status import HTTP_403_FORBIDDEN
 
 from tiled.access_control.access_tags import AccessTagsCompiler
 from tiled.access_control.scopes import ALL_SCOPES
+from tiled.catalog.adapter import (
+    CatalogNodeAdapter,
+    ConcurrentModificationError,
+)
 from tiled.catalog.core import initialize_catalog_database
 from tiled.client import Context, from_context
 from tiled.client.container import Container
@@ -21,7 +27,10 @@ from tiled.queries import Key
 from tiled.server.app import build_app_from_config
 from tiled.server.connection_pool import close_database_connection_pool
 from tiled.server.settings import DatabaseSettings
-from tiled.utils import ensure_specified_sql_driver
+from tiled.utils import (
+    ensure_specified_sql_driver,
+    patch_mimetypes,
+)
 
 from .conftest import TILED_TEST_POSTGRESQL_URI, TOY_SECRET_KEY
 from .utils import enter_username_password, fail_with_status_code, temp_postgres
@@ -1097,7 +1106,188 @@ def test_writing_access_control(access_control_test_context_factory):
     with fail_with_status_code(HTTP_403_FORBIDDEN):
         sue_client[top].write_array(arr, key="data_X", access_tags=["chemists_tag"])
 
+def test_concurrent_metadata_patch_lost_update(
+    access_control_test_context_factory,
+    monkeypatch,
+):
+    """Concurrent metadata patches must preserve independent updates."""
 
+    alice_client = access_control_test_context_factory("alice", "alice")
+    sue_client = access_control_test_context_factory("sue", "sue")
+
+    top = "baz"
+    key = "shared_race_node"
+
+    sue_client[top].write_array(
+        arr,
+        key=key,
+        metadata={
+            "temperature": 25,
+            "location": "Lab A",
+        },
+        access_tags=["physicists_tag"],
+    )
+
+    barrier = Barrier(2)
+    call_lock = Lock()
+    call_count = 0
+
+    original_replace_metadata = CatalogNodeAdapter.replace_metadata
+
+    async def synchronized_replace_metadata(self, *args, **kwargs):
+        nonlocal call_count
+
+        if self.node.key == key:
+            with call_lock:
+                should_wait = call_count < 2
+                call_count += 1
+
+            if should_wait:
+                barrier.wait(timeout=15)
+
+        return await original_replace_metadata(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        CatalogNodeAdapter,
+        "replace_metadata",
+        synchronized_replace_metadata,
+    )
+
+    def update_temperature():
+        return alice_client[top][key].patch_metadata(
+            metadata_patch={"temperature": 30},
+            content_type=patch_mimetypes.MERGE_PATCH,
+            access_tags_patch=["physicists_tag"],
+            drop_revision=True,
+        )
+
+    def update_location():
+        return sue_client[top][key].patch_metadata(
+            metadata_patch={"location": "Lab B"},
+            content_type=patch_mimetypes.MERGE_PATCH,
+            access_tags_patch=["physicists_tag"],
+            drop_revision=True,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        temperature_future = executor.submit(update_temperature)
+        location_future = executor.submit(update_location)
+
+        temperature_future.result(timeout=30)
+        location_future.result(timeout=30)
+
+    metadata = sue_client[top][key].metadata
+
+    assert metadata["temperature"] == 30
+    assert metadata["location"] == "Lab B"
+## exhausted retries test
+def test_concurrent_metadata_patch_retry_exhausted(
+    access_control_test_context_factory,
+    monkeypatch,
+):
+    """Return HTTP 409 when all metadata update retries conflict."""
+
+    alice_client = access_control_test_context_factory("alice", "alice")
+
+    top = "baz"
+    key = "retry_exhausted_node"
+
+    alice_client[top].write_array(
+        arr,
+        key=key,
+        metadata={
+            "temperature": 25,
+            "location": "Lab A",
+        },
+        access_tags=["physicists_tag"],
+    )
+
+    original_replace_metadata = CatalogNodeAdapter.replace_metadata
+    call_count = 0
+
+    async def always_conflict(self, *args, **kwargs):
+        nonlocal call_count
+
+        if self.node.key == key:
+            call_count += 1
+            raise ConcurrentModificationError(
+                f"Node {self.node.id} was modified concurrently."
+            )
+
+        return await original_replace_metadata(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        CatalogNodeAdapter,
+        "replace_metadata",
+        always_conflict,
+    )
+
+    with pytest.raises(Exception) as exc_info:
+        alice_client[top][key].patch_metadata(
+            metadata_patch={"temperature": 30},
+            content_type=patch_mimetypes.MERGE_PATCH,
+            access_tags_patch=["physicists_tag"],
+            drop_revision=True,
+        )
+
+    # The endpoint must stop after exactly three failed attempts.
+    assert call_count == 3
+
+    # Verify that retry exhaustion produces HTTP 409.
+    assert exc_info.value.response.status_code == 409
+def test_concurrent_metadata_put_retry_exhausted(
+    access_control_test_context_factory,
+    monkeypatch,
+):
+    """Return HTTP 409 when all metadata PUT retries conflict."""
+
+    alice_client = access_control_test_context_factory("alice", "alice")
+
+    top = "baz"
+    key = "put_retry_exhausted_node"
+
+    alice_client[top].write_array(
+        arr,
+        key=key,
+        metadata={
+            "temperature": 25,
+            "location": "Lab A",
+        },
+        access_tags=["physicists_tag"],
+    )
+
+    url = str(alice_client.context.api_uri) + f"metadata/{top}/{key}"
+
+    call_count = 0
+
+    async def always_conflict(self, *args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+
+        raise ConcurrentModificationError(
+            f"Node {self.node.id} was modified concurrently."
+        )
+
+    monkeypatch.setattr(
+        CatalogNodeAdapter,
+        "replace_metadata",
+        always_conflict,
+    )
+
+    response = alice_client.context.http_client.put(
+        url,
+        json={
+            "metadata": {"temperature": 30},
+            "specs": [],
+            "access_tags": ["physicists_tag"],
+        },
+    )
+
+    assert call_count == 3
+    assert response.status_code == 409
+    assert response.json()["detail"] == (
+        "Node was modified concurrently. Please retry."
+    )
 def test_deletion_access_control(access_control_test_context_factory):
     """
     Test that deletion access control is working.

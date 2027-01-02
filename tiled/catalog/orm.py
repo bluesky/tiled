@@ -69,6 +69,13 @@ class Node(Timestamped, Base):
 
     # This id is internal, never exposed to the client.
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # to track the catalog changes, and prevent the stale updatess..
+    version: Mapped[int] = mapped_column(
+    Integer,
+    nullable=False,
+    default=1,
+    server_default=text("1"),
+)
     parent: Mapped[int | None] = mapped_column(
         Integer,
         ForeignKey("nodes.id", name="fk_nodes_parent", ondelete="CASCADE"),
@@ -127,6 +134,7 @@ class Node(Timestamped, Base):
         # ORDER BY id). Serves both SQLite and PostgreSQL efficiently.
         Index("ix_nodes_parent_id", "parent", "id"),
     )
+
 
 
 class NodesClosure(Base):
